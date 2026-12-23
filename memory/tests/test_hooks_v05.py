@@ -1,5 +1,6 @@
 """Synthetic cross-client hook replay. No client account or network required."""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -157,7 +158,7 @@ def test_install_merge():
         assert code['version'] == 1 and code['hooks']['OtherEvent'] == original_codex['hooks']['OtherEvent']
         assert len(code['hooks']['UserPromptSubmit']) == 2 and len(code['hooks']['Stop']) == 1
         assert code['hooks']['UserPromptSubmit'][0] == original_codex['hooks']['UserPromptSubmit'][0]
-        assert after[2] == b'*\r\n' + custom_ignore
+        assert after[2] == custom_ignore
         mtimes = [p.stat().st_mtime_ns for p in paths_to_check]
         install()
         assert snapshot() == after and [p.stat().st_mtime_ns for p in paths_to_check] == mtimes
@@ -187,8 +188,109 @@ def test_install_merge():
         assert snapshot() == before_error
 
 
+def test_git_nested_allowlist():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        git = ['git', '-C', str(root)]
+        subprocess.run(git + ['init', '-q'], check=True)
+        data = root / '.local-memory'
+        ignore = data / '.gitignore'
+        data.mkdir()
+        rules = b'/nested/*\r\n!/nested/keep.txt\r\n'
+        ignore.write_bytes(rules)
+
+        def status(path):
+            return subprocess.run(git + ['check-ignore', '-q', '--', path]).returncode
+
+        args = [sys.executable, '-I', '-B', '-X', 'utf8', str(MODULE / 'setup_hooks.py'), str(root)]
+        before = ignore.stat().st_mtime_ns
+        keep = '.local-memory/nested/keep.txt'
+        hidden = '.local-memory/nested/hide.txt'
+        assert (status(keep), status(hidden)) == (1, 0)
+        for flags in (['--dry-run'], []):
+            result = subprocess.run(args + flags, capture_output=True)
+            assert result.returncode == 1 and b'custom .gitignore kept unchanged' in result.stderr
+            assert not (root / '.agents').exists()
+            assert not (root / '.codex').exists()
+            assert ignore.read_bytes() == rules and ignore.stat().st_mtime_ns == before
+            assert (status(keep), status(hidden)) == (1, 0)
+
+        (root / '.gitignore').write_bytes(b'/.local-memory/\n')
+        subprocess.run(args, check=True, capture_output=True)
+        assert ignore.read_bytes() == rules and ignore.stat().st_mtime_ns == before
+        assert (status(keep), status(hidden)) == (0, 0)
+
+        fresh = root / 'fresh-memory'
+        fresh_args = args + ['--data-dir', str(fresh)]
+        conflict = subprocess.run(fresh_args, capture_output=True)
+        assert conflict.returncode == 1 and not fresh.exists()
+        # A new Git project with a fresh directory receives the managed blanket rule.
+        another = root / 'another'
+        another.mkdir()
+        subprocess.run(['git', '-C', str(another), 'init', '-q'], check=True)
+        subprocess.run(args[:-1] + [str(another)], check=True, capture_output=True)
+        assert subprocess.run(['git', '-C', str(another), 'check-ignore', '-q', '--',
+                               '.local-memory/raw/private.json']).returncode == 0
+        assert (another / '.local-memory/.gitignore').read_bytes() == b'*\n'
+        tracked = another / '.local-memory/tracked.txt'
+        tracked.write_text('synthetic only', encoding='utf-8')
+        subprocess.run(['git', '-C', str(another), 'add', '-f', '--', str(tracked)],
+                       check=True, capture_output=True)
+        report = subprocess.run(args[:-1] + [str(another)], capture_output=True)
+        assert report.returncode == 1 and b'Git already tracks content' in report.stderr
+
+
+def test_install_rollback():
+    with tempfile.TemporaryDirectory() as tmp:
+        project = Path(tmp).resolve()
+        data = project / '.local-memory'
+        agents = project / '.agents/hooks.json'
+        codex = project / '.codex/hooks.json'
+        ignore = data / '.gitignore'
+        replace = Path.replace
+        args = (project, data, sys.executable)
+        original = b'{"other":{"Stop":[]}}\n'
+
+        for existing, external in ((False, False), (True, False), (True, True)):
+            if existing:
+                agents.parent.mkdir(exist_ok=True)
+                agents.write_bytes(original)
+
+            def fail_codex(path, target):
+                if target == codex:
+                    assert ignore.read_bytes() == b'*\n'
+                    assert 'project-memory' in json.loads(agents.read_bytes())
+                    if external:
+                        agents.write_bytes(b'{"external":true}\n')
+                    raise OSError('synthetic replace failure')
+                return replace(path, target)
+
+            with patch.object(Path, 'replace', fail_codex):
+                try:
+                    setup_hooks.install_hooks(*args)
+                except ValueError as exc:
+                    assert ('Inspect before retrying' if external else 'rolled back') in str(exc)
+                else:
+                    raise AssertionError('fault injection did not fail')
+            assert not codex.exists()
+            assert not any(p for directory in (agents.parent, codex.parent, data)
+                           if directory.exists() for p in directory.glob('tmp*'))
+            if existing:
+                expected = b'{"external":true}\n' if external else original
+                assert agents.read_bytes() == expected
+            else:
+                assert not agents.exists()
+
+        with redirect_stdout(StringIO()):
+            setup_hooks.install_hooks(*args)
+        assert json.loads(agents.read_bytes())['external']
+        assert codex.is_file() and ignore.read_bytes() == b'*\n'
+
+
 if __name__ == '__main__':
     test_paths()
     test_install_merge()
+    test_git_nested_allowlist()
+    test_install_rollback()
     test_stop()
     print('V0.5 hook tests passed')

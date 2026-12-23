@@ -14,6 +14,7 @@ BRIDGE_SCRIPT = REPO_DIR / 'src' / 'bridge.py'
 DECISIONS_SCRIPT = REPO_DIR / 'src' / 'decisions.py'
 DESKTOP_SCRIPT = REPO_DIR / 'src' / 'desktop.py'
 DSH_SCRIPT = REPO_DIR / 'src' / 'dsh_adapter.py'
+DEFAULT_IGNORE = b'*\n'
 
 
 def _quote(value, windows):
@@ -123,38 +124,115 @@ def _plan_hooks(path, original, command, *, codex):
         raise ValueError(f'{path}: {exc}') from exc
 
 
-def _plan_ignore(original):
-    if original is None:
-        return b'*\n'
-    bom = b'\xef\xbb\xbf' if original.startswith(b'\xef\xbb\xbf') else b''
-    rules = original[len(bom):]
-    if b'*' in rules.splitlines():
-        return original
-    newline = b'\r\n' if b'\r\n' in rules else b'\n'
-    # Prepend the default so existing allowlist exceptions keep their effect.
-    return bom + b'*' + newline + rules
+def _plan_ignore(data_dir, original):
+    """Retain existing ignore rules and reject layouts that expose private data."""
+    repo = next((parent for parent in (data_dir, *data_dir.parents)
+                 if (parent / '.git').exists()), None)
+    if repo is not None:
+        if repo == data_dir or '.git' in data_dir.relative_to(repo).parts:
+            raise ValueError(f'{data_dir}: choose a dedicated memory directory outside Git metadata')
+        relative = data_dir.relative_to(repo).as_posix()
+
+        def git(*args):
+            return subprocess.run(
+                ['git', '-C', str(repo), *args],
+                capture_output=True, check=False,
+            )
+
+        tracked = git('ls-files', '-z', '--', ':(literal)' + relative)
+        if tracked.returncode:
+            raise ValueError(f'{data_dir}: unable to check the Git index')
+        allowed = os.fsencode(relative + '/.gitignore')
+        if any(name and name != allowed for name in tracked.stdout.split(b'\0')):
+            raise ValueError(f'{data_dir}: Git already tracks content in the memory directory')
+        if original is not None and original.splitlines() != [b'*']:
+            ignored = git('check-ignore', '--no-index', '-q', '--', relative + '/')
+            if ignored.returncode:
+                raise ValueError(
+                    f'{data_dir}: custom .gitignore kept unchanged. Choose a dedicated directory '
+                    'outside Git or have Git ignore the entire memory directory using a parent rule'
+                )
+    return DEFAULT_IGNORE if original is None else original
+
+
+def _fingerprint(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns)
+
+
+def _stage(path, content, mode=None):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
+        stage = Path(temporary.name)
+        try:
+            temporary.write(content)
+            temporary.flush()
+            if mode is not None:
+                stage.chmod(mode)
+        except BaseException:
+            temporary.close()
+            stage.unlink(missing_ok=True)
+            raise
+    return stage
 
 
 def _write_changes(plan):
+    """Publish the ignore file first, then roll back our own hook writes on failure."""
     staged = []
+    backups = {}
+    published = []
+    expected = {}
+    ignore_path = plan[0][0]
     try:
         for path, content, original in plan:
+            expected[path] = _fingerprint(path)
+            if _existing(path) != original:
+                raise ValueError(f'{path}: configuration changed during installation. Retry')
             if content == original:
                 continue
             path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as temporary:
-                stage = Path(temporary.name)
-                staged.append((stage, path))
-                temporary.write(content)
-            if path.exists():
-                stage.chmod(stat.S_IMODE(path.stat().st_mode))
+            mode = stat.S_IMODE(expected[path][2]) if expected[path] else None
+            stage = _stage(path, content, mode)
+            staged.append((stage, path, content, _fingerprint(stage)))
+            if path != ignore_path and original is not None:
+                backups[path] = _stage(path, original, mode)
+
         for path, _, original in plan:
-            if _existing(path) != original:
+            if _fingerprint(path) != expected[path] or _existing(path) != original:
                 raise ValueError(f'{path}: configuration changed during installation. Retry')
-        for stage, path in staged:
+        for stage, path, content, identity in staged:
+            if (_fingerprint(path) != expected[path]
+                    or _fingerprint(ignore_path) != expected[ignore_path]):
+                raise ValueError(f'{path}: configuration changed during installation. Retry')
+            if path != ignore_path:
+                published.append((path, content, identity, expected[path]))
             stage.replace(path)
+            expected[path] = identity
+    except (OSError, ValueError, KeyboardInterrupt) as exc:
+        unresolved = []
+        for path, content, identity, original_identity in reversed(published):
+            try:
+                current = _fingerprint(path)
+                if current == original_identity and current != identity:
+                    continue
+                if current != identity or _existing(path) != content:
+                    unresolved.append(str(path))
+                    continue
+                if path in backups:
+                    backups[path].replace(path)
+                else:
+                    path.unlink()
+            except (OSError, ValueError):
+                unresolved.append(str(path))
+        if unresolved:
+            detail = 'Inspect before retrying: ' + ', '.join(unresolved)
+        else:
+            detail = 'Hook changes rolled back. Retry after resolving the error'
+        raise ValueError(f'{exc or "Installation interrupted"}. {detail}.') from exc
     finally:
-        for stage, _ in staged:
+        for stage in [item[0] for item in staged] + list(backups.values()):
             stage.unlink(missing_ok=True)
 
 
@@ -175,7 +253,7 @@ def install_hooks(target_project: Path, data_dir: Path, python_bin: str, dry_run
         plan.append((path, _plan_hooks(path, original, bridge_cmd, codex=codex), original))
     ignore = data_dir / '.gitignore'
     original = _existing(ignore)
-    plan.append((ignore, _plan_ignore(original), original))
+    plan.insert(0, (ignore, _plan_ignore(data_dir, original), original))
 
     if dry_run:
         for path, content, original in plan:
