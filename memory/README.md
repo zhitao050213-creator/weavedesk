@@ -88,7 +88,7 @@ python3 src/decisions.py --data-dir .local-memory validate
 
 ### Windows 验收边界
 
-生成的命令用前置 `--root` 和 `--data-dir` 覆盖同名用途的环境变量。Windows 面向 cmd.exe，含 % 或 ! 的路径会被拒绝。已在 macOS 上回放盘符、空格、中文和 file URI。Windows 真机仍需在含中文和空格的临时项目运行 `py -3 -B tests/test_memory.py`，再验证 cmd.exe 原生命令、文件锁竞争、两个客户端的信任流程、提问、Stop 与跨端回读。真实 GUI、跨机迁移、旧库大样本恢复和长任务 Token 成本仍待验收。
+生成的命令用前置 `--root` 和 `--data-dir` 覆盖同名用途的环境变量。Windows 面向 cmd.exe，含 % 或 ! 的路径会被拒绝。macOS 已完成四组回归、演示、安全安装与真实 Codex CLI 0.180.0 ↔ Antigravity CLI 1.6.3 双向接续实测，并在 macOS 上回放了 Windows 盘符、空格、中文和 file URI。Windows 真机仍需在含中文和空格的临时项目运行 `py -3 -B tests/test_memory.py`，再验证 cmd.exe 原生命令、文件锁竞争、两个客户端的信任流程、提问、Stop 与跨端回读。真实 GUI、跨机迁移、旧库大样本恢复和长任务 Token 成本仍待验收。
 
 ## 接入你自己的项目（Antigravity / Codex）
 
@@ -109,7 +109,10 @@ python3 setup_hooks.py /path/to/your-project
 - 进程被强制终止或断电时，可能留下部分已安装的钩子和临时文件。核对两份钩子与数据目录的保护状态后，用相同参数重跑 `--dry-run` 和安装即可补齐缺失项。先停止其他编辑再重试，避免在检查与替换之间并发改写。
 - 安装器输出可追加到项目 `AGENTS.md` 的决定登记与原件回读规则。
 
-> 首次在客户端启用项目级钩子时，请按客户端提示完成一次信任授权。临时不想带记忆时，在提问中加入 **`不带记忆`** 四个字即可跳过检索与归档。
+> **首次信任授权提示（重要）**：
+> - **Codex CLI（0.180.0+）**：Codex 将「信任项目目录」与「信任 `.codex/hooks.json` 项目钩子」分开管理。即使已信任项目目录（或使用 `codex exec --trust`），首次在新项目启用时仍须在交互式 Codex 会话中明确批准项目钩子信任（按界面提示或执行 `/hooks` 授权），否则 `UserPromptSubmit` 与 `Stop` 钩子会被静默跳过（不会生成 `.live` 回执）。仅在受控的隔离自动化测试中可显式传入 `--dangerously-bypass-hook-trust`，日常使用推荐交互批准。
+> - **Antigravity**：首次在目标项目启用钩子时，按客户端提示完成一次信任授权后，`PreInvocation` 与 `Stop` 自动生效。
+> - **单轮跳过**：临时不想带记忆时，在提问中加入 **`不带记忆`** 四个字即可跳过检索与归档。
 
 ---
 
