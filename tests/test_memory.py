@@ -1,14 +1,16 @@
-"""Top-level test entrypoint forwarding to memory/tests/test_all.py."""
+"""Top-level test entrypoint for the memory regression suites."""
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-MEMORY_TEST = ROOT / 'memory' / 'tests' / 'test_all.py'
+TEST_DIR = ROOT / 'memory' / 'tests'
 
 
 def main() -> None:
-    subprocess.run([sys.executable, '-B', str(MEMORY_TEST)], cwd=str(ROOT), check=True)
+    for suite in sorted(TEST_DIR.glob('test_*.py')):
+        print(suite.name, flush=True)
+        subprocess.run([sys.executable, '-B', '-X', 'utf8', str(suite)], cwd=str(ROOT), check=True)
 
 
 if __name__ == '__main__':
