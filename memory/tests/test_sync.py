@@ -184,6 +184,55 @@ class SyncTest(unittest.TestCase):
         with serving(self.mac) as url:
             self.assertEqual(sync.pull(self.win, sync.Peer(url, TOKEN))['status'], 'up-to-date')
 
+    def test_combined_run_and_service_manifests(self):
+        import plistlib
+        from threading import Event
+        import xml.etree.ElementTree as ET
+
+        put(self.mac, 'raw/combined.json', 'from-mac')
+        sync.write_config(self.win, {
+            'host': '127.0.0.1', 'port': 8765, 'peer': 'http://127.0.0.1:8766',
+            'token': TOKEN, 'interval': 1,
+        })
+        self.assertNotIn(sync.CONFIG, set(sync.inventory(self.win)))
+        log_path = self.win / sync.SERVICE_LOG
+        with serving(self.mac) as mac_url:
+            with socket.socket() as sock:
+                sock.bind(('127.0.0.1', 0))
+                free_port = sock.getsockname()[1]
+            stop = Event()
+            worker = Thread(
+                target=sync.run_combined,
+                args=(self.win, '127.0.0.1', free_port, mac_url, TOKEN, 1),
+                kwargs={'log_path': log_path, 'stop_event': stop},
+            )
+            worker.start()
+            try:
+                deadline = sync.time.monotonic() + 5
+                while sync.time.monotonic() < deadline and not (self.win / 'raw/combined.json').is_file():
+                    sync.time.sleep(0.05)
+                self.assertTrue((self.win / 'raw/combined.json').is_file())
+                manifest = sync.Peer(f'http://127.0.0.1:{free_port}', TOKEN).manifest()
+                self.assertIn('raw/combined.json', manifest['files'])
+                self.assertNotIn(sync.CONFIG, manifest['files'])
+                self.assertNotIn(sync.SERVICE_LOG, manifest['files'])
+            finally:
+                stop.set()
+                worker.join(timeout=5)
+        self.assertTrue(log_path.is_file())
+        xml_text = sync.windows_task_xml('D:/python/pythonw.exe', Path('/tmp/sync.py'), self.win, log_path)
+        root = ET.fromstring(xml_text)
+        self.assertIn('run --log-file', xml_text)
+        self.assertNotIn(TOKEN, xml_text)
+        self.assertTrue(root.tag.endswith('Task'))
+        plist_data = plistlib.loads(sync.macos_launch_agent_plist(
+            '/usr/bin/python3', Path('/tmp/sync.py'), self.mac, self.mac / sync.SERVICE_LOG,
+        ))
+        self.assertEqual(plist_data['Label'], sync.MAC_LABEL)
+        self.assertTrue(plist_data['RunAtLoad'])
+        self.assertTrue(plist_data['KeepAlive'])
+        self.assertNotIn(TOKEN, ' '.join(plist_data['ProgramArguments']))
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

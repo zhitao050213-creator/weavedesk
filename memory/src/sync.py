@@ -10,23 +10,31 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import plistlib
 import re
 import shutil
 import socket
 import sqlite3
+import subprocess
 import sys
 import tempfile
+from threading import Event, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
+from xml.sax.saxutils import escape as xml_escape
 
 import paths
 
 DB = 'memory.sqlite'
 LEDGER = 'decisions_ledger.md'
 META = 'sync_meta.json'
+CONFIG = 'sync_config.json'
+SERVICE_LOG = 'sync_service.log'
+DEFAULT_SERVICE_NAME = 'WeaveDeskMemorySync'
+MAC_LABEL = 'com.weavedesk.memory-sync'
 LOCK = '.bridge.lock'
 TIMEOUT = 10
 DIGEST = re.compile(r'[0-9a-f]{64}')
@@ -446,23 +454,311 @@ def save_status(base, meta, result):
     write_meta(base, meta)
 
 
-def run_pull(base, peer, force=False):
+def log_line(message, log_path=None, error=False):
+    line = f'[{now()}] {message}'
+    if log_path is not None:
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            if log_path.is_file() and log_path.stat().st_size > 2 * 1024 * 1024:
+                backup = log_path.with_suffix('.log.1')
+                log_path.replace(backup)
+            with log_path.open('a', encoding='utf-8') as stream:
+                stream.write(line + '\n')
+        except OSError:
+            pass
+    stream = sys.stderr if error else sys.stdout
+    if stream is not None:
+        try:
+            print(message, file=stream, flush=True)
+        except OSError:
+            pass
+
+
+def read_config(base):
+    path = local_file(base, CONFIG)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise SyncError(f'Corrupt sync config: {error}') from error
+    if not isinstance(data, dict):
+        raise SyncError('Corrupt sync config: expected JSON object')
+    return data
+
+
+def write_config(base, config):
+    path = local_file(base, CONFIG)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(
+        'w', encoding='utf-8', dir=base, prefix='.sync-cfg-', delete=False
+    ) as stream:
+        temp = Path(stream.name)
+        json.dump(config, stream, ensure_ascii=False, indent=2, sort_keys=True)
+    try:
+        if os.name != 'nt':
+            os.chmod(temp, 0o600)
+        temp.replace(path)
+    finally:
+        if temp.exists():
+            temp.unlink()
+    return path
+
+
+def validate_host_port(host_value, port):
+    host = ipaddress.ip_address(str(host_value))
+    if host.is_unspecified or host.is_multicast or not 1 <= int(port) <= 65535:
+        raise SyncError('Bind a specific Tailscale IP or loopback IP and a valid port')
+    return str(host), int(port)
+
+
+def validate_token(token):
+    if not token or not re.fullmatch(r'[!-~]+', str(token)):
+        raise SyncError('Supply a nonempty ASCII token via --token, sync_config.json, or MEMORY_SYNC_TOKEN')
+    return str(token)
+
+
+def windows_pythonw(executable=None):
+    exe = Path(executable or sys.executable).resolve()
+    candidate = exe.with_name('pythonw.exe')
+    return str(candidate if candidate.is_file() else exe)
+
+
+def windows_task_xml(executable, script_path, data_dir, log_path):
+    args = (
+        f'"{script_path}" --data-dir "{data_dir}" '
+        f'run --log-file "{log_path}"'
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-16"?>\n'
+        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
+        '  <RegistrationInfo>\n'
+        '    <Description>WeaveDesk Tailscale Memory Sync (serve + watch)</Description>\n'
+        '  </RegistrationInfo>\n'
+        '  <Triggers>\n'
+        '    <LogonTrigger>\n'
+        '      <Enabled>true</Enabled>\n'
+        '      <Delay>PT10S</Delay>\n'
+        '    </LogonTrigger>\n'
+        '  </Triggers>\n'
+        '  <Settings>\n'
+        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
+        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
+        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
+        '    <AllowHardTerminate>true</AllowHardTerminate>\n'
+        '    <StartWhenAvailable>true</StartWhenAvailable>\n'
+        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n'
+        '    <AllowStartOnDemand>true</AllowStartOnDemand>\n'
+        '    <Enabled>true</Enabled>\n'
+        '    <Hidden>true</Hidden>\n'
+        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n'
+        '    <RestartOnFailure>\n'
+        '      <Interval>PT1M</Interval>\n'
+        '      <Count>999</Count>\n'
+        '    </RestartOnFailure>\n'
+        '  </Settings>\n'
+        '  <Actions Context="Author">\n'
+        '    <Exec>\n'
+        f'      <Command>{xml_escape(str(executable))}</Command>\n'
+        f'      <Arguments>{xml_escape(args)}</Arguments>\n'
+        f'      <WorkingDirectory>{xml_escape(str(Path(script_path).resolve().parent.parent))}</WorkingDirectory>\n'
+        '    </Exec>\n'
+        '  </Actions>\n'
+        '</Task>\n'
+    )
+
+
+def macos_launch_agent_plist(executable, script_path, data_dir, log_path, label=MAC_LABEL):
+    return plistlib.dumps({
+        'Label': label,
+        'ProgramArguments': [
+            str(executable),
+            str(script_path),
+            '--data-dir',
+            str(data_dir),
+            'run',
+            '--log-file',
+            str(log_path),
+        ],
+        'WorkingDirectory': str(Path(script_path).resolve().parent.parent),
+        'RunAtLoad': True,
+        'KeepAlive': True,
+        'StandardOutPath': str(log_path),
+        'StandardErrorPath': str(log_path),
+    })
+
+
+def install_service(base, host, port, peer_url, token, interval, service_name=DEFAULT_SERVICE_NAME):
+    host, port = validate_host_port(host, port)
+    token = validate_token(token)
+    if interval <= 0:
+        raise SyncError('--interval must be positive')
+    Peer(peer_url, token)  # Validate peer URL format early.
+    cfg_path = write_config(base, {
+        'host': host,
+        'port': port,
+        'peer': peer_url,
+        'token': token,
+        'interval': int(interval),
+    })
+    script_path = Path(__file__).resolve()
+    log_path = (base / SERVICE_LOG).resolve()
+
+    if os.name == 'nt':
+        exe = windows_pythonw()
+        xml_body = windows_task_xml(exe, script_path, base, log_path)
+        with tempfile.NamedTemporaryFile(
+            'w', encoding='utf-16', suffix='.xml', dir=base, prefix='.sync-task-', delete=False
+        ) as stream:
+            xml_file = Path(stream.name)
+            stream.write(xml_body)
+        try:
+            subprocess.run(
+                ['schtasks', '/End', '/TN', service_name],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+            )
+            created = subprocess.run(
+                ['schtasks', '/Create', '/F', '/TN', service_name, '/XML', str(xml_file)],
+                capture_output=True, text=True, check=False,
+            )
+            if created.returncode != 0:
+                detail = (created.stderr or created.stdout or '').strip()
+                raise SyncError(f'schtasks /Create failed: {detail}')
+            started = subprocess.run(
+                ['schtasks', '/Run', '/TN', service_name],
+                capture_output=True, text=True, check=False,
+            )
+            if started.returncode != 0:
+                detail = (started.stderr or started.stdout or '').strip()
+                raise SyncError(f'schtasks /Run failed: {detail}')
+        finally:
+            if xml_file.exists():
+                xml_file.unlink()
+        return {
+            'status': 'installed', 'platform': 'windows', 'service': service_name,
+            'config': str(cfg_path), 'log': str(log_path),
+        }
+
+    if sys.platform == 'darwin':
+        agents_dir = Path.home() / 'Library' / 'LaunchAgents'
+        agents_dir.mkdir(parents=True, exist_ok=True)
+        plist_path = agents_dir / f'{MAC_LABEL}.plist'
+        plist_path.write_bytes(macos_launch_agent_plist(
+            Path(sys.executable).resolve(), script_path, base, log_path, label=MAC_LABEL,
+        ))
+        uid = os.getuid()
+        domain = f'gui/{uid}'
+        subprocess.run(
+            ['launchctl', 'bootout', domain, str(plist_path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        loaded = subprocess.run(
+            ['launchctl', 'bootstrap', domain, str(plist_path)],
+            capture_output=True, text=True, check=False,
+        )
+        if loaded.returncode != 0:
+            fallback = subprocess.run(
+                ['launchctl', 'load', '-w', str(plist_path)],
+                capture_output=True, text=True, check=False,
+            )
+            if fallback.returncode != 0:
+                detail = (fallback.stderr or loaded.stderr or '').strip()
+                raise SyncError(f'launchctl load failed: {detail}')
+        return {
+            'status': 'installed', 'platform': 'macos', 'service': MAC_LABEL,
+            'plist': str(plist_path), 'config': str(cfg_path), 'log': str(log_path),
+        }
+
+    raise SyncError(f'install-service is only supported on Windows and macOS (got {sys.platform})')
+
+
+def uninstall_service(service_name=DEFAULT_SERVICE_NAME):
+    if os.name == 'nt':
+        subprocess.run(
+            ['schtasks', '/End', '/TN', service_name],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        deleted = subprocess.run(
+            ['schtasks', '/Delete', '/F', '/TN', service_name],
+            capture_output=True, text=True, check=False,
+        )
+        if deleted.returncode != 0:
+            detail = (deleted.stderr or deleted.stdout or '').strip()
+            raise SyncError(f'schtasks /Delete failed: {detail}')
+        return {'status': 'uninstalled', 'platform': 'windows', 'service': service_name}
+
+    if sys.platform == 'darwin':
+        plist_path = Path.home() / 'Library' / 'LaunchAgents' / f'{MAC_LABEL}.plist'
+        uid = os.getuid()
+        subprocess.run(
+            ['launchctl', 'bootout', f'gui/{uid}', str(plist_path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        subprocess.run(
+            ['launchctl', 'unload', '-w', str(plist_path)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+        if plist_path.exists():
+            plist_path.unlink()
+        return {'status': 'uninstalled', 'platform': 'macos', 'service': MAC_LABEL}
+
+    raise SyncError(f'uninstall-service is only supported on Windows and macOS (got {sys.platform})')
+
+
+def run_pull(base, peer, force=False, log_path=None):
     try:
         result = pull(base, peer, force)
     except HTTPError as error:
-        print(f'Sync failed: peer returned HTTP {error.code}', file=sys.stderr, flush=True)
+        log_line(f'Sync failed: peer returned HTTP {error.code}', log_path=log_path, error=True)
         return 1
     except (URLError, HTTPException, OSError, SyncError, sqlite3.Error, ValueError) as error:
-        print(f'Sync failed: {error}', file=sys.stderr, flush=True)
+        log_line(f'Sync failed: {error}', log_path=log_path, error=True)
         return 1
-    print(json.dumps(result, ensure_ascii=False), flush=True)
+    log_line(json.dumps(result, ensure_ascii=False), log_path=log_path)
     return 2 if result['status'] == 'conflict' else 0
+
+
+def run_combined(base, host, port, peer_url, token, interval, log_path=None, stop_event=None):
+    host, port = validate_host_port(host, port)
+    token = validate_token(token)
+    if interval <= 0:
+        raise SyncError('--interval must be positive')
+    peer = Peer(peer_url, token)
+    stop = stop_event or Event()
+    active_server = [None]
+
+    def serve_loop():
+        while not stop.is_set():
+            try:
+                with make_server(base, host, port, token) as server:
+                    active_server[0] = server
+                    log_line(f'Serving memory on {host} port {port}', log_path=log_path)
+                    server.serve_forever(poll_interval=0.5)
+            except OSError as error:
+                log_line(f'Serve bind retry in 5s ({host}:{port}): {error}', log_path=log_path, error=True)
+                stop.wait(5)
+            finally:
+                active_server[0] = None
+
+    thread = Thread(target=serve_loop, daemon=True)
+    thread.start()
+    try:
+        while not stop.is_set():
+            run_pull(base, peer, log_path=log_path)
+            stop.wait(interval)
+    finally:
+        stop.set()
+        server = active_server[0]
+        if server is not None:
+            server.shutdown()
+        thread.join(timeout=3)
 
 
 def main():
     paths.configure_cli()
     for stream in (sys.stdout, sys.stderr):
-        stream.reconfigure(encoding='utf-8')
+        if stream is not None and hasattr(stream, 'reconfigure'):
+            stream.reconfigure(encoding='utf-8')
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     serve = commands.add_parser('serve')
@@ -472,15 +768,26 @@ def main():
     pull_cmd.add_argument('--force-remote', action='store_true')
     watch = commands.add_parser('watch')
     watch.add_argument('--interval', type=int, default=20)
+    run_cmd = commands.add_parser('run')
+    run_cmd.add_argument('--host', type=ipaddress.ip_address)
+    run_cmd.add_argument('--port', type=int)
+    run_cmd.add_argument('--peer')
+    run_cmd.add_argument('--interval', type=int)
+    run_cmd.add_argument('--log-file')
+    install_cmd = commands.add_parser('install-service')
+    install_cmd.add_argument('--host', required=True, type=ipaddress.ip_address)
+    install_cmd.add_argument('--port', type=int, default=8765)
+    install_cmd.add_argument('--peer', required=True)
+    install_cmd.add_argument('--interval', type=int, default=20)
+    install_cmd.add_argument('--name', default=DEFAULT_SERVICE_NAME)
+    uninstall_cmd = commands.add_parser('uninstall-service')
+    uninstall_cmd.add_argument('--name', default=DEFAULT_SERVICE_NAME)
     for command in (pull_cmd, watch):
         command.add_argument('--peer', required=True)
-    for command in (serve, pull_cmd, watch):
+    for command in (serve, pull_cmd, watch, run_cmd, install_cmd):
         command.add_argument('--token', default=os.environ.get('MEMORY_SYNC_TOKEN'))
     commands.add_parser('status')
     args = parser.parse_args()
-    token = getattr(args, 'token', None)
-    if args.command != 'status' and (not token or not re.fullmatch(r'[!-~]+', token)):
-        parser.error('Supply a nonempty ASCII token via --token or MEMORY_SYNC_TOKEN')
     base = paths.data_dir() if os.environ.get('MEMORY_DATA_DIR', '').strip() else (
         paths.project_root() / '.local-memory' if os.environ.get('MEMORY_PROJECT_ROOT', '').strip()
         else paths.REPO_DIR.parent / '.local-memory'
@@ -497,11 +804,33 @@ def main():
                 'fingerprint': state_digest(state), 'last_sync': meta.get('last_sync'),
             }, ensure_ascii=False))
             return 0
+        if args.command == 'uninstall-service':
+            print(json.dumps(uninstall_service(args.name), ensure_ascii=False))
+            return 0
+        if args.command == 'install-service':
+            token = validate_token(args.token)
+            result = install_service(
+                base, str(args.host), args.port, args.peer, token, args.interval, args.name,
+            )
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
+        if args.command == 'run':
+            cfg = read_config(base)
+            host = str(args.host) if args.host is not None else cfg.get('host')
+            port = args.port if args.port is not None else cfg.get('port', 8765)
+            peer_url = args.peer or cfg.get('peer')
+            token = args.token or cfg.get('token')
+            interval = args.interval if args.interval is not None else cfg.get('interval', 20)
+            if not host or not peer_url:
+                parser.error('Supply --host and --peer, or save them via install-service')
+            log_path = Path(args.log_file).resolve() if args.log_file else None
+            run_combined(base, host, port, peer_url, token, interval, log_path=log_path)
+            return 0
+        token = validate_token(args.token)
         if args.command == 'serve':
-            if args.host.is_unspecified or args.host.is_multicast or not 1 <= args.port <= 65535:
-                parser.error('Bind a specific Tailscale IP or loopback IP and a valid port')
-            with make_server(base, str(args.host), args.port, token) as server:
-                print(f'Serving memory on {args.host} port {args.port}', flush=True)
+            host, port = validate_host_port(args.host, args.port)
+            with make_server(base, host, port, token) as server:
+                print(f'Serving memory on {host} port {port}', flush=True)
                 server.serve_forever()
         else:
             peer = Peer(args.peer, token)
@@ -515,7 +844,7 @@ def main():
     except KeyboardInterrupt:
         return 0
     except (OSError, SyncError, sqlite3.Error, ValueError) as error:
-        print(f'Sync failed: {error}', file=sys.stderr)
+        log_line(f'Sync failed: {error}', error=True)
         return 1
 
 
