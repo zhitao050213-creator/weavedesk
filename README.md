@@ -1,6 +1,6 @@
 # WeaveDesk（织台）
 
-> 一款采用类 **NotebookLM 三栏图形形态**的本地多智能体协作软件：支持切换与协同多个 Agent / Harness（如 Antigravity、Codex、DSH 等），底层内置可插拔的本地可审计记忆引擎（SQLite FTS5 + 动态热温冷分层 + 正式决定账本）。
+> 一款本地多智能体协作软件：支持切换与协同多个 Agent / Harness（如 Antigravity、Codex、DSH 等），底层内置可插拔的本地可审计记忆引擎（SQLite FTS5 + 动态热温冷分层 + 正式决定账本）。
 
 ## 三栏核心架构
 
