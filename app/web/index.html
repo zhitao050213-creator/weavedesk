@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
+  <link rel="stylesheet" href="/styles.css?v=3" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- ==================== VIEW 1: HOME ==================== -->
+    <section id="view-home" class="view-grid view-home">
+      <!-- Left Column: Brand + Recent Conversations + Token Heatmap Calendar + Settings -->
+      <aside class="col col-left">
+        <div class="window-brand">
+          <div class="traffic-dots" aria-hidden="true">
+            <span class="dot dot-red"></span>
+            <span class="dot dot-yellow"></span>
+            <span class="dot dot-green"></span>
+          </div>
+          <span class="brand-name">weavedesk</span>
+        </div>
+
+        <div class="panel-header-row">
+          <h2 class="section-title">最近的对话</h2>
+          <button id="btn-clear-date" class="chip-btn hidden" title="清除日期筛选">清除筛选 ×</button>
+        </div>
+
+        <div id="home-recent-list" class="scroll-list recent-list"></div>
+
+        <!-- Token Heatmap Calendar -->
+        <div class="calendar-card">
+          <div class="calendar-head">
+            <span class="calendar-title">日历 · Token 显色深</span>
+            <span id="calendar-total" class="calendar-meta">—</span>
+          </div>
+          <div id="calendar-grid" class="calendar-grid" role="grid" aria-label="Token 消耗热力图日历"></div>
+          <div class="calendar-foot">
+            <span id="calendar-hint" class="calendar-hint">悬停看消耗，点击按日筛选</span>
+            <div class="legend">
+              <span>少</span>
+              <span class="heat-cell lvl-0"></span>
+              <span class="heat-cell lvl-1"></span>
+              <span class="heat-cell lvl-2"></span>
+              <span class="heat-cell lvl-3"></span>
+              <span class="heat-cell lvl-4"></span>
+              <span>多</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="left-footer">
+          <button id="btn-open-settings" class="settings-btn">
+            <span class="icon">⚙</span>
+            <span>设置</span>
+          </button>
+          <span id="home-sync-pill" class="sync-pill">同步检查中…</span>
+        </div>
+      </aside>
+
+      <!-- Center Column: Overview KPIs + Projects + Agent Cockpit + Starter Templates -->
+      <main class="col col-center home-center">
+        <div class="center-top">
+          <div>
+            <h1 class="page-heading">开始一个项目</h1>
+            <p class="page-sub">以项目为中心，自动串通多 Agent 对话、粒计算记忆、重要决策与交付物</p>
+          </div>
+          <div id="home-system-chips" class="system-chips"></div>
+        </div>
+
+        <!-- 1. Live Workspace KPI Strip -->
+        <div id="home-kpi-strip" class="kpi-strip"></div>
+
+        <!-- 2. Projects Section with Status Filter -->
+        <div class="center-section">
+          <div class="center-section-head">
+            <h2 class="section-title">📂 我的项目</h2>
+            <div id="home-status-filters" class="filter-pills">
+              <button class="filter-pill active" data-filter="all">全部</button>
+              <button class="filter-pill" data-filter="active">进行中</button>
+              <button class="filter-pill" data-filter="paused">已暂停</button>
+              <button class="filter-pill" data-filter="attention">待裁定</button>
+            </div>
+          </div>
+          <div id="home-project-grid" class="project-grid"></div>
+        </div>
+
+        <!-- 3. Starter Templates (9 Curated Everyday & Pro Workflows) + Primary New Project Action -->
+        <div class="center-section">
+          <div class="center-section-head">
+            <h2 class="section-title">⚡ 快速起步模板</h2>
+            <span class="section-hint">不知道从哪开始？点选场景自动预填卡点、待办与工作流骨架</span>
+          </div>
+          <div class="template-grid">
+            <button class="template-card" data-tpl="软件开发" data-blocker="核心功能范围与目录分支待确认" data-todo="确定 V0.1 最小闭环并拉出独立开发分支">
+              <div class="tpl-head"><span class="tpl-title">💻 软件研发</span><span class="tpl-tag">研发</span></div>
+              <div class="tpl-desc">代码仓 + 分支门禁 + 架构决策防返工</div>
+            </button>
+            <button class="template-card" data-tpl="毕业论文" data-blocker="实验方案与参考文献初稿待锁定" data-todo="整理文献大纲并绑定方法章节决策依赖">
+              <div class="tpl-head"><span class="tpl-title">🎓 毕业论文 / 科研</span><span class="tpl-tag">学术</span></div>
+              <div class="tpl-desc">文献资料 + 方案演进 + 旧稿过期提醒</div>
+            </button>
+            <button class="template-card" data-tpl="深度调研" data-blocker="待整理核心资料与待验证假设" data-todo="导入竞品/参考文档并汇总首轮结论">
+              <div class="tpl-head"><span class="tpl-title">📚 深度调研 / 竞品</span><span class="tpl-tag">研究</span></div>
+              <div class="tpl-desc">多源资料对照 + 结论溯源与证据沉淀</div>
+            </button>
+            <button class="template-card" data-tpl="数据分析" data-blocker="原始数据清洗口径与核心指标待统一" data-todo="确认统计口径并记录首轮实验参数对照">
+              <div class="tpl-head"><span class="tpl-title">📊 数据分析 / 实验</span><span class="tpl-tag">数据</span></div>
+              <div class="tpl-desc">参数版本追踪 + 指标口径与结果复盘</div>
+            </button>
+            <button class="template-card" data-tpl="产品设计" data-blocker="用户核心痛点与 MVP 边界待拍板" data-todo="画出核心页面草图并登记关键产品决策">
+              <div class="tpl-head"><span class="tpl-title">🎯 产品方案 / PRD</span><span class="tpl-tag">产品</span></div>
+              <div class="tpl-desc">需求边界管理 + 拍板账本与变更联动</div>
+            </button>
+            <button class="template-card" data-tpl="长文创作" data-blocker="章节大纲与核心人设/口径尚未定稿" data-todo="锁定全篇大纲，防止后续章节前后矛盾">
+              <div class="tpl-head"><span class="tpl-title">✍️ 书籍 / 长文创作</span><span class="tpl-tag">创作</span></div>
+              <div class="tpl-desc">大纲与设定置顶 + 跨章节一致性校对</div>
+            </button>
+            <button class="template-card" data-tpl="学习备考" data-blocker="知识盲区清单与复习节奏尚未拆解" data-todo="梳理薄弱专题并建立高频错题记忆库">
+              <div class="tpl-head"><span class="tpl-title">🧠 个人学习 / 备考</span><span class="tpl-tag">学习</span></div>
+              <div class="tpl-desc">盲区定位 + 阶段复盘与热温冷复习</div>
+            </button>
+            <button class="template-card" data-tpl="会议跟进" data-blocker="多方共识与待办负责人待确认" data-todo="汇总决议清单并追踪历史承诺落地情况">
+              <div class="tpl-head"><span class="tpl-title">🗂️ 会议纪要 / 跟进</span><span class="tpl-tag">协作</span></div>
+              <div class="tpl-desc">决议自动归档 + 待办阻塞项持续跟踪</div>
+            </button>
+            <button class="template-card" data-tpl="通用研究" data-blocker="待明确项目目标与起步资料" data-todo="挂载参考文件并开启第一轮对话">
+              <div class="tpl-head"><span class="tpl-title">🧭 自由空白项目</span><span class="tpl-tag">通用</span></div>
+              <div class="tpl-desc">零预设约束，按需挂载目录与多 Agent</div>
+            </button>
+          </div>
+        </div>
+
+        <div class="new-project-bar">
+          <button id="btn-new-project" class="btn-primary-large">
+            <span>＋ 构建一个新项目</span>
+          </button>
+        </div>
+      </main>
+
+      <!-- Right Column: Search + Separated Decisions & Memory Bank -->
+      <aside class="col col-right home-right">
+        <div class="right-search-box">
+          <input
+            id="home-search-input"
+            type="search"
+            class="search-input"
+            placeholder="搜索重要决策与记忆库（支持关键词）…"
+            autocomplete="off"
+          />
+          <button id="home-search-clear" class="icon-clear hidden" title="清空搜索">×</button>
+        </div>
+
+        <!-- Section A: Key Decisions (strictly separated) -->
+        <div class="split-block split-decisions">
+          <div class="block-header">
+            <h2 class="section-title">⭐ 重要决策</h2>
+            <span id="home-decisions-count" class="count-badge">0</span>
+          </div>
+          <div id="home-decisions-list" class="scroll-list block-list"></div>
+        </div>
+
+        <!-- Section B: Memory Bank (strictly separated) -->
+        <div class="split-block split-memories">
+          <div class="block-header">
+            <h2 class="section-title">🧠 记忆库</h2>
+            <span id="home-memories-count" class="count-badge">0</span>
+          </div>
+          <div id="home-memories-list" class="scroll-list block-list"></div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- ==================== VIEW 2: PROJECT WORKSPACE ==================== -->
+    <section id="view-project" class="view-grid view-project hidden">
+      <!-- Left Column: Back + Project Name + Status + Resources + Turn Token Counter -->
+      <aside class="col col-left">
+        <div class="window-brand workspace-brand">
+          <button id="btn-back-home" class="back-btn" title="返回首页">← weavedesk</button>
+        </div>
+
+        <div class="project-identity">
+          <div class="project-title-row">
+            <h1 id="proj-title" class="proj-name">项目一</h1>
+            <button id="btn-toggle-proj-status" class="status-pill status-active" title="点击切换进行中/已暂停">进行中</button>
+          </div>
+          <div id="proj-root-path" class="proj-path">—</div>
+          <div id="proj-engine-badge" class="engine-confirm-card" title="在下方输入区可随时自由切换 Agent 与模型">
+            <div class="engine-confirm-label">当前执行 Agent · 模型</div>
+            <div id="proj-engine-text" class="engine-confirm-value">—</div>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="panel-header-row">
+          <h2 class="section-title">Resources</h2>
+          <button id="btn-add-resource" class="chip-btn">＋ 添加</button>
+        </div>
+        <div id="proj-resources-list" class="scroll-list resources-list"></div>
+
+        <!-- Bottom-Left: Turn Token Counter -->
+        <div class="token-counter-card">
+          <div class="token-label">token 计数 · 本轮对话</div>
+          <div class="token-main">
+            <span id="proj-turn-tokens" class="token-number">0</span>
+            <span class="token-unit">tok（估算）</span>
+          </div>
+          <div id="proj-token-breakdown" class="token-breakdown">注入记忆 0 · 会话累计 0</div>
+        </div>
+      </aside>
+
+      <!-- Center Column: Blocker/Next-Todo Banner + Session Switcher + Chat Stream + Input -->
+      <main class="col col-center workspace-center">
+        <!-- Explicit Project Blocker & Next Todo Bar -->
+        <div class="progress-banner">
+          <div class="progress-grid">
+            <div class="progress-item blocker-item">
+              <span class="progress-tag tag-blocker">🚧 当前卡在哪</span>
+              <span id="proj-blocker-text" class="progress-text">暂无卡点</span>
+            </div>
+            <div class="progress-item todo-item">
+              <span class="progress-tag tag-todo">🎯 下一步待办</span>
+              <span id="proj-todo-text" class="progress-text">待填写</span>
+            </div>
+          </div>
+          <div id="proj-stale-alerts" class="stale-alert-row hidden"></div>
+          <button id="btn-edit-progress" class="edit-progress-btn">编辑进度</button>
+        </div>
+
+        <!-- Session Switcher -->
+        <div class="session-bar">
+          <label for="proj-session-select" class="session-label">对话记录：</label>
+          <select id="proj-session-select" class="session-select"></select>
+          <span class="session-tip">点击任意用户提问可实时核查右侧热/温/冷记忆依据</span>
+        </div>
+
+        <!-- Chat Stream -->
+        <div id="proj-chat-stream" class="chat-stream"></div>
+
+        <!-- Bottom Input Bar -->
+        <div class="composer-wrap">
+          <div class="composer-controls">
+            <div class="agent-select-wrap" title="选择执行 Agent">
+              <span class="agent-dot" id="proj-agent-dot"></span>
+              <span class="selector-prefix">Agent</span>
+              <select id="proj-agent-select" class="agent-select" aria-label="选择 Agent"></select>
+            </div>
+            <div class="agent-select-wrap model-select-wrap" title="选择该 Agent 使用的具体模型">
+              <span class="selector-prefix">模型</span>
+              <select id="proj-model-select" class="agent-select model-select" aria-label="选择模型"></select>
+            </div>
+            <div id="proj-effort-wrap" class="agent-select-wrap" title="推理强度">
+              <span class="selector-prefix">推理</span>
+              <select id="proj-effort-select" class="agent-select" aria-label="推理强度">
+                <option value="low">低</option>
+                <option value="medium">中</option>
+                <option value="high">高</option>
+              </select>
+            </div>
+            <label class="memory-toggle">
+              <input id="proj-use-memory" type="checkbox" checked />
+              <span>带记忆</span>
+            </label>
+          </div>
+          <form id="proj-input-form" class="composer-form">
+            <input
+              id="proj-input-box"
+              type="text"
+              class="composer-input"
+              placeholder="输入问题，实时查看右侧热/温记忆分层与降级/归档理由…"
+              autocomplete="off"
+            />
+            <button type="submit" class="composer-send">发送调试</button>
+          </form>
+        </div>
+      </main>
+
+      <!-- Right Column: Upper (Explainable Hot/Warm/Cold Memory + Decisions) / Lower (Deliverables) -->
+      <aside class="col col-right workspace-right">
+        <!-- Upper Half: Explainable Memory Stratification -->
+        <div class="right-upper">
+          <div class="recall-head">
+            <div>
+              <h2 class="section-title">白盒记忆召回与分级依据</h2>
+              <div id="recall-meta-line" class="recall-meta-line">预算 0 / 4500 字</div>
+            </div>
+            <button id="btn-recall-rules" class="chip-btn" title="查看降级与归档规则">规则说明</button>
+          </div>
+
+          <div id="recall-pinned-decisions" class="pinned-strip hidden"></div>
+
+          <div id="recall-scroll" class="scroll-list recall-scroll">
+            <div id="recall-hot-group" class="tier-group"></div>
+            <div id="recall-warm-group" class="tier-group"></div>
+            <div id="recall-cold-group" class="tier-group"></div>
+          </div>
+        </div>
+
+        <!-- Lower Half: Delivered Files -->
+        <div class="right-lower">
+          <div class="block-header">
+            <h2 class="section-title">📦 已交付文件</h2>
+            <span id="proj-deliverables-count" class="count-badge">0</span>
+          </div>
+          <div id="proj-deliverables-list" class="scroll-list deliverables-list"></div>
+        </div>
+      </aside>
+    </section>
+  </div>
+
+  <!-- ==================== MODALS & DRAWERS ==================== -->
+  <!-- Settings Modal -->
+  <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>⚙ 设置与系统状态</h3>
+        <button class="modal-close" data-close="modal-settings">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row">
+          <div>
+            <div class="setting-title">界面外观主题</div>
+            <div class="setting-desc">默认明亮浅色纸张风格，可随时切换深色护眼模式</div>
+          </div>
+          <div class="theme-switch">
+            <button id="btn-theme-light" class="seg-btn active">☀ 浅色</button>
+            <button id="btn-theme-dark" class="seg-btn">🌙 深色</button>
+          </div>
+        </div>
+
+        <div class="setting-section">
+          <div class="setting-title">本机 Agent 与多端同步检测</div>
+          <div id="settings-agents-list" class="status-list"></div>
+        </div>
+
+        <div class="setting-section">
+          <div class="setting-title">热 / 温 / 冷记忆分级与归档阈值（来自 memory/src/config.py）</div>
+          <div id="settings-rules-box" class="rules-grid"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- New Project Modal -->
+  <div id="modal-new-project" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>＋ 构建一个新项目</h3>
+        <button class="modal-close" data-close="modal-new-project">×</button>
+      </div>
+      <form id="form-new-project" class="modal-body form-stack">
+        <label class="field">
+          <span>项目名称 *</span>
+          <input name="name" type="text" required placeholder="例如：毕业论文 / WeaveDesk UI" />
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>起步模板</span>
+            <select name="template">
+              <option value="软件开发">软件开发</option>
+              <option value="毕业论文">毕业论文 / 科研</option>
+              <option value="深度调研">深度调研 / 竞品</option>
+              <option value="数据分析">数据分析 / 实验</option>
+              <option value="产品设计">产品方案 / PRD</option>
+              <option value="长文创作">书籍 / 长文创作</option>
+              <option value="学习备考">个人学习 / 备考</option>
+              <option value="会议跟进">会议纪要 / 跟进</option>
+              <option value="通用研究">自由空白项目</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>初始状态</span>
+            <select name="status">
+              <option value="active">进行中</option>
+              <option value="paused">已暂停</option>
+            </select>
+          </label>
+        </div>
+        <label class="field">
+          <span>本地目录路径（留空则自动指向同级目录）</span>
+          <input name="root" type="text" placeholder="例如：D:/projects/my-thesis" />
+        </label>
+        <label class="field">
+          <span>当前卡在哪（选填）</span>
+          <input name="blocker" type="text" placeholder="例如：实验数据还没清洗 / 接口协议待拍板" />
+        </label>
+        <label class="field">
+          <span>下一步待办（选填）</span>
+          <input name="next_todo" type="text" placeholder="例如：整理文献大纲并登记第一条决定" />
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close="modal-new-project">取消</button>
+          <button type="submit" class="btn-primary">创建项目</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Edit Progress Modal -->
+  <div id="modal-edit-progress" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>更新项目状态、卡点与待办</h3>
+        <button class="modal-close" data-close="modal-edit-progress">×</button>
+      </div>
+      <form id="form-edit-progress" class="modal-body form-stack">
+        <label class="field">
+          <span>项目状态</span>
+          <select name="status">
+            <option value="active">进行中</option>
+            <option value="paused">已暂停</option>
+          </select>
+        </label>
+        <label class="field">
+          <span>🚧 当前卡在哪</span>
+          <textarea name="blocker" rows="2" placeholder="写清当前阻塞点或待决策事项…"></textarea>
+        </label>
+        <label class="field">
+          <span>🎯 下一步待办</span>
+          <textarea name="next_todo" rows="2" placeholder="写清接下来最优先的一步…"></textarea>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close="modal-edit-progress">取消</button>
+          <button type="submit" class="btn-primary">保存进度</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Detail Drawer (for inspecting Full Sanitized Turn / Timeline / Decision Evidence) -->
+  <div id="drawer-detail" class="drawer-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="drawer-panel">
+      <div class="modal-head">
+        <h3 id="drawer-title">详情查看</h3>
+        <button class="modal-close" data-close="drawer-detail">×</button>
+      </div>
+      <div id="drawer-body" class="drawer-body"></div>
+    </div>
+  </div>
+
+  <!-- Floating Calendar Tooltip -->
+  <div id="calendar-tooltip" class="cal-tooltip hidden"></div>
+
+  <script src="/app.js?v=3"></script>
+</body>
+</html>
