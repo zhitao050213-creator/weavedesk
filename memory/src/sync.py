@@ -33,6 +33,7 @@ LEDGER = 'decisions_ledger.md'
 META = 'sync_meta.json'
 CONFIG = 'sync_config.json'
 SERVICE_LOG = 'sync_service.log'
+SERVICE_PID = 'sync_service.pid'
 DEFAULT_SERVICE_NAME = 'WeaveDeskMemorySync'
 MAC_LABEL = 'com.weavedesk.memory-sync'
 LOCK = '.bridge.lock'
@@ -524,48 +525,40 @@ def windows_pythonw(executable=None):
     return str(candidate if candidate.is_file() else exe)
 
 
-def windows_task_xml(executable, script_path, data_dir, log_path):
-    args = (
-        f'"{script_path}" --data-dir "{data_dir}" '
-        f'run --log-file "{log_path}"'
+def windows_startup_dir():
+    appdata = os.environ.get('APPDATA', '').strip()
+    base = Path(appdata) if appdata else (Path.home() / 'AppData' / 'Roaming')
+    return base / 'Microsoft' / 'Windows' / 'Start Menu' / 'Programs' / 'Startup'
+
+
+def windows_startup_vbs(executable, script_path, data_dir, log_path):
+    cmd = (
+        f'""{executable}"" ""{script_path}"" --data-dir ""{data_dir}"" '
+        f'run --log-file ""{log_path}""'
     )
     return (
-        '<?xml version="1.0" encoding="UTF-16"?>\n'
-        '<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">\n'
-        '  <RegistrationInfo>\n'
-        '    <Description>WeaveDesk Tailscale Memory Sync (serve + watch)</Description>\n'
-        '  </RegistrationInfo>\n'
-        '  <Triggers>\n'
-        '    <LogonTrigger>\n'
-        '      <Enabled>true</Enabled>\n'
-        '      <Delay>PT10S</Delay>\n'
-        '    </LogonTrigger>\n'
-        '  </Triggers>\n'
-        '  <Settings>\n'
-        '    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n'
-        '    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n'
-        '    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\n'
-        '    <AllowHardTerminate>true</AllowHardTerminate>\n'
-        '    <StartWhenAvailable>true</StartWhenAvailable>\n'
-        '    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\n'
-        '    <AllowStartOnDemand>true</AllowStartOnDemand>\n'
-        '    <Enabled>true</Enabled>\n'
-        '    <Hidden>true</Hidden>\n'
-        '    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n'
-        '    <RestartOnFailure>\n'
-        '      <Interval>PT1M</Interval>\n'
-        '      <Count>999</Count>\n'
-        '    </RestartOnFailure>\n'
-        '  </Settings>\n'
-        '  <Actions Context="Author">\n'
-        '    <Exec>\n'
-        f'      <Command>{xml_escape(str(executable))}</Command>\n'
-        f'      <Arguments>{xml_escape(args)}</Arguments>\n'
-        f'      <WorkingDirectory>{xml_escape(str(Path(script_path).resolve().parent.parent))}</WorkingDirectory>\n'
-        '    </Exec>\n'
-        '  </Actions>\n'
-        '</Task>\n'
+        'Set shell = CreateObject("WScript.Shell")\n'
+        f'shell.Run "{cmd}", 0, False\n'
     )
+
+
+def _stop_windows_pid(base):
+    pid_file = base / SERVICE_PID
+    if not pid_file.is_file():
+        return
+    try:
+        pid = int(pid_file.read_text(encoding='utf-8').strip())
+    except (OSError, ValueError):
+        pid = 0
+    if pid > 0:
+        subprocess.run(
+            ['taskkill', '/PID', str(pid), '/F'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+        )
+    try:
+        pid_file.unlink()
+    except OSError:
+        pass
 
 
 def macos_launch_agent_plist(executable, script_path, data_dir, log_path, label=MAC_LABEL):
@@ -606,37 +599,28 @@ def install_service(base, host, port, peer_url, token, interval, service_name=DE
 
     if os.name == 'nt':
         exe = windows_pythonw()
-        xml_body = windows_task_xml(exe, script_path, base, log_path)
-        with tempfile.NamedTemporaryFile(
-            'w', encoding='utf-16', suffix='.xml', dir=base, prefix='.sync-task-', delete=False
-        ) as stream:
-            xml_file = Path(stream.name)
-            stream.write(xml_body)
-        try:
-            subprocess.run(
-                ['schtasks', '/End', '/TN', service_name],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
-            created = subprocess.run(
-                ['schtasks', '/Create', '/F', '/TN', service_name, '/XML', str(xml_file)],
-                capture_output=True, text=True, check=False,
-            )
-            if created.returncode != 0:
-                detail = (created.stderr or created.stdout or '').strip()
-                raise SyncError(f'schtasks /Create failed: {detail}')
-            started = subprocess.run(
-                ['schtasks', '/Run', '/TN', service_name],
-                capture_output=True, text=True, check=False,
-            )
-            if started.returncode != 0:
-                detail = (started.stderr or started.stdout or '').strip()
-                raise SyncError(f'schtasks /Run failed: {detail}')
-        finally:
-            if xml_file.exists():
-                xml_file.unlink()
+        startup_dir = windows_startup_dir()
+        startup_dir.mkdir(parents=True, exist_ok=True)
+        launcher = startup_dir / f'{service_name}.vbs'
+        launcher.write_text(
+            windows_startup_vbs(exe, script_path, base, log_path),
+            encoding='utf-8',
+        )
+        _stop_windows_pid(base)
+        flags = getattr(subprocess, 'DETACHED_PROCESS', 0) | getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+        proc = subprocess.Popen(
+            [exe, str(script_path), '--data-dir', str(base), 'run', '--log-file', str(log_path)],
+            cwd=str(script_path.parent.parent),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=flags,
+            close_fds=True,
+        )
+        (base / SERVICE_PID).write_text(str(proc.pid), encoding='utf-8')
         return {
             'status': 'installed', 'platform': 'windows', 'service': service_name,
-            'config': str(cfg_path), 'log': str(log_path),
+            'pid': proc.pid, 'launcher': str(launcher), 'config': str(cfg_path), 'log': str(log_path),
         }
 
     if sys.platform == 'darwin':
@@ -672,19 +656,12 @@ def install_service(base, host, port, peer_url, token, interval, service_name=DE
     raise SyncError(f'install-service is only supported on Windows and macOS (got {sys.platform})')
 
 
-def uninstall_service(service_name=DEFAULT_SERVICE_NAME):
+def uninstall_service(base, service_name=DEFAULT_SERVICE_NAME):
     if os.name == 'nt':
-        subprocess.run(
-            ['schtasks', '/End', '/TN', service_name],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-        )
-        deleted = subprocess.run(
-            ['schtasks', '/Delete', '/F', '/TN', service_name],
-            capture_output=True, text=True, check=False,
-        )
-        if deleted.returncode != 0:
-            detail = (deleted.stderr or deleted.stdout or '').strip()
-            raise SyncError(f'schtasks /Delete failed: {detail}')
+        _stop_windows_pid(base)
+        launcher = windows_startup_dir() / f'{service_name}.vbs'
+        if launcher.exists():
+            launcher.unlink()
         return {'status': 'uninstalled', 'platform': 'windows', 'service': service_name}
 
     if sys.platform == 'darwin':
@@ -805,7 +782,7 @@ def main():
             }, ensure_ascii=False))
             return 0
         if args.command == 'uninstall-service':
-            print(json.dumps(uninstall_service(args.name), ensure_ascii=False))
+            print(json.dumps(uninstall_service(base, args.name), ensure_ascii=False))
             return 0
         if args.command == 'install-service':
             token = validate_token(args.token)

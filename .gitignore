@@ -14,6 +14,7 @@ venv/
 sync_meta.json
 sync_config.json
 sync_service.log
+sync_service.pid
 .sync-backup/
 .sync-*/
 私人原话/

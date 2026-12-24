@@ -220,11 +220,10 @@ class SyncTest(unittest.TestCase):
                 stop.set()
                 worker.join(timeout=5)
         self.assertTrue(log_path.is_file())
-        xml_text = sync.windows_task_xml('D:/python/pythonw.exe', Path('/tmp/sync.py'), self.win, log_path)
-        root = ET.fromstring(xml_text)
-        self.assertIn('run --log-file', xml_text)
-        self.assertNotIn(TOKEN, xml_text)
-        self.assertTrue(root.tag.endswith('Task'))
+        vbs_text = sync.windows_startup_vbs('D:/python/pythonw.exe', Path('/tmp/sync.py'), self.win, log_path)
+        self.assertIn('WScript.Shell', vbs_text)
+        self.assertIn('run --log-file', vbs_text)
+        self.assertNotIn(TOKEN, vbs_text)
         plist_data = plistlib.loads(sync.macos_launch_agent_plist(
             '/usr/bin/python3', Path('/tmp/sync.py'), self.mac, self.mac / sync.SERVICE_LOG,
         ))
