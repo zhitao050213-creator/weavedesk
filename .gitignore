@@ -10,6 +10,10 @@ venv/
 *.sqlite-shm
 *.sqlite-wal
 .memory/
+.local-memory/
+sync_meta.json
+.sync-backup/
+.sync-*/
 私人原话/
 问答关联/
 .bridge.lock

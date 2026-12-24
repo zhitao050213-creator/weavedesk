@@ -90,6 +90,31 @@ python3 src/decisions.py --data-dir .local-memory validate
 
 生成的命令用前置 `--root` 和 `--data-dir` 覆盖同名用途的环境变量。Windows 面向 cmd.exe，含 % 或 ! 的路径会被拒绝。macOS 已完成四组回归、演示、安全安装与真实 Codex CLI 0.180.0 ↔ Antigravity CLI 1.6.3 双向接续实测，并在 macOS 上回放了 Windows 盘符、空格、中文和 file URI。Windows 真机仍需在含中文和空格的临时项目运行 `py -3 -B tests/test_memory.py`，再验证 cmd.exe 原生命令、文件锁竞争、两个客户端的信任流程、提问、Stop 与跨端回读。真实 GUI、跨机迁移、旧库大样本恢复和长任务 Token 成本仍待验收。
 
+### V1 Tailscale 多端同步
+
+让 Mac 和 Windows 加入同一个 tailnet。两端各开两个终端，一个运行只读服务，一个定时拉取对端。将示例 IP 换成各自的 Tailscale IP，将同一个随机 Token 在**每个**终端设为 `MEMORY_SYNC_TOKEN`（也可使用 `--token`）。从各自的仓库根目录运行，`--data-dir` 指向现有钩子使用的数据目录。
+
+Mac（示例本机 `100.101.102.10`，对端 `100.101.102.20`）：
+
+```bash
+export MEMORY_SYNC_TOKEN='替换为随机共享令牌'
+python3 -B memory/src/sync.py --data-dir .local-memory serve --host 100.101.102.10 --port 8765
+python3 -B memory/src/sync.py --data-dir .local-memory watch --peer http://100.101.102.20:8765 --interval 20
+```
+
+Windows PowerShell（反向拉取）：
+
+```powershell
+$env:MEMORY_SYNC_TOKEN = '替换为同一个随机共享令牌'
+py -3 -B memory/src/sync.py --data-dir .local-memory serve --host 100.101.102.20 --port 8765
+py -3 -B memory/src/sync.py --data-dir .local-memory watch --peer http://100.101.102.10:8765 --interval 20
+```
+
+- 首次接入时，建议从已有记忆的一端向空目录拉取。两端各自使用本机库和独立的 `sync_meta.json`。换机前可用 `pull --peer http://对端IP:8765` 立即更新，也可用 `status` 查看本机指纹和最近结果。
+- 自动接力会转移新增、修改和删除。离线时本机钩子照常写入，轮询在网络恢复后重试。同步范围只有 `raw/*.json`、`links/*.json`、`decisions_ledger.md` 和 SQLite 快照。
+- 拉取遇到分叉时会备份有差异的本机文件，输出 `.sync-backup/` 中的目录并返回退出码 2。轮询继续检查，同一分叉复用已有备份。确认要以对端为准后，执行 `pull --peer http://对端IP:8765 --force-remote`。强制拉取会覆盖同名内容并删除对端没有的白名单文件。
+- 使用 Tailscale 地址绑定服务，并仅把 Token 交给需要访问此记忆库的设备。端口需要在本机防火墙和 tailnet 访问规则中允许预期对端访问。
+
 ## 接入你自己的项目（Antigravity / Codex）
 
 安装器把 WeaveDesk 钩子追加到现有配置，保留其他项目、事件、匹配器和字段。下面用一个示例项目路径说明。
