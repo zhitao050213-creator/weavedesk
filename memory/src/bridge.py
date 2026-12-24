@@ -146,10 +146,33 @@ def eligible(p: dict) -> bool:
         or p.get('rootConversationId') not in (None, '', p.get('conversationId'))
     ):
         return False
+    sid = p.get('session_id', '')
+    if 'hookEventName' not in p and isinstance(sid, str) and sid:
+        dsh_path = paths.dsh_session_file(sid)
+        if dsh_path is not None:
+            header = dsh_session_header(dsh_path)
+            if header.get('delegationDepth') not in (None, 0, '0') or header.get('origin') == 'subagent':
+                return False
     return all(
         paths.same_project(x, rroot)
         for x in p.get('workspacePaths', [])
     )
+
+
+def dsh_session_header(path):
+    """Read the v4 session header without importing dsh_adapter until a DSH hook arrives."""
+    try:
+        import dsh_adapter
+        text = dsh_adapter._read_session_text(path)
+        header = json.loads(next(line for line in text.splitlines() if line.strip()))
+        return header if isinstance(header, dict) else {}
+    except (ImportError, OSError, ValueError, StopIteration):
+        return {}
+
+
+def is_dsh_payload(p: dict) -> bool:
+    sid = p.get('session_id', '')
+    return isinstance(sid, str) and bool(sid) and paths.dsh_session_file(sid) is not None
 
 
 def save_ag(p: dict, q: str) -> int:
@@ -251,6 +274,52 @@ def flush(only: str = None, stop=None) -> int:
     return total
 
 
+def dsh_stop(p: dict) -> bool:
+    """Archive one completed DSH turn from its own local session log.
+
+    The optional DSH Codex hook bridge sends ``transcript_path: null`` and
+    ``last_assistant_message: null``. DSH keeps its v4 zstd session below
+    ``~/.dsh/sessions``; this bridge reads only the session named by the hook.
+    """
+    sid = p.get('session_id', '')
+    sessions_root = paths.dsh_sessions_dir()
+    path = paths.dsh_session_file(sid, sessions_root)
+    if path is None:
+        return False
+    turn = str(p.get('turn_id', ''))
+    try:
+        import dsh_adapter
+    except ImportError:
+        return False
+    for delay in cfg.DSH_RETRIES:
+        if delay:
+            time.sleep(delay)
+        header = dsh_session_header(path)
+        if not header:
+            continue
+        if (
+            header.get('type') != 'session'
+            or not paths.same_project(header.get('cwd'), str(root_dir()))
+            or header.get('delegationDepth') not in (None, 0, '0')
+            or header.get('origin') == 'subagent'
+        ):
+            return False
+        rows, ids = dsh_adapter._parse_json_session(path)
+        if not rows:
+            continue
+        if turn and not any(
+            ids.get(key) == 't' + turn and role == '助手'
+            for key, (_ts, role, _body) in rows.items()
+        ):
+            continue
+        imported = dsh_adapter.import_session_file(raw_dir(), path, sessions_root)
+        if imported is None:
+            continue
+        store.sync_index(raw_dir())
+        return True
+    return False
+
+
 def codex_stop(p: dict) -> bool:
     sid = p.get('session_id', '')
     if not re.fullmatch('[0-9a-f-]{36}', sid):
@@ -300,7 +369,7 @@ def handle(p: dict) -> dict:
     saved = 0
     skipped_followup = False
     if ev == 'Stop' and not ag:
-        saved = codex_stop(p)
+        saved = dsh_stop(p) if is_dsh_payload(p) else codex_stop(p)
         return {}
     if ag and ev == 'Stop':
         sid = p.get('conversationId')
@@ -371,7 +440,14 @@ if __name__ == '__main__':
             except Exception:
                 pass
         if name == 'Stop':
-            name = 'AntigravityStop' if 'hookEventName' in p else 'CodexStop'
+            if 'hookEventName' in p:
+                name = 'AntigravityStop'
+            elif is_dsh_payload(p):
+                name = 'DshStop'
+            else:
+                name = 'CodexStop'
+        elif name == 'UserPromptSubmit' and is_dsh_payload(p):
+            name = 'DshPrompt'
         try:
             bdir = base_dir()
             bdir.mkdir(parents=True, exist_ok=True)

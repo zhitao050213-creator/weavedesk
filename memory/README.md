@@ -8,7 +8,7 @@
 
 1. **三端互通（Antigravity / Codex / DSH）**：
    - Antigravity（`PreInvocation` / `Stop`）与 Codex（`UserPromptSubmit` / `Stop`）支持原生本地钩子自动读存。
-   - **DSH 工作区**通过 `src/dsh_adapter.py` 兼容导入 `对话工作档案/*.md` 与 JSON/JSONL 会话日志，支持定时增量同步与 `AGENTS.md` 回答前检索，与 Codex / Antigravity 共享同一个 `memory.sqlite`。
+   - **DSH 工作区**通过 `src/dsh_adapter.py` 兼容导入 `对话工作档案/*.md` 与 JSON/JSONL 会话日志，支持定时增量同步与 `AGENTS.md` 回答前检索，也支持下文的官方 Codex 钩子桥接自动触发提问前检索与 Stop 归档；与 Codex / Antigravity 共享同一个 `memory.sqlite`。
 2. **时期热 / 温 / 冷动态分层**：
    - **🔴 热记忆**：头名放宽至 2,500 字尽量全文（超长自动附 `原件定位` 指针提醒 AI 按需读全文），次名 950 字。
    - **🟡 温记忆**：仅注入 ~240 字精简摘要或摘录。
@@ -161,6 +161,36 @@ MEMORY_DATA_DIR=/path/to/your-dsh-workspace/.local-memory \
 python3 src/dsh_adapter.py recall "你的问题关键词"
 ```
 
+### DSH 自动钩子（可选，官方 Codex 钩子桥接）
+
+DSH 0.3.0-rc.5 的官方桥接包 `@deepseek-ai/dsh-hooks-codex` 可以在 DSH 运行时读取现有的 Codex `hooks.json`，并在 `UserPromptSubmit` 与 `Stop` 等时刻运行其中的同步 command 钩子。包版本应与当前 DSH 一致；当前 desktop profile 可按下面的命令安装（profile 禁用自动 peer 安装，因此同时显式安装协议包）：
+
+```powershell
+dsh plugin --profile desktop add @deepseek-ai/dsh-hooks-codex@0.3.0-rc.5 @deepseek-ai/dsh-hook-protocol@0.3.0-rc.5
+```
+
+该包不是 bundle，安装后还需在 profile 的 `cordis.patch.yml` 追加挂载行（`configPath` 用绝对路径；桥接进程启动时只读取一次）：
+
+```yaml
+- insert:
+    - id: hooks-codex
+      name: '@deepseek-ai/dsh-hooks-codex'
+      config:
+        configPath: 'D:/weavedesk/.codex/hooks.json'
+```
+
+钩子命令由官方桥接直接通过 `ctx.shell` 运行，调用没有附带会话级策略，只回落到 profile 的部署默认模式（DSH 的 schema 默认是 `read-only`）。只读检索可以运行，但要让钩子自动写入记忆库，还需给这个回退模式一个范围最小的写权限——把 `agentless` 钩子的 `workspace-write` 限定到当前项目的记忆目录即可（会话自己的 `sandbox/mode` 事件仍优先）：
+
+```yaml
+- id: sandbox-policy
+  name: '@deepseek-ai/dsh-sandbox-policy'
+  config:
+    mode: workspace-write
+    workspaceRoot: 'D:/weavedesk/.local-memory'
+```
+
+重启 DSH 后，`UserPromptSubmit` 会调用现有 `bridge.py` 注入热/温记忆（回执为 `DshPrompt.live`）。桥接给 Stop 的 Codex 兼容载荷中 `transcript_path` 与 `last_assistant_message` 恒为 `null`，因此 `bridge.py` 对 DSH 会话改读其自己的 `~/.dsh/sessions/<工作区>/<会话>/session.v4.jsonl.zstd`（测试或定制目录可用 `DSH_SESSIONS_DIR` 覆盖），核验会话头的工作区与非子代理标记后再通过 `dsh_adapter` 导入，回执为 `DshStop.live`。它只归档真实用户输入和助手文本回复，不记录 DSH 注入的运行时上下文、推理块或纯工具调用；其他工作区与子代理会话会被忽略。
+
 ---
 
 ## 三层渐进式只读回查 CLI（按需深挖原件）
@@ -228,7 +258,17 @@ MEMORY_DATA_DIR=/path/to/your-project/.local-memory python3 src/enrich.py --stat
 ### 2. Windows / Intel Mac / Linux
 
 - `mlx-lm` 仅支持苹果 M 系列芯片。可在其他平台尝试默认标准库路径。候选的双端合成回放在 macOS 完成。
-- 如需在 Windows 上扩展本地小模型离线整理，推荐安装 [Ollama](https://ollama.com/) 并拉取 `ollama pull qwen2.5:1.5b`，将 `src/enrich.py` 中的推理函数对接到本机 `http://127.0.0.1:11434/api/generate` 即可复用同一套 SQLite 索引表。
+- 如需在 Windows 上扩展本地小模型离线整理，安装 [Ollama](https://ollama.com/) 并拉取 `ollama pull qwen2.5:1.5b` 后，`src/enrich.py` 已内置对接本机 `http://127.0.0.1:11434/api/generate`（纯标准库，无需额外依赖），可直接运行：
+
+```bash
+# 使用默认模型 qwen2.5:1.5b 增量补全线索与摘要
+python memory/src/enrich.py --data-dir .local-memory --run --backend ollama
+
+# 查看补全覆盖进度
+python memory/src/enrich.py --data-dir .local-memory --status
+```
+
+> 也可通过环境变量 `MEMORY_OLLAMA_MODEL`、`MEMORY_OLLAMA_URL` 或 `--model` 切换其他非思考型本地 Ollama 模型（如 `qwen2.5:3b-instruct`；不建议选用默认强制长思考的推理版模型做短摘要）。
 
 > **权限边界**：项目约定由本地小模型生成线索和摘要，由主模型判定并登记决定。`src/decisions.py` 检查自报名、角色和原话，调用者身份由本地操作流程约束。
 

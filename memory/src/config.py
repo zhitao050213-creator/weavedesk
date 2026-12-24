@@ -3,6 +3,7 @@
 VERSION = 'V0.5'
 CODEX_RETRIES = (0, 0.12, 0.3, 0.6, 1)
 AG_RETRIES = (0, 0.15, 0.35, 0.65)
+DSH_RETRIES = (0, 0.15, 0.35, 0.65)
 
 # Client log locations relative to the current account's home directory.
 CODEX_SESSIONS = ('.codex', 'sessions')
@@ -11,6 +12,8 @@ AG_CLIENTS = ('antigravity', 'antigravity-ide', 'antigravity-cli')
 AG_LOG_DIR = ('.system_generated', 'logs')
 AG_TRANSCRIPT = 'transcript.jsonl'
 AG_FULL_TRANSCRIPT = 'transcript_full.jsonl'
+DSH_HOME = '.dsh'
+DSH_SESSIONS = ('sessions',)
 
 # Index and candidate selection
 PERIOD_SECONDS = 1800
@@ -108,3 +111,8 @@ BGE_MIN_COSINE = 0.66
 BGE_MIN_MARGIN = 0.08
 BGE_MAX_GAP = 0.10
 RRF_K = 60
+
+# Optional local Ollama endpoint for offline clue & summary enrichment
+OLLAMA_URL = 'http://127.0.0.1:11434/api/generate'
+OLLAMA_MODEL = 'qwen2.5:1.5b'
+OLLAMA_TIMEOUT = 120

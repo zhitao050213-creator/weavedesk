@@ -24,7 +24,7 @@ MARK = '【本地记忆·历史摘录】'
 
 OPT_OUT_RE = re.compile(r'不带记忆')
 INTERNAL_WRAPPER_RE = re.compile(
-    r'<environment_context>|<codex_delegation>|<realtime_delegation>',
+    r'^\s*(?:<environment_context>|<codex_delegation>|<realtime_delegation>)',
     re.I,
 )
 
@@ -122,9 +122,13 @@ STOP_TERMS = set(
         '关于 是否 方面 不要 还有 还是 这些 能够 第一 一步 第二 二步 第三 三步 先做 就按 好的 可以吗 '
         '请问 告诉 一下吧 看看 做吧 怎么改 应该 怎样 如果 已经 正在 这里 那里 东西 事情 办法 地方 '
         '现在用 这套 那个词 一下我 给我 帮我把 把它 让他 让我 接着 接续 上一步 刚才 交接 '
-        '着上 次继 续做 按这 个方 案改 就这 照这 按此 改吧 做完 开始'
+        '着上 次继 续做 按这 个方 案改 就这 照这 按此 改吧 做完 开始 '
+        '你认 认为 你觉 觉得 才能 方式'
     ).split()
 )
+
+# Pure Chinese grammatical particles that should never form high-IDF boundary bigrams (e.g. "的思", "前的", "着之").
+STOP_PARTICLE_CHARS = set('的了着吗呢吧啊哦呀嘛么')
 
 WEAK_GENERIC_TERMS = set(
     '方案 项目 平台 窗口 记忆 系统 对话 记录 文件 目录 模型 测试 工具 功能 任务 进度 内容 流程'.split()
@@ -170,7 +174,11 @@ def extract_terms(text: str, drop_stop: bool = False) -> collections.Counter:
         else:
             for i in range(len(word) - 1):
                 bg = word[i : i + 2]
-                if not drop_stop or bg not in STOP_TERMS:
+                if not drop_stop or (
+                    bg not in STOP_TERMS
+                    and bg[0] not in STOP_PARTICLE_CHARS
+                    and bg[1] not in STOP_PARTICLE_CHARS
+                ):
                     c[bg] += 1
     return c
 
@@ -260,8 +268,13 @@ def _quote_fts_term(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
 
 
+def _classify_version() -> str:
+    payload = json.dumps([INTERNAL_WRAPPER_RE.pattern, TEST_MARKERS, BOOTSTRAP_MARKERS], ensure_ascii=False)
+    return hashlib.sha1(payload.encode('utf-8')).hexdigest()[:12]
+
+
 def _fts_dict_version() -> str:
-    payload = json.dumps([NORM_PAIRS, sorted(STOP_TERMS)], ensure_ascii=False)
+    payload = json.dumps([NORM_PAIRS, sorted(STOP_TERMS), sorted(STOP_PARTICLE_CHARS)], ensure_ascii=False)
     return hashlib.sha1(payload.encode('utf-8')).hexdigest()[:12]
 
 
@@ -503,6 +516,10 @@ def sync_index(raw_dir: Path) -> dict:
                 conn.execute('DELETE FROM sessions WHERE session_id = ?', (sid,))
                 stats['removed'] += 1
 
+        cur_cls_row = conn.execute("SELECT value FROM meta WHERE key = 'classify_ver'").fetchone()
+        want_cls_ver = _classify_version()
+        force_rescan = (cur_cls_row['value'] if cur_cls_row else '') != want_cls_ver
+
         now_iso = dt.datetime.now().isoformat(timespec='seconds')
         for f in live_files:
             stats['scanned'] += 1
@@ -511,7 +528,7 @@ def sync_index(raw_dir: Path) -> dict:
             link_file = links.location(f)
             link_mtime = link_file.stat().st_mtime_ns if link_file.exists() else 0
             combined_mtime = max(st.st_mtime_ns, link_mtime)
-            if prev and prev[0] == combined_mtime and prev[1] == st.st_size:
+            if not force_rescan and prev and prev[0] == combined_mtime and prev[1] == st.st_size:
                 continue
 
             rows = json.loads(f.read_text(encoding='utf-8'))
@@ -680,6 +697,9 @@ def sync_index(raw_dir: Path) -> dict:
                 (sid, f.name, source, window_tag, combined_mtime, st.st_size, now_iso),
             )
             stats['updated'] += 1
+
+        if force_rescan:
+            conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('classify_ver', ?)", (want_cls_ver,))
 
         associations.refresh(conn, changed)
         if has_fts:

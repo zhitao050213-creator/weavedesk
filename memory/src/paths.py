@@ -83,6 +83,51 @@ def antigravity_transcript(session_id, supplied=''):
     return candidate
 
 
+def dsh_sessions_dir():
+    """DSH session root, with the same ``DSH_SESSIONS_DIR`` override as the CLI adapter."""
+    env = os.environ.get('DSH_SESSIONS_DIR', '').strip()
+    if env:
+        return Path(env).expanduser().resolve()
+    return Path.home().joinpath(cfg.DSH_HOME, *cfg.DSH_SESSIONS)
+
+
+def dsh_session_file(session_id, sessions_dir=None):
+    """Resolve a DSH session id to its own local log, never following escapes."""
+    if not isinstance(session_id, str):
+        return None
+    short = session_id.removeprefix('session-')
+    if not re.fullmatch(
+        r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
+        short,
+        re.IGNORECASE,
+    ):
+        return None
+    root = Path(sessions_dir) if sessions_dir is not None else dsh_sessions_dir()
+    try:
+        root = root.expanduser().resolve()
+        if not root.is_dir():
+            return None
+        candidates = []
+        # Top-level sessions keep a ``session-`` directory prefix; spawned
+        # subagent session directories use the bare session UUID.
+        for directory in dict.fromkeys(('session-' + short, short)):
+            for pattern in ('session.v*.jsonl.zstd', 'session.v*.jsonl.zst', 'session.v*.jsonl'):
+                candidates.extend(root.glob(f'*/{directory}/{pattern}'))
+        for candidate in sorted(set(candidates)):
+            try:
+                if candidate.is_symlink():
+                    continue
+                resolved = candidate.resolve()
+                resolved.relative_to(root)
+                if resolved.is_file():
+                    return resolved
+            except (OSError, RuntimeError, ValueError):
+                continue
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return None
+
+
 def project_root() -> Path:
     env = os.environ.get('MEMORY_PROJECT_ROOT', '').strip()
     return Path(env).expanduser().resolve() if env else REPO_DIR

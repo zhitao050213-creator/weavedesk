@@ -76,9 +76,31 @@ def test_fallback(raw):
     assert semantic.fuse(['a','b'], ['b','c'])[0] == 'b'
 
 
+def test_inline_tag_and_particle_noise(raw):
+    # Mentioning a delegation tag inside a normal technical answer must not classify the turn as 'system'.
+    write(raw, 'brain', '虚构认知架构如何模拟人脑思考？',
+          '感官过滤会像丢弃 <realtime_delegation> 噪声一样筛掉无关输入，只保留核心思考线索。')
+    write(raw, 'sysmsg', '<realtime_delegation><input>internal</input></realtime_delegation>', '系统内部回执')
+    write(raw, 'noise', '你认为这个项目应该怎么才能做好？', '你认为的方式才能推进这个项目。')
+    store.sync_index(raw)
+    conn = store.connect(raw)
+    cats = dict(conn.execute('SELECT turn_uid, category FROM turns').fetchall())
+    conn.close()
+    assert cats['brain#t'] == 'normal', cats
+    assert cats['sysmsg#t'] == 'system', cats
+
+    terms = store.extract_terms('接着之前的问题，你认为AI的思考方式怎么才能更像人类？', drop_stop=True)
+    for junk in ('着之', '前的', '的问', '你认', '认为', '的思', '么才', '才能'):
+        assert junk not in terms, (junk, terms)
+    assert '思考' in terms and '人类' in terms, terms
+
+    hits = store.query_memory('你认为AI的思考架构怎么才能更像人脑？', raw)
+    assert hits and '虚构认知架构' in str(hits[0]), hits
+
+
 if __name__ == '__main__':
     with patch.dict(os.environ, {cfg.BGE_DIR_ENV: ''}):
-        for test in [test_generic, test_entity, test_fallback]:
+        for test in [test_generic, test_entity, test_fallback, test_inline_tag_and_particle_noise]:
             with tempfile.TemporaryDirectory() as temp:
                 raw = Path(temp) / 'raw'
                 test(raw)

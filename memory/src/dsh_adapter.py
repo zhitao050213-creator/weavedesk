@@ -17,6 +17,11 @@ import sys
 import time
 from pathlib import Path
 
+try:
+    from compression import zstd as _zstd
+except ImportError:
+    _zstd = None
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import bridge
 import links
@@ -36,6 +41,8 @@ def _extract_text(content) -> str:
             if isinstance(item, str):
                 parts.append(item)
             elif isinstance(item, dict):
+                if item.get('type') in ('reasoning', 'thinking', 'tool-call', 'tool_use', 'tool_result', 'image'):
+                    continue
                 txt = item.get('text') or item.get('content') or ''
                 if isinstance(txt, str):
                     parts.append(txt)
@@ -58,16 +65,38 @@ def _iso_from_mtime(path: Path) -> str:
     return dt.datetime.fromtimestamp(path.stat().st_mtime, tz=dt.timezone.utc).isoformat(timespec='seconds')
 
 
+def _norm_ts(raw_ts, fallback_ts: str) -> str:
+    if isinstance(raw_ts, (int, float)) and raw_ts > 0:
+        sec = raw_ts / 1000.0 if raw_ts > 1e11 else float(raw_ts)
+        return dt.datetime.fromtimestamp(sec, tz=dt.timezone.utc).isoformat(timespec='seconds')
+    if isinstance(raw_ts, str) and raw_ts.strip():
+        return raw_ts.strip()
+    return fallback_ts
+
+
+def _read_session_text(path: Path) -> str:
+    if path.suffix.lower() in ('.zstd', '.zst'):
+        if _zstd is None:
+            return ''
+        try:
+            return _zstd.decompress(path.read_bytes()).decode('utf-8', errors='replace').strip()
+        except Exception:
+            return ''
+    return path.read_text(encoding='utf-8', errors='replace').strip()
+
+
 def _parse_json_session(path: Path) -> tuple:
-    """Parse a generic JSON or JSONL session file into (rows_dict, ids_dict)."""
+    """Parse a generic JSON, JSONL, or DSH v4 .jsonl.zstd session file into (rows_dict, ids_dict)."""
     rows = {}
     ids = {}
-    raw_text = path.read_text(encoding='utf-8', errors='replace').strip()
+    raw_text = _read_session_text(path)
     if not raw_text:
         return rows, ids
 
     records = []
-    if path.suffix.lower() == '.jsonl':
+    suffixes = [s.lower() for s in path.suffixes]
+    is_jsonl = '.jsonl' in suffixes
+    if is_jsonl:
         for line in raw_text.splitlines():
             line = line.strip()
             if not line:
@@ -104,19 +133,42 @@ def _parse_json_session(path: Path) -> tuple:
     for seq, rec in enumerate(records):
         if not isinstance(rec, dict):
             continue
-        # Handle nested event payload shape
-        if 'payload' in rec and isinstance(rec['payload'], dict):
+        rec_type = rec.get('type')
+        if rec_type == 'turn/start' and isinstance(rec.get('data'), dict) and 'turn' in rec['data']:
+            active_turn = f"t{rec['data']['turn']}"
+            continue
+        if rec_type == 'user/message' and isinstance(rec.get('data'), dict):
+            d = rec['data']
+            source = d.get('source')
+            # DSH v4 also records prompts, AGENTS.md and runtime context as
+            # user-role messages. Only the person's own input belongs in memory.
+            if isinstance(source, dict) and source.get('kind') != 'user':
+                continue
+            role = '用户'
+            body = _extract_text(d.get('content'))
+            ts = _norm_ts(rec.get('time'), fallback_ts)
+            mid = str(d.get('id') or f'm{seq:04d}')
+            tid = active_turn if active_turn != 't0' else ''
+        elif rec_type == 'assistant/message' and isinstance(rec.get('data'), dict):
+            d = rec['data']
+            msg = d.get('message') if isinstance(d.get('message'), dict) else d
+            role = '助手'
+            body = _extract_text(msg.get('content'))
+            ts = _norm_ts(rec.get('time'), fallback_ts)
+            mid = str(msg.get('id') or f'm{seq:04d}')
+            tid = f"t{d['turn']}" if 'turn' in d else active_turn
+        elif 'payload' in rec and isinstance(rec['payload'], dict):
             p = rec['payload']
             item = p.get('item') if isinstance(p.get('item'), dict) else p
             role = _norm_role(item.get('role') or item.get('type') or '')
             body = _extract_text(item.get('content') or item.get('text') or '')
-            ts = str(rec.get('timestamp') or item.get('created_at') or fallback_ts)
+            ts = _norm_ts(rec.get('timestamp') or item.get('created_at'), fallback_ts)
             mid = str(item.get('id') or f'm{seq:04d}')
             tid = str(p.get('turn_id') or '')
         else:
             role = _norm_role(rec.get('role') or rec.get('speaker') or rec.get('type') or '')
             body = _extract_text(rec.get('content') or rec.get('text') or rec.get('message') or '')
-            ts = str(rec.get('timestamp') or rec.get('created_at') or rec.get('time') or fallback_ts)
+            ts = _norm_ts(rec.get('timestamp') or rec.get('created_at') or rec.get('time'), fallback_ts)
             mid = str(rec.get('id') or rec.get('message_id') or f'm{seq:04d}')
             tid = str(rec.get('turn_id') or '')
 
@@ -180,10 +232,35 @@ def _parse_markdown_archive(path: Path) -> tuple:
     return rows, ids
 
 
-def _safe_slug(path: Path) -> str:
-    h = hashlib.sha1(path.name.encode('utf-8')).hexdigest()[:12]
-    stem = re.sub(r'[^a-zA-Z0-9_-]+', '-', path.stem).strip('-')[:24]
+def _safe_slug(path: Path, rel_root: Path = None) -> str:
+    key = path.name
+    stem_src = path.stem
+    if rel_root is not None and path.parent != rel_root:
+        try:
+            key = path.relative_to(rel_root).as_posix()
+            stem_src = path.parent.name
+        except ValueError:
+            pass
+    h = hashlib.sha1(key.encode('utf-8')).hexdigest()[:12]
+    stem = re.sub(r'[^a-zA-Z0-9_-]+', '-', stem_src).strip('-')[:24]
     return f'{stem}-{h}' if stem else h
+
+
+def import_session_file(raw_dir: Path, session_file: Path, sessions_dir: Path):
+    """Import one DSH session file. True=written, False=unchanged, None=empty."""
+    rows, ids = _parse_json_session(session_file)
+    if not rows:
+        return None
+    dest = raw_dir / f'dsh-{_safe_slug(session_file, rel_root=sessions_dir)}.json'
+    if dest.exists():
+        old = json.loads(dest.read_text(encoding='utf-8'))
+        if old == rows:
+            links.build(dest, rows, ids)
+            return False
+        rows = {**old, **rows}
+    links.write(dest, rows)
+    links.build(dest, rows, ids)
+    return True
 
 
 def sync_dsh(
@@ -230,23 +307,20 @@ def sync_dsh(
             sdir = Path(env_s).expanduser().resolve()
 
     if sdir and sdir.is_dir():
-        for sf in sorted(list(sdir.rglob('*.jsonl')) + list(sdir.rglob('*.json'))):
+        session_files = sorted(
+            list(sdir.rglob('*.jsonl'))
+            + list(sdir.rglob('*.json'))
+            + list(sdir.rglob('*.jsonl.zstd'))
+            + list(sdir.rglob('*.jsonl.zst'))
+        )
+        for sf in session_files:
             if sf.is_symlink() or sf.name.startswith('.'):
                 continue
-            rows, ids = _parse_json_session(sf)
-            if not rows:
+            imported = import_session_file(raw_dir, sf, sdir)
+            if imported is None:
                 stats['skipped'] += 1
-                continue
-            dest = raw_dir / f'dsh-{_safe_slug(sf)}.json'
-            if dest.exists():
-                old = json.loads(dest.read_text(encoding='utf-8'))
-                if old == rows:
-                    links.build(dest, rows, ids)
-                    continue
-                rows = {**old, **rows}
-            links.write(dest, rows)
-            links.build(dest, rows, ids)
-            stats['sessions_imported'] += 1
+            elif imported:
+                stats['sessions_imported'] += 1
 
     idx_stats = store.sync_index(raw_dir)
     stats['sqlite'] = idx_stats
