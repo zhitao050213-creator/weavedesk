@@ -1,0 +1,2265 @@
+"""WeaveDesk local workspace registry, explainable memory recall, and observability bridge.
+
+Pure Python standard library; reuses memory/src/ directly without modifying its return contracts.
+"""
+from __future__ import annotations
+
+import collections
+import datetime as dt
+import json
+import os
+import re
+import sqlite3
+import sys
+import urllib.request
+from contextlib import closing
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+MEMORY_SRC = REPO_ROOT / 'memory' / 'src'
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(MEMORY_SRC) not in sys.path:
+    sys.path.insert(0, str(MEMORY_SRC))
+
+import associations  # noqa: E402
+import config as cfg  # noqa: E402
+import decisions  # noqa: E402
+import links  # noqa: E402
+import paths  # noqa: E402
+import store  # noqa: E402
+from harness import HarnessError, HarnessManager, OPENAI_PRESETS, RunRequest, estimate_tokens  # noqa: E402
+
+STATUS_LABELS = {
+    'active': '进行中',
+    'paused': '已暂停',
+    'attention': '待裁定',
+}
+DECISION_STATUS_LABELS = {
+    'active': '现行',
+    'pending': '待确认',
+    'superseded': '已替代',
+    'retracted': '已撤回',
+    'conflict': '冲突待裁定',
+    'unverified': '待核实',
+}
+DELIVERABLE_STATUS_LABELS = {
+    'current': '最新',
+    'stale': '前提已变更',
+    'conflict': '冲突待裁定',
+}
+
+
+def _safe_iso_date(ts_str: str) -> str:
+    if not ts_str:
+        return ''
+    return str(ts_str)[:10]
+
+
+IDEA_PREFIX_RE = re.compile(
+    r'^(?:我(?:想|要|打算|准备|计划|希望|有个新想法|有一个想法|想做|想写|想开发|想建|想搞|想研究|想学|想整理)?|'
+    r'帮我(?:做|写|开发|建|设计|规划|研究|整理|搞)?|'
+    r'请(?:帮我)?(?:做|写|开发|建|设计|规划|研究|整理)?|'
+    r'关于|针对|做一个|写一个|开发一个|构建一个|建一个|一个|一款|一套)+'
+)
+
+IDEA_TEMPLATE_RULES = [
+    ('毕业论文', ('论文', '开题', '毕设', '文献综述', '实验章节', '答辩', '期刊', '投稿', '科研')),
+    ('软件开发', ('软件', 'app', '网站', '网页', '插件', '程序', '工具', '系统', '代码', '开发', '客户端', 'api', '脚本')),
+    ('数据分析', ('数据', '分析', '统计', '图表', '实验参数', '模型评估', '回归', '指标', '复盘')),
+    ('产品设计', ('产品', 'prd', '原型', '交互', '界面', 'ui', 'ux', '用户体验', '需求文档')),
+    ('深度调研', ('调研', '竞品', '对比', '行业', '报告', '评测', '分析一下', '市场')),
+    ('长文创作', ('书', '小说', '长文', '公众号', '专栏', '文章', '故事', '剧本', '大纲')),
+    ('学习备考', ('学习', '备考', '考试', '考研', '复习', '背单词', '课程', '刷题', '笔记')),
+    ('会议跟进', ('会议', '纪要', '跟进', '排期', '周报', 'okr', '任务分配', '协作')),
+]
+
+
+def distill_idea_summary(idea_text: str) -> dict:
+    """Distill a user's free-form idea into a concise project title, template, and kickoff plan."""
+    raw = re.sub(r'\s+', ' ', (idea_text or '').strip())
+    if not raw:
+        raise ValueError('请先输入你的新想法')
+
+    # Pick first clause and strip conversational lead-ins
+    first_clause = re.split(r'[。！？!?；;\n]', raw)[0].strip()
+    cleaned = IDEA_PREFIX_RE.sub('', first_clause).strip(' ：:，,、的了呢吧啊呀')
+    if len(cleaned) < 2:
+        cleaned = first_clause.strip(' ：:，,、') or raw
+
+    # Trim trailing filler phrases and keep title crisp (4~14 chars)
+    cleaned = re.sub(r'(?:的想法|的方案|的项目|的计划|怎么样|可以吗|行不行|怎么实现|怎么做)$', '', cleaned).strip()
+    if len(cleaned) > 14:
+        sub = re.split(r'[，,、和与并用来让可以]', cleaned)[0].strip()
+        title = sub[:14] if len(sub) >= 4 else cleaned[:14]
+    else:
+        title = cleaned or '新想法项目'
+    title = title.strip(' ：:，,、的') or '新想法项目'
+
+    low = raw.lower()
+    template = '通用研究'
+    for tpl_name, keywords in IDEA_TEMPLATE_RULES:
+        if any(k in low for k in keywords):
+            template = tpl_name
+            break
+
+    plan_by_tpl = {
+        '软件开发': ('明确核心场景与 MVP 最小闭环边界', '拆解首版界面与底层接口，拉出独立开发分支'),
+        '毕业论文': ('锁定研究问题、核心资料与实验方案口径', '整理文献大纲并登记首条实验方案决定'),
+        '数据分析': ('统一数据源清洗口径与核心评价指标', '跑通首轮基线统计并沉淀参数对照记录'),
+        '产品设计': ('确认核心目标用户与第一版交互草图', '梳理核心用户路径并拍板产品定位'),
+        '深度调研': ('确定调研维度与对比样本清单', '收集一手资料并汇总结构化对比结论'),
+        '长文创作': ('锁定全篇核心论点、结构大纲与风格口径', '先完成第一章试写并把核心设定记入决策账本'),
+        '学习备考': ('盘点知识盲区清单与阶段复习节奏', '按专题拆解子项目并建立高频复盘记忆'),
+        '会议跟进': ('对齐参与方目标、决议清单与时间节点', '把已拍板事项写入重要决策并跟踪阻塞项'),
+        '通用研究': ('拆解该想法的关键前提与第一阶段目标', '补充参考资料并明确下一步可执行动作'),
+    }
+    blocker, next_todo = plan_by_tpl.get(template, plan_by_tpl['通用研究'])
+
+    return {
+        'title': title,
+        'template': template,
+        'blocker': blocker,
+        'next_todo': next_todo,
+    }
+
+
+def _slugify(name: str) -> str:
+    slug = re.sub(r'[^a-zA-Z0-9\u4e00-\u9fff]+', '-', (name or '').strip()).strip('-').lower()
+    return slug or 'project'
+
+
+def _default_resources_for(root: Path) -> list[dict]:
+    candidates = [
+        ('README.md', '项目总览 README'),
+        ('AGENTS.md', '协作与记忆规则 AGENTS'),
+        ('memory/README.md', '记忆引擎说明 V0.5'),
+        ('harness/README.md', '多 Agent 调度层说明'),
+        ('app/README.md', '图形界面层说明'),
+    ]
+    found = []
+    for rel, label in candidates:
+        p = root / rel
+        if p.is_file():
+            found.append({'path': rel, 'label': label, 'checked': True})
+    if not found and root.is_dir():
+        for child in sorted(root.iterdir()):
+            if child.is_file() and not child.name.startswith('.') and child.suffix.lower() in {'.md', '.txt', '.json', '.py'}:
+                found.append({'path': child.name, 'label': child.name, 'checked': True})
+                if len(found) >= 4:
+                    break
+    return found
+
+
+def _raw_dir_for_project(project: dict) -> Path:
+    data_dir = Path(project['data_dir'])
+    return data_dir / 'raw'
+
+
+def _safe_read_json(path: Path, default):
+    if not path.is_file():
+        return default
+    try:
+        return json.loads(path.read_text(encoding='utf-8'))
+    except Exception:
+        return default
+
+
+def _write_json_atomic(path: Path, payload) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+    os.replace(tmp, path)
+
+
+def _list_ollama_models(url: str = cfg.OLLAMA_URL) -> tuple[bool, list[str]]:
+    tags_url = url.replace('/api/generate', '/api/tags')
+    try:
+        req = urllib.request.Request(tags_url, method='GET')
+        with urllib.request.urlopen(req, timeout=0.6) as resp:
+            if resp.status != 200:
+                return False, []
+            data = json.loads(resp.read().decode('utf-8'))
+            names = [str(m.get('name') or '').strip() for m in (data.get('models') or []) if m.get('name')]
+            chat_models = [n for n in names if not n.lower().startswith(('bge-', 'nomic-embed', 'mxbai-embed'))]
+            return True, chat_models or names
+    except Exception:
+        return False, []
+
+
+def _detect_codex_model() -> tuple[str, str]:
+    """Read only non-secret model / reasoning_effort defaults from ~/.codex/config.toml."""
+    cfg_file = Path.home() / '.codex' / 'config.toml'
+    model = ''
+    effort = ''
+    if not cfg_file.is_file():
+        return model, effort
+    try:
+        for raw_line in cfg_file.read_text(encoding='utf-8', errors='ignore').splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith('#'):
+                continue
+            m = re.match(r'^model\s*=\s*["\']([^"\']+)["\']', line)
+            if m and not model:
+                model = m.group(1).strip()
+            e = re.match(r'^model_reasoning_effort\s*=\s*["\']([^"\']+)["\']', line)
+            if e and not effort:
+                effort = e.group(1).strip().lower()
+    except OSError:
+        pass
+    return model, effort
+
+
+def _dedupe_keep_order(items: list[str]) -> list[str]:
+    seen = set()
+    out = []
+    for x in items:
+        s = str(x or '').strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+    return out
+
+
+DEFAULT_AGENT_MODELS = {
+    'Antigravity': ['Gemini 3 Pro (High)', 'Gemini 3 Pro (Medium)', 'Gemini 3 Flash', 'Claude Sonnet 4.5'],
+    'Codex': ['gpt-6.2-sol', 'gpt-5.4', 'o3', 'o4-mini'],
+    'DSH': ['deepseek-chat', 'deepseek-reasoner'],
+    'Ollama': [cfg.OLLAMA_MODEL],
+    'OpenAI-API': ['deepseek-chat', 'deepseek-reasoner', 'gpt-4o-mini', 'gemini-2.5-flash'],
+}
+VALID_EFFORTS = ('low', 'medium', 'high')
+EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高'}
+
+
+DEFAULT_GLOBAL_RULES = [
+    {
+        'id': 'GR-01',
+        'title': '隐私与安全底线',
+        'content': '所有项目均禁止将本地记忆库、私人日志、个人路径或真实密钥提交到公开仓库。',
+        'enabled': True,
+        'created_at': '2026-12-25T20:00:00',
+        'updated_at': '2026-12-25T20:00:00',
+    },
+    {
+        'id': 'GR-02',
+        'title': '事实核验优先于猜测',
+        'content': '所有对话中涉及精确参数、表格、代码实现或历史结论时，须先核对原件或代码，禁止编造与模糊猜测。',
+        'enabled': True,
+        'created_at': '2026-12-25T20:00:00',
+        'updated_at': '2026-12-25T20:00:00',
+    },
+]
+
+
+class AppWorkspace:
+    """Manages WeaveDesk projects, live memory reads, explainable recall, and local state."""
+
+    def __init__(self, repo_root: Path = REPO_ROOT, data_dir: Path | None = None, state_file: Path | None = None):
+        self.repo_root = Path(repo_root).resolve()
+        self.data_dir = Path(data_dir).resolve() if data_dir else (self.repo_root / '.local-memory').resolve()
+        self.state_file = Path(state_file).resolve() if state_file else (self.data_dir / 'app_state.json')
+        self.harness = HarnessManager(self.data_dir)
+        self._ensure_state()
+
+    def _discover_window_subprojects(self, main_proj: dict) -> list[dict]:
+        """Auto-discover existing numbered window_tags (01..09) from local SQLite as sub-projects."""
+        raw_dir, conn = self._open_memory(main_proj)
+        if conn is None:
+            return []
+        tags = []
+        try:
+            rows = conn.execute(
+                """
+                SELECT window_tag, COUNT(*) AS cnt
+                FROM turns
+                WHERE category = 'normal' AND session_id != 'ui-user-decisions'
+                GROUP BY window_tag
+                ORDER BY window_tag ASC
+                """
+            ).fetchall()
+            for r in rows:
+                wt = (r['window_tag'] or '').strip()
+                m = re.match(r'^(\d{2})(.+)$', wt)
+                if m and m.group(1) != '00':
+                    tags.append((m.group(1), m.group(2).strip(), wt))
+        except sqlite3.OperationalError:
+            pass
+        finally:
+            conn.close()
+
+        defaults_meta = {
+            '01': ('产品与竞品', '梳理竞品形态与差异化', '沉淀 V0.1 交互验收清单'),
+            '02': ('系统架构', '跨模块接口边界与状态迁移', '对齐 app/ 与 harness/ 协议'),
+            '03': ('记忆工程', '热温冷粒计算与检索优化', '持续打磨口语去噪与多端同步'),
+            '04': ('多 Agent 调度', 'Mac 原型迁入 harness/ 目录', '接通 Codex / Antigravity / DSH 实时执行'),
+            '05': ('毕业论文流', '论文 6 阶段模板与旧稿防过期', '验证方法稿 stale 联动提醒'),
+            '06': ('工程与验收', 'Windows 并发与回归门禁', '维持全量自动化测试全绿'),
+            '07': ('开发学习', '按需随用随学', '记录 Git/架构实操笔记'),
+        }
+        now_iso = dt.datetime.now().isoformat(timespec='seconds')
+        subs = []
+        for code, short_name, wt in tags:
+            label, blocker, todo = defaults_meta.get(code, (short_name, '', ''))
+            subs.append(
+                {
+                    'id': f"{main_proj['id']}-sub-{code}",
+                    'parent_id': main_proj['id'],
+                    'code': code,
+                    'name': f'{code} {label}',
+                    'window_tag': wt,
+                    'root': main_proj['root'],
+                    'data_dir': main_proj['data_dir'],
+                    'template': main_proj.get('template', '软件开发'),
+                    'status': 'active',
+                    'active_agent': main_proj.get('active_agent') or 'Antigravity',
+                    'active_model': main_proj.get('active_model') or DEFAULT_AGENT_MODELS['Antigravity'][0],
+                    'reasoning_effort': main_proj.get('reasoning_effort') or 'medium',
+                    'blocker': blocker,
+                    'next_todo': todo,
+                    'resources': main_proj.get('resources') or [],
+                    'created_at': now_iso,
+                }
+            )
+        return subs
+
+    def _ensure_state(self) -> None:
+        if self.state_file.is_file():
+            return
+        main_proj = {
+            'id': 'weavedesk',
+            'parent_id': '',
+            'code': '00',
+            'window_tag': '',
+            'name': 'WeaveDesk 织台',
+            'root': str(self.repo_root),
+            'data_dir': str(self.data_dir),
+            'template': '软件开发',
+            'status': 'active',
+            'active_agent': 'Antigravity',
+            'active_model': 'Gemini 3 Pro (High)',
+            'reasoning_effort': 'high',
+            'blocker': 'Slice 1 首页与项目页联调中；DSH 自动归档与手动批量导入的会话范围边界待对齐',
+            'next_todo': '验收首页状态卡/记忆决策分离搜索、项目卡点条与热温冷降级理由，随后接入 Harness 实时对话',
+            'resources': _default_resources_for(self.repo_root),
+            'created_at': dt.datetime.now().isoformat(timespec='seconds'),
+        }
+        subs = self._discover_window_subprojects(main_proj)
+        initial = {
+            'version': 3,
+            'custom_models': {},
+            'global_rules': [dict(r) for r in DEFAULT_GLOBAL_RULES],
+            'projects': [main_proj] + subs,
+        }
+        _write_json_atomic(self.state_file, initial)
+
+    def _load_state(self) -> dict:
+        self._ensure_state()
+        data = _safe_read_json(self.state_file, {'version': 3, 'projects': [], 'global_rules': []})
+        if not isinstance(data, dict) or not isinstance(data.get('projects'), list):
+            return {'version': 3, 'projects': [], 'global_rules': [dict(r) for r in DEFAULT_GLOBAL_RULES]}
+        dirty = False
+        # Upgrade v1 -> v2 seamlessly: add parent_id/code fields & auto-discover 01~07 sub-projects once
+        if int(data.get('version') or 1) < 2:
+            for p in data['projects']:
+                p.setdefault('parent_id', '')
+                p.setdefault('code', '00' if p.get('id') == 'weavedesk' else '')
+                p.setdefault('window_tag', '')
+            main_wd = next((p for p in data['projects'] if p.get('id') == 'weavedesk' and not p.get('parent_id')), None)
+            has_wd_subs = any(p.get('parent_id') == 'weavedesk' for p in data['projects'])
+            if main_wd and not has_wd_subs:
+                discovered = self._discover_window_subprojects(main_wd)
+                existing_ids = {p['id'] for p in data['projects']}
+                for s in discovered:
+                    if s['id'] not in existing_ids:
+                        data['projects'].append(s)
+            data['version'] = 2
+            dirty = True
+        if int(data.get('version') or 2) < 3 or 'global_rules' not in data:
+            if not isinstance(data.get('global_rules'), list):
+                data['global_rules'] = [dict(r) for r in DEFAULT_GLOBAL_RULES]
+            data['version'] = 3
+            dirty = True
+        if dirty:
+            self._save_state(data)
+        return data
+
+    def _active_global_rules(self, state: dict | None = None) -> list[dict]:
+        st = state if state is not None else self._load_state()
+        rules = st.get('global_rules') if isinstance(st.get('global_rules'), list) else []
+        return [dict(r) for r in rules if r.get('enabled', True)]
+
+    def create_global_rule(self, payload: dict) -> dict:
+        title = (payload.get('title') or '').strip()
+        content = (payload.get('content') or '').strip()
+        if not title:
+            raise ValueError('规定标题不能为空')
+        if len(content) < 4:
+            raise ValueError('规定内容至少需要 4 个字符')
+        state = self._load_state()
+        rules = state.setdefault('global_rules', [])
+        existing = {r.get('id') for r in rules}
+        idx = 1
+        while f'GR-{idx:02d}' in existing:
+            idx += 1
+        now_iso = dt.datetime.now().isoformat(timespec='seconds')
+        rule = {
+            'id': f'GR-{idx:02d}',
+            'title': title,
+            'content': content,
+            'enabled': bool(payload.get('enabled', True)),
+            'created_at': now_iso,
+            'updated_at': now_iso,
+        }
+        rules.insert(0, rule)
+        self._save_state(state)
+        return rule
+
+    def update_global_rule(self, rule_id: str, payload: dict) -> dict:
+        state = self._load_state()
+        rules = state.setdefault('global_rules', [])
+        target = next((r for r in rules if r.get('id') == rule_id), None)
+        if target is None:
+            raise KeyError(f'找不到全局规定：{rule_id}')
+        if 'title' in payload:
+            t = str(payload['title'] or '').strip()
+            if not t:
+                raise ValueError('规定标题不能为空')
+            target['title'] = t
+        if 'content' in payload:
+            c = str(payload['content'] or '').strip()
+            if len(c) < 4:
+                raise ValueError('规定内容至少需要 4 个字符')
+            target['content'] = c
+        if 'enabled' in payload:
+            target['enabled'] = bool(payload['enabled'])
+        target['updated_at'] = dt.datetime.now().isoformat(timespec='seconds')
+        self._save_state(state)
+        return dict(target)
+
+    def delete_global_rule(self, rule_id: str) -> dict:
+        state = self._load_state()
+        rules = state.setdefault('global_rules', [])
+        before = len(rules)
+        state['global_rules'] = [r for r in rules if r.get('id') != rule_id]
+        if len(state['global_rules']) == before:
+            raise KeyError(f'找不到全局规定：{rule_id}')
+        self._save_state(state)
+        return {'deleted': rule_id}
+
+    def _save_state(self, state: dict) -> None:
+        _write_json_atomic(self.state_file, state)
+
+    def _find_project(self, project_id: str) -> tuple[dict, dict]:
+        state = self._load_state()
+        for proj in state['projects']:
+            if proj['id'] == project_id:
+                return state, proj
+        if state['projects'] and not project_id:
+            return state, state['projects'][0]
+        raise KeyError(f'Project not found: {project_id}')
+
+    def _open_memory(self, project: dict) -> tuple[Path, sqlite3.Connection | None]:
+        raw_dir = _raw_dir_for_project(project)
+        db_file = paths.db_path_for(raw_dir)
+        if raw_dir.is_dir():
+            store.sync_index(raw_dir)
+            return raw_dir, store.connect(raw_dir)
+        if db_file.is_file():
+            return raw_dir, store.connect(raw_dir)
+        return raw_dir, None
+
+    def _project_decisions(self, project: dict) -> list[dict]:
+        raw_dir = _raw_dir_for_project(project)
+        if not raw_dir.is_dir() and not paths.db_path_for(raw_dir).is_file():
+            return []
+        try:
+            items = decisions.compute_states(raw_dir)
+        except Exception:
+            return []
+        out = []
+        for item in items:
+            row = dict(item)
+            row['project_id'] = project['id']
+            row['project_name'] = project['name']
+            row['status_label'] = DECISION_STATUS_LABELS.get(row.get('status', ''), row.get('status', ''))
+            out.append(row)
+        return out
+
+    def _project_deliverables(self, project: dict, conn: sqlite3.Connection | None, decs: list[dict]) -> list[dict]:
+        root = Path(project['root'])
+        by_path: dict[str, dict] = {}
+
+        # 1. Decision dependencies (highest signal: carry stale/conflict alerts)
+        for d in decs:
+            for dep in d.get('dependencies') or []:
+                ref = (dep.get('target_ref') or '').replace('\\', '/').strip()
+                if not ref:
+                    continue
+                st = dep.get('status') or 'current'
+                entry = by_path.setdefault(
+                    ref,
+                    {
+                        'path': ref,
+                        'source': 'decision_dep',
+                        'source_label': '决策绑定稿件',
+                        'status': st,
+                        'status_label': DELIVERABLE_STATUS_LABELS.get(st, st),
+                        'linked_decision': d.get('event_id', ''),
+                        'linked_topic': d.get('topic', ''),
+                        'linked_turn_uid': '',
+                        'updated_at': d.get('occurred_at', '')[:19],
+                    },
+                )
+                if st in ('conflict', 'stale'):
+                    entry['status'] = st
+                    entry['status_label'] = DELIVERABLE_STATUS_LABELS.get(st, st)
+                    entry['linked_decision'] = d.get('event_id', '')
+                    entry['linked_topic'] = d.get('topic', '')
+
+        # 2. V0.5 turn_files (verified file edits captured by Stop hook)
+        if conn is not None:
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT tf.path, tf.turn_uid, t.created_at, t.source
+                    FROM turn_files tf
+                    LEFT JOIN turns t ON t.turn_uid = tf.turn_uid
+                    ORDER BY COALESCE(t.ts, 0) DESC, tf.path ASC
+                    LIMIT 30
+                    """
+                ).fetchall()
+                for r in rows:
+                    rel = (r['path'] or '').replace('\\', '/').strip()
+                    if not rel:
+                        continue
+                    if rel in by_path:
+                        if not by_path[rel]['linked_turn_uid']:
+                            by_path[rel]['linked_turn_uid'] = r['turn_uid']
+                        continue
+                    by_path[rel] = {
+                        'path': rel,
+                        'source': 'turn_files',
+                        'source_label': f"AI 交付 ({r['source'] or 'Hook'})",
+                        'status': 'current',
+                        'status_label': '已核实改动',
+                        'linked_decision': '',
+                        'linked_topic': '',
+                        'linked_turn_uid': r['turn_uid'] or '',
+                        'updated_at': (r['created_at'] or '')[:19],
+                    }
+            except sqlite3.OperationalError:
+                pass
+
+        # 3. Fallback: recently modified project deliverables so new/fresh workspaces aren't empty
+        if len(by_path) < 4 and root.is_dir():
+            ignore_dirs = {'.git', '.local-memory', '.worktrees', '__pycache__', '.venv', 'node_modules'}
+            candidates = []
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in ignore_dirs and not d.startswith('.')]
+                for fn in filenames:
+                    if fn.startswith('.') or fn.endswith(('.pyc', '.sqlite', '.sqlite-wal', '.sqlite-shm')):
+                        continue
+                    fp = Path(dirpath) / fn
+                    try:
+                        mtime = fp.stat().st_mtime
+                    except OSError:
+                        continue
+                    rel = fp.relative_to(root).as_posix()
+                    candidates.append((mtime, rel))
+            candidates.sort(reverse=True)
+            for mtime, rel in candidates[:6]:
+                if rel in by_path:
+                    continue
+                by_path[rel] = {
+                    'path': rel,
+                    'source': 'workspace',
+                    'source_label': '工作区文件',
+                    'status': 'current',
+                    'status_label': '工作区最新',
+                    'linked_decision': '',
+                    'linked_topic': '',
+                    'linked_turn_uid': '',
+                    'updated_at': dt.datetime.fromtimestamp(mtime).isoformat(timespec='seconds'),
+                }
+                if len(by_path) >= 8:
+                    break
+
+        out = []
+        for rel, item in by_path.items():
+            full = root / rel
+            item['exists'] = full.is_file()
+            if item['exists'] and not item['updated_at']:
+                try:
+                    item['updated_at'] = dt.datetime.fromtimestamp(full.stat().st_mtime).isoformat(timespec='seconds')
+                except OSError:
+                    pass
+            out.append(item)
+
+        priority = {'conflict': 0, 'stale': 1, 'current': 2}
+        out.sort(key=lambda x: (priority.get(x['status'], 2), x['source'] != 'decision_dep', x['source'] != 'turn_files', -(len(x['updated_at']) > 0), x['updated_at']), reverse=False)
+        # Keep urgent status first, otherwise most recently updated first
+        urgent = [x for x in out if x['status'] in ('conflict', 'stale')]
+        normal = sorted([x for x in out if x['status'] not in ('conflict', 'stale')], key=lambda x: x.get('updated_at') or '', reverse=True)
+        return (urgent + normal)[:12]
+
+    def _collect_project_card(self, project: dict) -> tuple[dict, list[dict], list[dict], list[dict], list[dict]]:
+        raw_dir, conn = self._open_memory(project)
+        decs = self._project_decisions(project)
+        deliverables = self._project_deliverables(project, conn, decs)
+
+        turn_count = 0
+        est_tokens = 0
+        recent_turns = []
+        hot_candidates = []
+        daily_rows = []
+        latest_turn = None
+
+        decision_terms = set()
+        for d in decs:
+            if d.get('status') in ('active', 'pending', 'conflict'):
+                decision_terms.update(store.extract_terms(d.get('topic', '') + ' ' + d.get('summary', ''), drop_stop=True).keys())
+        decision_terms = {t for t in decision_terms if len(t) >= cfg.MIN_TERM and t not in store.WEAK_GENERIC_TERMS}
+
+        if conn is not None:
+            try:
+                wt_filter = (project.get('window_tag') or '').strip() if project.get('parent_id') else ''
+                if wt_filter:
+                    rows = conn.execute(
+                        """
+                        SELECT turn_uid, session_id, period_id, source, window_tag, created_at, ts,
+                               prompt_clean, answer_clean, clue, summary
+                        FROM turns
+                        WHERE category = 'normal' AND session_id != 'ui-user-decisions' AND window_tag = ?
+                        ORDER BY ts DESC, turn_seq DESC
+                        """,
+                        (wt_filter,),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """
+                        SELECT turn_uid, session_id, period_id, source, window_tag, created_at, ts,
+                               prompt_clean, answer_clean, clue, summary
+                        FROM turns
+                        WHERE category = 'normal' AND session_id != 'ui-user-decisions'
+                        ORDER BY ts DESC, turn_seq DESC
+                        """
+                    ).fetchall()
+                files_by_uid: dict[str, int] = {}
+                try:
+                    for fr in conn.execute('SELECT turn_uid, COUNT(*) AS cnt FROM turn_files GROUP BY turn_uid').fetchall():
+                        files_by_uid[fr['turn_uid']] = int(fr['cnt'])
+                except sqlite3.OperationalError:
+                    pass
+                period_counts: dict[str, int] = {}
+                try:
+                    for pr in conn.execute('SELECT period_id, turn_count FROM periods').fetchall():
+                        period_counts[pr['period_id']] = int(pr['turn_count'] or 1)
+                except sqlite3.OperationalError:
+                    pass
+
+                turn_count = len(rows)
+                latest_ts = max((float(r['ts'] or 0.0) for r in rows), default=0.0)
+                for r in rows:
+                    p_clean = (r['prompt_clean'] or '').strip()
+                    a_clean = (r['answer_clean'] or '').strip()
+                    p_tok = estimate_tokens(p_clean)
+                    a_tok = estimate_tokens(a_clean)
+                    t_tok = p_tok + a_tok
+                    est_tokens += t_tok
+                    daily_rows.append((_safe_iso_date(r['created_at']), t_tok, r['source'] or 'Unknown'))
+
+                    item = {
+                        'turn_uid': r['turn_uid'],
+                        'session_id': r['session_id'],
+                        'project_id': project['id'],
+                        'project_name': project['name'],
+                        'source': r['source'] or 'Unknown',
+                        'window_tag': r['window_tag'] or '通用',
+                        'created_at': (r['created_at'] or '')[:19],
+                        'date': _safe_iso_date(r['created_at']),
+                        'prompt_preview': p_clean.replace('\n', ' ')[:110],
+                        'clue': r['clue'] or '',
+                        'summary': (r['summary'] or a_clean.replace('\n', ' ')[:140]),
+                        'answer_chars': len(a_clean),
+                        'est_tokens': t_tok,
+                    }
+                    if len(recent_turns) < 30:
+                        recent_turns.append(item)
+
+                    # Compute Recent Hot Memory score for Home right-column Memory Bank
+                    ts_val = float(r['ts'] or 0.0)
+                    age_hours = max(0.0, (latest_ts - ts_val) / 3600.0) if latest_ts > 0 and ts_val > 0 else 999.0
+                    if age_hours <= 24:
+                        recency = 3.2
+                        recency_tag = '近 24h'
+                    elif age_hours <= 72:
+                        recency = 2.2
+                        recency_tag = '近 3 天'
+                    elif age_hours <= 168:
+                        recency = 1.2
+                        recency_tag = '近 7 天'
+                    else:
+                        recency = 0.3
+                        recency_tag = '历史'
+
+                    substance = 0.0
+                    reasons = []
+                    f_cnt = files_by_uid.get(r['turn_uid'], 0)
+                    if f_cnt > 0:
+                        substance += 2.8
+                        reasons.append(f'关联 {f_cnt} 个交付文件')
+                    if r['clue'] or r['summary']:
+                        substance += 1.6
+                        reasons.append('已提炼线索/摘要')
+                    if len(a_clean) >= 600:
+                        substance += 2.0
+                        reasons.append('高信息密度')
+                    elif len(a_clean) >= 260:
+                        substance += 1.0
+                        reasons.append('实质讨论')
+                    if period_counts.get(r['period_id'], 1) >= 3:
+                        substance += 0.8
+                        reasons.append('活跃讨论周期')
+                    if decision_terms:
+                        row_terms = store.extract_terms(p_clean + ' ' + a_clean[:600], drop_stop=True)
+                        if len(decision_terms.intersection(row_terms.keys())) >= 2:
+                            substance += 1.5
+                            reasons.append('呼应重要决策')
+
+                    chatter_penalty = -3.0 if (len(a_clean) < 220 and f_cnt == 0 and not r['clue']) else 0.0
+                    hot_score = round(recency + substance + chatter_penalty, 2)
+                    is_hot = hot_score >= 4.5 and substance >= 2.0
+                    hot_item = dict(item)
+                    hot_item['memory_tier'] = 'hot' if is_hot else 'warm'
+                    hot_item['memory_tier_label'] = '🔴 最近热记忆' if is_hot else '🟡 温记忆'
+                    hot_item['hot_score'] = hot_score
+                    hot_item['hot_reason'] = ' · '.join([recency_tag] + reasons[:2]) if reasons else recency_tag
+                    hot_item['_ts'] = ts_val
+                    hot_candidates.append(hot_item)
+
+                if recent_turns:
+                    latest_turn = recent_turns[0]
+            finally:
+                conn.close()
+
+        stale_count = sum(1 for d in decs for dep in (d.get('dependencies') or []) if dep.get('status') == 'stale')
+        conflict_count = sum(1 for d in decs if d.get('status') == 'conflict') + sum(
+            1 for d in decs for dep in (d.get('dependencies') or []) if dep.get('status') == 'conflict'
+        )
+        active_dec_count = sum(1 for d in decs if d.get('status') == 'active')
+        pending_dec_count = sum(1 for d in decs if d.get('status') == 'pending')
+
+        base_status = project.get('status', 'active')
+        if base_status not in ('active', 'paused'):
+            base_status = 'active'
+        effective_status = 'attention' if (conflict_count > 0 or stale_count > 0) else base_status
+
+        recent_file = deliverables[0]['path'] if deliverables else ''
+        recent_summary = ''
+        recent_at = project.get('updated_at') or project.get('created_at') or ''
+        recent_source = ''
+        if latest_turn:
+            recent_summary = latest_turn['prompt_preview'] or latest_turn['summary']
+            recent_at = latest_turn['created_at']
+            recent_source = latest_turn['source']
+        elif recent_file:
+            recent_summary = f'最近更新文件：{recent_file}'
+            recent_at = deliverables[0].get('updated_at') or recent_at
+
+        card = {
+            'id': project['id'],
+            'parent_id': project.get('parent_id') or '',
+            'code': project.get('code') or '',
+            'window_tag': project.get('window_tag') or '',
+            'name': project['name'],
+            'root': project['root'],
+            'data_dir': project['data_dir'],
+            'template': project.get('template', '通用研究'),
+            'status': base_status,
+            'effective_status': effective_status,
+            'status_label': STATUS_LABELS.get(effective_status, '进行中'),
+            'active_agent': project.get('active_agent') or 'Antigravity',
+            'active_model': project.get('active_model') or DEFAULT_AGENT_MODELS['Antigravity'][0],
+            'reasoning_effort': project.get('reasoning_effort') or 'medium',
+            'blocker': project.get('blocker', ''),
+            'next_todo': project.get('next_todo', ''),
+            'stats': {
+                'turn_count': turn_count,
+                'decision_count': len(decs),
+                'active_decision_count': active_dec_count,
+                'pending_decision_count': pending_dec_count,
+                'stale_count': stale_count,
+                'conflict_count': conflict_count,
+                'deliverable_count': len(deliverables),
+                'estimated_tokens': est_tokens,
+            },
+            'recent_activity': {
+                'summary': recent_summary or '尚无对话记录，点此进入开始第一轮协作',
+                'updated_at': recent_at[:19],
+                'source': recent_source,
+                'recent_file': recent_file,
+                'latest_turn_uid': latest_turn['turn_uid'] if latest_turn else '',
+                'latest_session_id': latest_turn['session_id'] if latest_turn else '',
+            },
+        }
+        return card, recent_turns, hot_candidates, decs, daily_rows
+
+    def _build_calendar(self, daily_rows: list[tuple[str, int, str]], days: int = 56) -> dict:
+        today = dt.date.today()
+        # Align to complete weeks ending on this Sunday (or today's week) so columns are clean 7-row weeks
+        end_date = today
+        start_date = end_date - dt.timedelta(days=days - 1)
+        # Shift start back to Monday for clean vertical week columns
+        start_date -= dt.timedelta(days=start_date.weekday())
+
+        by_day = collections.defaultdict(lambda: {'tokens': 0, 'turns': 0, 'sources': collections.Counter()})
+        for d_str, tok, src in daily_rows:
+            if not d_str:
+                continue
+            by_day[d_str]['tokens'] += tok
+            by_day[d_str]['turns'] += 1
+            by_day[d_str]['sources'][src] += 1
+
+        # Compute quantile thresholds on non-zero days inside window
+        cells = []
+        nonzero_tokens = []
+        cur = start_date
+        while cur <= end_date:
+            key = cur.isoformat()
+            info = by_day.get(key)
+            tok = info['tokens'] if info else 0
+            if tok > 0:
+                nonzero_tokens.append(tok)
+            cells.append((cur, key, tok, info['turns'] if info else 0, dict(info['sources']) if info else {}))
+            cur += dt.timedelta(days=1)
+
+        max_tok = max(nonzero_tokens) if nonzero_tokens else 0
+        sorted_nz = sorted(nonzero_tokens)
+
+        def level_for(tok: int) -> int:
+            if tok <= 0 or max_tok <= 0:
+                return 0
+            if len(sorted_nz) >= 4:
+                q1 = sorted_nz[len(sorted_nz) // 4]
+                q2 = sorted_nz[len(sorted_nz) // 2]
+                q3 = sorted_nz[(len(sorted_nz) * 3) // 4]
+                if tok <= q1:
+                    return 1
+                if tok <= q2:
+                    return 2
+                if tok <= q3:
+                    return 3
+                return 4
+            ratio = tok / max_tok
+            if ratio <= 0.25:
+                return 1
+            if ratio <= 0.5:
+                return 2
+            if ratio <= 0.75:
+                return 3
+            return 4
+
+        weeks = []
+        week_buf = []
+        total_window_tokens = 0
+        peak_day = None
+        for d_obj, key, tok, turns, srcs in cells:
+            total_window_tokens += tok
+            cell = {
+                'date': key,
+                'weekday': d_obj.weekday(),
+                'tokens': tok,
+                'turns': turns,
+                'level': level_for(tok),
+                'sources': srcs,
+            }
+            if tok > 0 and (peak_day is None or tok > peak_day['tokens']):
+                peak_day = {'date': key, 'tokens': tok, 'turns': turns}
+            week_buf.append(cell)
+            if len(week_buf) == 7:
+                weeks.append(week_buf)
+                week_buf = []
+        if week_buf:
+            weeks.append(week_buf)
+
+        return {
+            'start_date': start_date.isoformat(),
+            'end_date': end_date.isoformat(),
+            'total_tokens': total_window_tokens,
+            'peak_day': peak_day,
+            'mode': '估算 Token（按原文字符折算，接入 Harness 后自动切精确统计）',
+            'weeks': weeks,
+        }
+
+    def _build_agent_catalog(self, state: dict | None = None) -> list[dict]:
+        st = state if state is not None else self._load_state()
+        custom = st.get('custom_models') if isinstance(st.get('custom_models'), dict) else {}
+        codex_model, codex_effort = _detect_codex_model()
+        h_pub = self.harness.get_public_config()
+        ol_base = h_pub['ollama']['base_url']
+        ol_default = h_pub['ollama']['default_model']
+        ollama_online, ollama_models = _list_ollama_models(f'{ol_base}/api/generate')
+        dsh_dir = paths.dsh_sessions_dir()
+        cli_st = self.harness.cli_statuses()
+        ag_cli = cli_st['Antigravity']
+        cx_cli = cli_st['Codex']
+        dsh_cli = cli_st['DSH']
+
+        oa_pub = h_pub['openai_compat']
+        preset_models = list(OPENAI_PRESETS.get(oa_pub['preset'], OPENAI_PRESETS['custom'])['models'])
+        oa_models = _dedupe_keep_order(
+            [oa_pub['default_model']]
+            + list(custom.get('OpenAI-API') or [])
+            + preset_models
+            + DEFAULT_AGENT_MODELS['OpenAI-API']
+        )
+
+        ag_models = _dedupe_keep_order(list(custom.get('Antigravity') or []) + DEFAULT_AGENT_MODELS['Antigravity'])
+        cx_models = _dedupe_keep_order(
+            ([codex_model] if codex_model else []) + list(custom.get('Codex') or []) + DEFAULT_AGENT_MODELS['Codex']
+        )
+        dsh_models = _dedupe_keep_order(list(custom.get('DSH') or []) + DEFAULT_AGENT_MODELS['DSH'])
+        ol_models = _dedupe_keep_order(
+            ollama_models + [ol_default] + list(custom.get('Ollama') or []) + DEFAULT_AGENT_MODELS['Ollama']
+        )
+
+        ag_hook = (self.repo_root / '.agents' / 'hooks.json').is_file()
+        cx_hook = (self.repo_root / '.codex' / 'hooks.json').is_file()
+        dsh_has_dir = bool(dsh_dir and dsh_dir.is_dir())
+
+        return [
+            {
+                'id': 'Antigravity',
+                'name': 'Antigravity',
+                'ready': ag_hook or bool(ag_cli['ok']),
+                'can_execute': bool(ag_cli['ok']),
+                'detail': (
+                    '已配置钩子 · CLI 可直接执行'
+                    if (ag_hook and ag_cli['ok'])
+                    else ('CLI 可直接执行' if ag_cli['ok'] else ('已配置 .agents/hooks.json（可在设置指定 CLI 路径）' if ag_hook else '未检测到项目钩子或 CLI'))
+                ),
+                'detected_model': ag_models[0],
+                'detected_effort': 'high',
+                'supports_effort': True,
+                'models': ag_models,
+            },
+            {
+                'id': 'Codex',
+                'name': 'Codex',
+                'ready': cx_hook or bool(cx_cli['ok']),
+                'can_execute': bool(cx_cli['ok']),
+                'detail': (
+                    '已配置钩子 · CLI 可直接执行'
+                    if (cx_hook and cx_cli['ok'])
+                    else ('CLI 可直接执行' if cx_cli['ok'] else ('已配置 .codex/hooks.json（可在设置指定 CLI 路径）' if cx_hook else '未检测到项目钩子或 CLI'))
+                ),
+                'detected_model': codex_model or cx_models[0],
+                'detected_effort': codex_effort if codex_effort in VALID_EFFORTS else 'medium',
+                'supports_effort': True,
+                'models': cx_models,
+            },
+            {
+                'id': 'DSH',
+                'name': 'DSH',
+                'ready': dsh_has_dir or bool(dsh_cli['ok']),
+                'can_execute': bool(dsh_cli['ok']),
+                'detail': (
+                    f'已发现会话目录 ({dsh_dir.name}) · CLI 可直接执行'
+                    if (dsh_has_dir and dsh_cli['ok'])
+                    else ('CLI 可直接执行' if dsh_cli['ok'] else (f'已发现会话目录 ({dsh_dir.name})' if dsh_has_dir else '未检测到 ~/.dsh/sessions 或 CLI'))
+                ),
+                'detected_model': dsh_models[0],
+                'detected_effort': '',
+                'supports_effort': False,
+                'models': dsh_models,
+            },
+            {
+                'id': 'Ollama',
+                'name': 'Ollama 本地',
+                'ready': ollama_online,
+                'can_execute': True,
+                'detail': f'本机在线 · 可直接对话（{len(ollama_models)} 个模型）' if ollama_online else '未启动（可在设置修改地址并测试）',
+                'detected_model': ol_models[0],
+                'detected_effort': '',
+                'supports_effort': False,
+                'models': ol_models,
+            },
+            {
+                'id': 'OpenAI-API',
+                'name': 'OpenAI 兼容 API',
+                'ready': bool(oa_pub['has_api_key']),
+                'can_execute': True,
+                'detail': (
+                    f"已配置 Key ({oa_pub['api_key_preview']}) · 可直接对话"
+                    if oa_pub['has_api_key']
+                    else '未配置 API Key（点击设置填写后可直接对话）'
+                ),
+                'detected_model': oa_models[0],
+                'detected_effort': '',
+                'supports_effort': False,
+                'models': oa_models,
+            },
+        ]
+
+    def add_custom_model(self, agent: str, model: str) -> list[dict]:
+        ag = (agent or '').strip()
+        mod = (model or '').strip()
+        if ag not in DEFAULT_AGENT_MODELS:
+            raise ValueError(f'未知 Agent：{ag}')
+        if not mod:
+            raise ValueError('模型名称不能为空')
+        state = self._load_state()
+        custom = state.setdefault('custom_models', {})
+        lst = list(custom.get(ag) or [])
+        if mod not in lst:
+            lst.insert(0, mod)
+        custom[ag] = lst
+        self._save_state(state)
+        return self._build_agent_catalog(state)
+
+    def _system_status(self, state: dict | None = None) -> dict:
+        sync_meta = _safe_read_json(self.data_dir / 'sync_meta.json', {})
+        last_sync = sync_meta.get('last_sync') or {}
+        catalog = self._build_agent_catalog(state)
+        ollama_entry = next((a for a in catalog if a['id'] == 'Ollama'), None)
+        return {
+            'repo_root': str(self.repo_root),
+            'data_dir': str(self.data_dir),
+            'sync': {
+                'configured': (self.data_dir / 'sync_config.json').is_file() or bool(last_sync),
+                'status': last_sync.get('status', 'not-configured'),
+                'timestamp': (last_sync.get('timestamp') or '')[:19],
+                'device_id': (sync_meta.get('device_id') or '')[:10],
+            },
+            'agents': catalog,
+            'agent_catalog': catalog,
+            'ollama_online': bool(ollama_entry and ollama_entry['ready']),
+            'harness': self.harness.get_public_config(),
+            'memory_rules': {
+                'hot_min': cfg.HOT_MIN,
+                'warm_min': cfg.WARM_MIN,
+                'hot_hits': cfg.HOT_HITS,
+                'single_hot_min': cfg.SINGLE_HOT_MIN,
+                'second_hot_min': cfg.SECOND_HOT_MIN,
+                'hot_periods': cfg.HOT_PERIODS,
+                'warm_periods': cfg.WARM_PERIODS,
+                'context_limit': cfg.CONTEXT_LIMIT,
+                'primary_answer_cap': cfg.PRIMARY_ANSWER,
+                'hot_answer_cap': cfg.HOT_ANSWER,
+                'warm_summary_cap': cfg.WARM_SUMMARY,
+            },
+        }
+
+    def get_home(self, q: str = '', date_filter: str = '', project_filter: str = '') -> dict:
+        state = self._load_state()
+        q_clean = (q or '').strip()
+        date_clean = (date_filter or '').strip()
+        proj_clean = (project_filter or '').strip()
+
+        main_cards = []
+        sub_cards_by_parent = collections.defaultdict(list)
+        all_cards_flat = []
+        per_project_latest = []
+        all_hot_candidates = []
+        all_decisions = []
+        all_daily = []
+        searched_memories = []
+        seen_data_dirs = set()
+
+        for proj in state['projects']:
+            is_sub = bool(proj.get('parent_id'))
+            card, recent_turns, hot_cands, decs, daily_rows = self._collect_project_card(proj)
+            all_cards_flat.append(card)
+            if is_sub:
+                sub_cards_by_parent[proj['parent_id']].append(card)
+                continue
+
+            main_cards.append(card)
+            norm_dd = str(Path(proj['data_dir']).resolve()).lower()
+            is_unique_dd = norm_dd not in seen_data_dirs
+            seen_data_dirs.add(norm_dd)
+            if is_unique_dd:
+                all_daily.extend(daily_rows)
+
+            if not proj_clean or proj['id'] == proj_clean:
+                if is_unique_dd:
+                    all_hot_candidates.extend(hot_cands)
+                    all_decisions.extend(decs)
+
+                # Pick exactly ONE latest conversation turn for this Main Project
+                if date_clean:
+                    day_matches = [m for m in hot_cands if m.get('date') == date_clean]
+                    if day_matches:
+                        day_matches.sort(key=lambda x: x.get('_ts', 0.0), reverse=True)
+                        chosen = dict(day_matches[0])
+                        chosen.pop('_ts', None)
+                        chosen['has_conversation'] = True
+                        per_project_latest.append(chosen)
+                else:
+                    if recent_turns:
+                        chosen = dict(recent_turns[0])
+                        chosen['has_conversation'] = True
+                        per_project_latest.append(chosen)
+                    else:
+                        per_project_latest.append(
+                            {
+                                'turn_uid': '',
+                                'session_id': '',
+                                'project_id': proj['id'],
+                                'project_name': proj['name'],
+                                'source': proj.get('active_agent') or 'Antigravity',
+                                'window_tag': proj.get('template') or '新项目',
+                                'created_at': (proj.get('updated_at') or proj.get('created_at') or '')[:19],
+                                'date': _safe_iso_date(proj.get('updated_at') or proj.get('created_at') or ''),
+                                'prompt_preview': '尚无对话记录，点此开启第一轮协作',
+                                'clue': '',
+                                'summary': '',
+                                'answer_chars': 0,
+                                'est_tokens': 0,
+                                'has_conversation': False,
+                            }
+                        )
+
+                if q_clean and is_unique_dd:
+                    raw_dir = _raw_dir_for_project(proj)
+                    if raw_dir.is_dir() or paths.db_path_for(raw_dir).is_file():
+                        hits = store.search_index(q_clean, raw_dir, limit=18)
+                        tokens_by_uid = {}
+                        if hits:
+                            turn_uids = [hit['turn_uid'] for hit in hits]
+                            placeholders = ','.join('?' for _ in turn_uids)
+                            with closing(store.connect(raw_dir)) as conn:
+                                rows = conn.execute(
+                                    f'SELECT turn_uid, prompt_clean, answer_clean FROM turns '
+                                    f'WHERE turn_uid IN ({placeholders})', turn_uids,
+                                )
+                                tokens_by_uid = {
+                                    row['turn_uid']: estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
+                                    for row in rows
+                                }
+                        for idx_h, hit in enumerate(hits):
+                            hit['project_id'] = proj['id']
+                            hit['project_name'] = proj['name']
+                            hit['date'] = _safe_iso_date(hit.get('created_at', ''))
+                            hit['est_tokens'] = tokens_by_uid.get(
+                                hit['turn_uid'], estimate_tokens(hit.get('prompt_preview', ''))
+                            )
+                            hit['memory_tier'] = 'hot' if idx_h < 3 else 'warm'
+                            hit['memory_tier_label'] = '🔴 检索热命中' if idx_h < 3 else '🟡 检索温命中'
+                            hit['hot_reason'] = f'关键词「{q_clean}」匹配'
+                            searched_memories.append(hit)
+
+        for mc in main_cards:
+            subs = sub_cards_by_parent.get(mc['id'], [])
+            subs.sort(key=lambda s: (s.get('code') or '99', s.get('name') or ''))
+            mc['subprojects'] = subs
+        project_cards = main_cards
+
+        # Active projects with conversations first (newest first), then newly created projects
+        per_project_latest.sort(
+            key=lambda x: (1 if x.get('has_conversation') else 0, x.get('created_at') or ''),
+            reverse=True,
+        )
+        recent_filtered = per_project_latest
+
+        # Global rules list (applies to ALL projects & ALL conversations, searchable on Home)
+        all_global_rules = list(state.get('global_rules') or [])
+        if q_clean:
+            q_low = q_clean.lower()
+            global_rules_out = [
+                r
+                for r in all_global_rules
+                if q_low in (r.get('title', '') + ' ' + r.get('content', '') + ' ' + r.get('id', '')).lower()
+            ]
+        else:
+            global_rules_out = all_global_rules
+
+        # Decisions list (kept for project-level reference / backward compatibility)
+        if q_clean:
+            q_low = q_clean.lower()
+            decisions_out = [
+                d
+                for d in all_decisions
+                if q_low in (d.get('topic', '') + ' ' + d.get('summary', '') + ' ' + d.get('quote', '') + ' ' + d.get('event_id', '')).lower()
+            ]
+        else:
+            decisions_out = all_decisions
+
+        # Memories list: prioritize most recent Hot Memories by default (not duplicating Left raw chat!)
+        if q_clean:
+            memories_out = searched_memories
+            if date_clean:
+                memories_out = [m for m in memories_out if m.get('date') == date_clean]
+        else:
+            pool = [m for m in all_hot_candidates if m.get('date') == date_clean] if date_clean else all_hot_candidates
+            hot_only = [m for m in pool if m.get('memory_tier') == 'hot']
+            warm_only = [m for m in pool if m.get('memory_tier') != 'hot']
+            # Within recent hot memories, favor highest recent heat score first (recency + deliverables + decision relevance)
+            hot_only.sort(key=lambda x: (x.get('hot_score', 0.0), x.get('_ts', 0.0)), reverse=True)
+            warm_only.sort(key=lambda x: (x.get('hot_score', 0.0), x.get('_ts', 0.0)), reverse=True)
+            memories_out = []
+            for m in (hot_only + warm_only)[:18]:
+                clean_m = dict(m)
+                clean_m.pop('_ts', None)
+                memories_out.append(clean_m)
+
+        # Real per-Agent turn & token aggregation across all projects
+        agent_usage = collections.defaultdict(lambda: {'turns': 0, 'tokens': 0})
+        for _, tok, src in all_daily:
+            key = src or 'Unknown'
+            agent_usage[key]['turns'] += 1
+            agent_usage[key]['tokens'] += tok
+
+        total_turns_all = sum(p['stats']['turn_count'] for p in project_cards)
+        total_decisions_all = len(all_decisions)
+        total_deliverables_all = sum(p['stats']['deliverable_count'] for p in project_cards)
+        active_projects_cnt = sum(1 for p in project_cards if p['status'] == 'active')
+        attention_projects_cnt = sum(1 for p in project_cards if p['effective_status'] == 'attention')
+
+        total_subprojects_cnt = sum(len(p.get('subprojects') or []) for p in project_cards)
+
+        return {
+            'projects': project_cards,
+            'all_projects': all_cards_flat,
+            'recent_conversations': recent_filtered[:12],
+            'calendar': self._build_calendar(all_daily),
+            'global_rules': global_rules_out,
+            'decisions': decisions_out,
+            'memories': memories_out,
+            'overview': {
+                'active_projects': active_projects_cnt,
+                'attention_projects': attention_projects_cnt,
+                'total_projects': len(project_cards),
+                'total_subprojects': total_subprojects_cnt,
+                'total_global_rules': sum(1 for r in all_global_rules if r.get('enabled', True)),
+                'total_turns': total_turns_all,
+                'total_decisions': total_decisions_all,
+                'total_deliverables': total_deliverables_all,
+                'agent_usage': dict(agent_usage),
+            },
+            'filters': {
+                'q': q_clean,
+                'date': date_clean,
+                'project_id': proj_clean,
+            },
+            'system': self._system_status(state),
+        }
+
+    def explain_recall(
+        self,
+        project_id: str,
+        query: str,
+        current_session_id: str = '',
+        use_memory: bool = True,
+    ) -> dict:
+        """Adapt the engine's selected turns to the desktop preview contract."""
+        state, project = self._find_project(project_id)
+        raw_dir = _raw_dir_for_project(project)
+        q_stripped = (query or '').strip()
+        active_global_rules = self._active_global_rules(state)
+
+        base_rules = [
+            f'得分低于温阈值（< {cfg.WARM_MIN}）或未命中任何实义关键词 → 自动归档至冷层，不注入上下文',
+            f'超出热时期上限（前 {cfg.HOT_PERIODS} 个时期）但得分达标 → 降级为温记忆摘要（≤ {cfg.WARM_SUMMARY} 字）',
+            f'超出本轮召回名额（最多 {cfg.RANKED_LIMIT} 轮精排）或超出 {cfg.CONTEXT_LIMIT} 字总预算 → 归档至冷层',
+            '归档不删除任何原件：所有冷记忆均保留在 SQLite 索引中，可随时按需点击展开原文与前后时间线',
+        ]
+
+        payload = {
+            'query': q_stripped,
+            'query_tokens': estimate_tokens(q_stripped),
+            'use_memory': use_memory,
+            'extracted_terms': {'all_keys': [], 'specific_keys': [], 'is_recent': False},
+            'budget': {'used_chars': 0, 'max_chars': cfg.CONTEXT_LIMIT, 'used_tokens': 0},
+            'pinned_global_rules': active_global_rules,
+            'pinned_decisions': [],
+            'hot': [],
+            'warm': [],
+            'cold_archive': {
+                'total_cold_count': 0,
+                'scanned_candidates': 0,
+                'rules': base_rules,
+                'samples': [],
+            },
+        }
+
+        if not use_memory or not q_stripped or store.is_opt_out(q_stripped):
+            if not use_memory:
+                payload['cold_archive']['rules'] = ['当前已关闭「带记忆」开关，本轮跳过记忆召回（0 字注入）。']
+            elif store.is_opt_out(q_stripped):
+                payload['cold_archive']['rules'] = ['检测到「不带记忆」指令，本轮跳过记忆召回。']
+            return payload
+
+        decs = self._project_decisions(project)
+        pinned_decs = [d for d in decs if d.get('status') in ('active', 'pending', 'conflict')]
+        payload['pinned_decisions'] = pinned_decs
+
+        if not raw_dir.is_dir() and not paths.db_path_for(raw_dir).is_file():
+            return payload
+
+        trace = store.explain_recall(q_stripped, raw_dir, current_session_id)
+        payload['extracted_terms'] = {
+            'all_keys': trace.keys[:20],
+            'specific_keys': trace.specific_keys[:16],
+            'is_recent': bool(store.RECENT_CUE_RE.search(q_stripped)),
+        }
+        selected = set()
+        context = []
+        for row, origin, (title, parts), size, view in trace.selected:
+            uid = row['turn_uid']
+            selected.add(uid)
+            hot = origin == '热'
+            tier = 'hot' if hot else 'warm'
+            items = payload[tier]
+            index = len(items)
+            ordinal = '一二三四'[index] if index < 4 else str(index + 1)
+            _, score, matched = trace.scores.get(uid, (row, 0, []))
+            context.append(title)
+            context.extend(text for pair in parts for text in pair)
+            label = '热' if hot else '温'
+            reason = '同窗或最近对话续接' if uid == trace.recent_uid else origin
+            if matched:
+                reason += f' · 命中词：{"、".join(matched[:6])}'
+            if view:
+                reason += f' · {view}'
+            item = {
+                'slot_label': f'{label}记忆{ordinal}',
+                'tier': tier,
+                'turn_uid': uid,
+                'session_id': row['session_id'],
+                'created_at': (row['created_at'] or '')[:19],
+                'source': row['source'] or 'Unknown',
+                'window_tag': row['window_tag'] or '通用',
+                'prompt_preview': (row['prompt_clean'] or '').strip().replace('\n', ' ')[:140 if hot else 120],
+                'answer_chars': len(row['answer_clean'] or ''),
+                'score': round(score, 2),
+                'matched_terms': matched[:6],
+                'used_chars': size,
+                'reason': reason,
+            }
+            excerpt = '\n'.join(
+                value for key, value in parts
+                if key.startswith(('AI 回复', '温记忆', '索引', '派生摘要')) or key.endswith('摘录')
+            )
+            if hot:
+                cap = cfg.PRIMARY_ANSWER if not index else cfg.HOT_ANSWER
+                item.update(
+                    answer_excerpt=excerpt,
+                    context_preview=excerpt[:360],
+                    char_budget=view or f'≤ {cap} 字上下文',
+                    demote_rule=f'未进入前 {cfg.HOT_PERIODS} 个热时期时，可能以温记忆补位',
+                )
+            else:
+                item.update(
+                    answer_excerpt=excerpt,
+                    summary_preview=excerpt,
+                    char_budget=view or f'≤ {cfg.WARM_SUMMARY} 字精简摘要',
+                    demote_type=origin if origin != '温' else '温记忆摘要',
+                    archive_rule='超出本轮召回名额或字符预算时归档',
+                )
+            items.append(item)
+
+        payload['budget'].update(used_chars=trace.used_chars, used_tokens=estimate_tokens(''.join(context)))
+        cold = payload['cold_archive']
+        cold['total_cold_count'] = max(0, trace.total - len(selected))
+        cold['scanned_candidates'] = sum(score > 0 for _, score, _ in trace.scores.values())
+        for row, score, _ in sorted(trace.scores.values(), key=lambda hit: -hit[1]):
+            uid = row['turn_uid']
+            if uid in selected:
+                continue
+            cold['samples'].append({
+                'turn_uid': uid,
+                'created_at': (row['created_at'] or '')[:19],
+                'source': row['source'] or 'Unknown',
+                'window_tag': row['window_tag'] or '通用',
+                'prompt_preview': (row['prompt_clean'] or '').strip().replace('\n', ' ')[:95],
+                'score': round(score, 2),
+                'reason': trace.rejected.get(uid, '未入选本轮召回'),
+            })
+            if len(cold['samples']) >= 4:
+                break
+        return payload
+
+    def get_project_detail(
+        self,
+        project_id: str,
+        session_id: str = '',
+        turn_uid: str = '',
+        query: str = '',
+    ) -> dict:
+        state, project = self._find_project(project_id)
+        raw_dir, conn = self._open_memory(project)
+        decs = self._project_decisions(project)
+        deliverables = self._project_deliverables(project, conn, decs)
+
+        sessions_out = []
+        messages_out = []
+        active_sid = (session_id or '').strip()
+        project_total_tokens = 0
+        focus_turn_uid = (turn_uid or '').strip()
+        wt_filter = (project.get('window_tag') or '').strip() if project.get('parent_id') else ''
+
+        if conn is not None:
+            try:
+                if focus_turn_uid and not active_sid:
+                    row = conn.execute('SELECT session_id FROM turns WHERE turn_uid = ?', (focus_turn_uid,)).fetchone()
+                    if row:
+                        active_sid = row['session_id']
+
+                if wt_filter:
+                    sess_rows = conn.execute(
+                        """
+                        SELECT session_id, source, window_tag,
+                               COUNT(*) AS turn_count,
+                               MAX(created_at) AS last_at,
+                               MAX(ts) AS last_ts
+                        FROM turns
+                        WHERE category = 'normal' AND session_id != 'ui-user-decisions' AND window_tag = ?
+                        GROUP BY session_id
+                        ORDER BY last_ts DESC
+                        LIMIT 24
+                        """,
+                        (wt_filter,),
+                    ).fetchall()
+                else:
+                    sess_rows = conn.execute(
+                        """
+                        SELECT session_id, source, window_tag,
+                               COUNT(*) AS turn_count,
+                               MAX(created_at) AS last_at,
+                               MAX(ts) AS last_ts
+                        FROM turns
+                        WHERE category = 'normal' AND session_id != 'ui-user-decisions'
+                        GROUP BY session_id
+                        ORDER BY last_ts DESC
+                        LIMIT 24
+                        """
+                    ).fetchall()
+
+                for sr in sess_rows:
+                    first_p = conn.execute(
+                        "SELECT prompt_clean FROM turns WHERE session_id = ? AND category = 'normal' ORDER BY turn_seq DESC LIMIT 1",
+                        (sr['session_id'],),
+                    ).fetchone()
+                    title = ((first_p['prompt_clean'] if first_p else '') or sr['session_id']).strip().replace('\n', ' ')[:48]
+                    sessions_out.append(
+                        {
+                            'session_id': sr['session_id'],
+                            'title': title or sr['session_id'][-8:],
+                            'source': sr['source'] or 'Unknown',
+                            'window_tag': sr['window_tag'] or '通用',
+                            'turn_count': sr['turn_count'],
+                            'updated_at': (sr['last_at'] or '')[:19],
+                        }
+                    )
+
+                if not active_sid and sessions_out:
+                    active_sid = sessions_out[0]['session_id']
+
+                if active_sid:
+                    t_rows = conn.execute(
+                        """
+                        SELECT turn_uid, turn_seq, created_at, source, window_tag,
+                               prompt_clean, answer_clean, clue, summary
+                        FROM turns
+                        WHERE session_id = ? AND category = 'normal'
+                        ORDER BY turn_seq ASC
+                        """,
+                        (active_sid,),
+                    ).fetchall()
+                    for tr in t_rows:
+                        p_tok = estimate_tokens(tr['prompt_clean'] or '')
+                        a_tok = estimate_tokens(tr['answer_clean'] or '')
+                        files = associations.files(conn, tr['turn_uid'])
+                        messages_out.append(
+                            {
+                                'turn_uid': tr['turn_uid'],
+                                'turn_seq': tr['turn_seq'],
+                                'created_at': (tr['created_at'] or '')[:19],
+                                'source': tr['source'] or 'Unknown',
+                                'window_tag': tr['window_tag'] or '通用',
+                                'prompt': tr['prompt_clean'] or '',
+                                'answer': tr['answer_clean'] or '',
+                                'clue': tr['clue'] or '',
+                                'summary': tr['summary'] or '',
+                                'prompt_tokens': p_tok,
+                                'answer_tokens': a_tok,
+                                'est_tokens': p_tok + a_tok,
+                                'files': files,
+                            }
+                        )
+
+                project_rows = conn.execute(
+                    "SELECT prompt_clean, answer_clean FROM turns WHERE category = 'normal'"
+                )
+                project_total_tokens = sum(
+                    estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
+                    for row in project_rows
+                )
+            finally:
+                conn.close()
+
+        # Resolve resources with live existence check
+        root = Path(project['root'])
+        resources_out = []
+        for res in project.get('resources') or []:
+            rel = (res.get('path') or '').replace('\\', '/').strip()
+            if not rel:
+                continue
+            fp = root / rel
+            resources_out.append(
+                {
+                    'path': rel,
+                    'label': res.get('label') or Path(rel).name,
+                    'checked': bool(res.get('checked', True)),
+                    'exists': fp.is_file(),
+                    'size': fp.stat().st_size if fp.is_file() else 0,
+                }
+            )
+
+        # Determine initial query for right-column explainable recall
+        eval_query = (query or '').strip()
+        selected_turn = None
+        if focus_turn_uid:
+            selected_turn = next((m for m in messages_out if m['turn_uid'] == focus_turn_uid), None)
+        if selected_turn is None and messages_out:
+            selected_turn = messages_out[-1]
+        if not eval_query and selected_turn:
+            eval_query = selected_turn['prompt']
+
+        recall = self.explain_recall(project['id'], eval_query, current_session_id=active_sid, use_memory=True)
+
+        stale_alerts = []
+        for d in decs:
+            if d.get('status') == 'conflict':
+                stale_alerts.append(f"决策冲突：{d.get('topic')}（{d.get('event_id')}）待裁定")
+            for dep in d.get('dependencies') or []:
+                if dep.get('status') in ('stale', 'conflict'):
+                    stale_alerts.append(f"稿件「{dep.get('target_ref')}」前提已变更（关联 {d.get('event_id')}）")
+
+        base_status = project.get('status', 'active')
+        effective_status = 'attention' if stale_alerts else base_status
+        session_tokens = sum(m['est_tokens'] for m in messages_out)
+        turn_tokens = selected_turn['est_tokens'] if selected_turn else 0
+
+        # Build Main <-> Sub-project hierarchy for 1-click switching inside Workspace
+        parent_id = project.get('parent_id') or ''
+        main_id = parent_id or project['id']
+        main_obj = next((p for p in state['projects'] if p['id'] == main_id), project)
+        sub_objs = [p for p in state['projects'] if p.get('parent_id') == main_id]
+        sub_objs.sort(key=lambda s: (s.get('code') or '99', s.get('name') or ''))
+        hierarchy = {
+            'is_subproject': bool(parent_id),
+            'main_project': {
+                'id': main_obj['id'],
+                'name': main_obj['name'],
+                'code': main_obj.get('code') or '00',
+            },
+            'subprojects': [
+                {
+                    'id': s['id'],
+                    'name': s['name'],
+                    'code': s.get('code') or '',
+                    'window_tag': s.get('window_tag') or '',
+                    'status': s.get('status') or 'active',
+                }
+                for s in sub_objs
+            ],
+        }
+
+        return {
+            'project': {
+                'id': project['id'],
+                'parent_id': parent_id,
+                'code': project.get('code') or '',
+                'window_tag': project.get('window_tag') or '',
+                'name': project['name'],
+                'root': project['root'],
+                'data_dir': project['data_dir'],
+                'template': project.get('template', '通用研究'),
+                'status': base_status,
+                'effective_status': effective_status,
+                'status_label': STATUS_LABELS.get(effective_status, '进行中'),
+                'active_agent': project.get('active_agent') or 'Antigravity',
+                'active_model': project.get('active_model') or DEFAULT_AGENT_MODELS['Antigravity'][0],
+                'reasoning_effort': project.get('reasoning_effort') or 'medium',
+                'blocker': project.get('blocker', ''),
+                'next_todo': project.get('next_todo', ''),
+                'stale_alerts': stale_alerts,
+                'resources': resources_out,
+            },
+            'hierarchy': hierarchy,
+            'agent_catalog': self._build_agent_catalog(),
+            'sessions': sessions_out,
+            'active_session_id': active_sid,
+            'focus_turn_uid': selected_turn['turn_uid'] if selected_turn else '',
+            'messages': messages_out,
+            'token_counter': {
+                'turn_tokens': turn_tokens,
+                'session_tokens': session_tokens,
+                'injected_memory_tokens': recall['budget']['used_tokens'],
+                'project_total_tokens': project_total_tokens,
+                'mode': '估算 Token',
+            },
+            'global_rules': self._active_global_rules(state),
+            'decisions': decs,
+            'recall': recall,
+            'deliverables': deliverables,
+        }
+
+    def create_project(self, payload: dict) -> dict:
+        name = (payload.get('name') or '').strip()
+        if not name:
+            raise ValueError('项目名称不能为空')
+        state = self._load_state()
+
+        parent_id = (payload.get('parent_id') or '').strip()
+        parent_proj = None
+        if parent_id:
+            parent_proj = next((p for p in state['projects'] if p['id'] == parent_id and not p.get('parent_id')), None)
+            if parent_proj is None:
+                raise ValueError(f'找不到所属主项目：{parent_id}')
+
+        code = (payload.get('code') or '').strip()
+        if parent_proj and not code:
+            existing_subs = [p for p in state['projects'] if p.get('parent_id') == parent_id]
+            code = f'{len(existing_subs) + 1:02d}'
+
+        raw_root = (payload.get('root') or '').strip()
+        if raw_root:
+            proj_root = Path(raw_root).expanduser().resolve()
+        elif parent_proj:
+            proj_root = Path(parent_proj['root']).resolve()
+        else:
+            proj_root = (self.repo_root.parent / _slugify(name)).resolve()
+
+        raw_data = (payload.get('data_dir') or '').strip()
+        if raw_data:
+            proj_data = Path(raw_data).expanduser().resolve()
+        elif parent_proj:
+            proj_data = Path(parent_proj['data_dir']).resolve()
+        else:
+            proj_data = proj_root / '.local-memory'
+
+        display_name = name
+        if parent_proj and code and not name.startswith(code):
+            display_name = f'{code} {name}'
+
+        window_tag = (payload.get('window_tag') or '').strip()
+        if parent_proj and not window_tag:
+            window_tag = f'{code}{name}' if code and not name.startswith(code) else name
+
+        base_id = f"{parent_id}-sub-{_slugify(code or name)}" if parent_proj else _slugify(name)
+        existing_ids = {p['id'] for p in state['projects']}
+        pid = base_id
+        suffix = 2
+        while pid in existing_ids:
+            pid = f'{base_id}-{suffix}'
+            suffix += 1
+
+        status = payload.get('status', 'active')
+        if status not in ('active', 'paused'):
+            status = 'active'
+
+        active_agent = (payload.get('active_agent') or (parent_proj.get('active_agent') if parent_proj else 'Antigravity')).strip()
+        if active_agent not in DEFAULT_AGENT_MODELS:
+            active_agent = 'Antigravity'
+        active_model = (payload.get('active_model') or (parent_proj.get('active_model') if parent_proj else DEFAULT_AGENT_MODELS[active_agent][0])).strip()
+        effort = (payload.get('reasoning_effort') or (parent_proj.get('reasoning_effort') if parent_proj else 'medium')).strip().lower()
+        if effort not in VALID_EFFORTS:
+            effort = 'medium'
+
+        proj = {
+            'id': pid,
+            'parent_id': parent_id,
+            'code': code,
+            'window_tag': window_tag,
+            'name': display_name,
+            'root': str(proj_root),
+            'data_dir': str(proj_data),
+            'template': (payload.get('template') or (parent_proj.get('template') if parent_proj else '通用研究')).strip(),
+            'status': status,
+            'active_agent': active_agent,
+            'active_model': active_model,
+            'reasoning_effort': effort,
+            'blocker': (payload.get('blocker') or '').strip(),
+            'next_todo': (payload.get('next_todo') or '').strip(),
+            'resources': (parent_proj.get('resources') if parent_proj else _default_resources_for(proj_root)),
+            'created_at': dt.datetime.now().isoformat(timespec='seconds'),
+        }
+        state['projects'].append(proj)
+        self._save_state(state)
+        return proj
+
+    def draft_project_from_idea(self, payload: dict) -> dict:
+        idea = (payload.get('idea') or '').strip()
+        if len(idea) < 2:
+            raise ValueError('请多写几个字描述你的新想法')
+        return distill_idea_summary(idea)
+
+    def create_project_from_idea(self, payload: dict) -> dict:
+        """Create an idea project and archive the confirmed plan with the original idea."""
+        distilled = self.draft_project_from_idea(payload)
+        idea = payload['idea'].strip()
+        title = (payload.get('title') or distilled['title']).strip() or distilled['title']
+        template = (payload.get('template') or distilled['template']).strip() or distilled['template']
+        blocker = payload.get('blocker', distilled['blocker']).strip()
+        next_todo = payload.get('next_todo', distilled['next_todo']).strip()
+        distilled.update(
+            title=title,
+            template=template,
+            blocker=blocker,
+            next_todo=next_todo,
+            reply=(
+                f"已确认创建项目「{title}」。\n\n"
+                f"• 项目方向：{template}\n"
+                f"• 当前卡点：{blocker or '暂无'}\n"
+                f"• 下一步待办：{next_todo or '暂无'}"
+            ),
+        )
+        agent = (payload.get('active_agent') or 'Antigravity').strip()
+        if agent not in DEFAULT_AGENT_MODELS:
+            agent = 'Antigravity'
+        model = (payload.get('active_model') or DEFAULT_AGENT_MODELS[agent][0]).strip()
+        effort = (payload.get('reasoning_effort') or 'medium').strip().lower()
+        if effort not in VALID_EFFORTS:
+            effort = 'medium'
+
+        state = self._load_state()
+        base_id = _slugify(title)
+        existing_ids = {p['id'] for p in state['projects']}
+        pid = base_id
+        suffix = 2
+        while pid in existing_ids:
+            pid = f'{base_id}-{suffix}'
+            suffix += 1
+
+        # Store brand-new idea project's isolated memory safely under .local-memory/projects/<pid>
+        proj_data = (self.data_dir / 'projects' / pid).resolve()
+        proj_root = Path((payload.get('root') or '').strip()).expanduser().resolve() if (payload.get('root') or '').strip() else self.repo_root
+        raw_dir = proj_data / 'raw'
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        now_utc = dt.datetime.now(dt.timezone.utc)
+        t1 = now_utc.strftime('%Y-%m-%dT%H:%M:%SZ')
+        t2 = (now_utc + dt.timedelta(seconds=2)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        session_rows = {
+            '1': [t1, '用户', idea],
+            '2': [t2, '助手', distilled['reply']],
+        }
+        raw_file = raw_dir / 'agy-idea-kickoff.json'
+        _write_json_atomic(raw_file, session_rows)
+        links.build(raw_file, session_rows)
+        store.sync_index(raw_dir)
+
+        proj = {
+            'id': pid,
+            'parent_id': '',
+            'code': '00',
+            'window_tag': '',
+            'name': title,
+            'root': str(proj_root),
+            'data_dir': str(proj_data),
+            'template': distilled['template'],
+            'status': 'active',
+            'active_agent': agent,
+            'active_model': model,
+            'reasoning_effort': effort,
+            'blocker': distilled['blocker'],
+            'next_todo': distilled['next_todo'],
+            'resources': [],
+            'created_at': dt.datetime.now().isoformat(timespec='seconds'),
+        }
+        state['projects'].append(proj)
+        self._save_state(state)
+
+        return {
+            'project': proj,
+            'distilled': distilled,
+            'session_id': 'agy-idea-kickoff',
+            'turn_uid': 'agy-idea-kickoff#1',
+        }
+
+    def update_project(self, project_id: str, payload: dict) -> dict:
+        state, proj = self._find_project(project_id)
+        if 'name' in payload and str(payload['name']).strip():
+            proj['name'] = str(payload['name']).strip()
+        if 'status' in payload and payload['status'] in ('active', 'paused'):
+            proj['status'] = payload['status']
+        if 'active_agent' in payload and str(payload['active_agent']).strip() in DEFAULT_AGENT_MODELS:
+            proj['active_agent'] = str(payload['active_agent']).strip()
+        if 'active_model' in payload and str(payload['active_model']).strip():
+            proj['active_model'] = str(payload['active_model']).strip()
+        if 'reasoning_effort' in payload and str(payload['reasoning_effort']).strip().lower() in VALID_EFFORTS:
+            proj['reasoning_effort'] = str(payload['reasoning_effort']).strip().lower()
+        if 'blocker' in payload:
+            proj['blocker'] = str(payload['blocker'] or '').strip()
+        if 'next_todo' in payload:
+            proj['next_todo'] = str(payload['next_todo'] or '').strip()
+        if 'resources' in payload and isinstance(payload['resources'], list):
+            cleaned = []
+            for item in payload['resources']:
+                if not isinstance(item, dict):
+                    continue
+                p = str(item.get('path') or '').replace('\\', '/').strip()
+                if not p:
+                    continue
+                cleaned.append(
+                    {
+                        'path': p,
+                        'label': str(item.get('label') or Path(p).name).strip(),
+                        'checked': bool(item.get('checked', True)),
+                    }
+                )
+            proj['resources'] = cleaned
+        proj['updated_at'] = dt.datetime.now().isoformat(timespec='seconds')
+        self._save_state(state)
+        return proj
+
+    def get_turn_detail(self, project_id: str, turn_uid: str) -> dict:
+        _, project = self._find_project(project_id)
+        raw_dir = _raw_dir_for_project(project)
+        entry = store.get_entry(turn_uid, raw_dir)
+        timeline = store.get_timeline(turn_uid, raw_dir, before=2, after=2) if 'error' not in entry else []
+        return {'entry': entry, 'timeline': timeline}
+
+    def read_project_file(self, project_id: str, rel_path: str, max_bytes: int = 120_000) -> dict:
+        """Safely read a UTF-8 text file inside the project's root for inline sidebar preview."""
+        _, project = self._find_project(project_id)
+        clean = (rel_path or '').replace('\\', '/').strip().lstrip('/')
+        if not clean or '..' in clean.split('/'):
+            raise ValueError('非法文件路径')
+        blocked_top = {'.git', '.local-memory', '.memory'}
+        if clean.split('/')[0] in blocked_top:
+            raise ValueError('禁止通过文件预览直接读取内部数据目录')
+
+        root = Path(project['root']).resolve()
+        target = (root / clean).resolve()
+        if root not in target.parents and target != root:
+            raise ValueError('文件路径超出当前项目根目录范围')
+        if not target.is_file():
+            raise KeyError(f'文件不存在：{clean}')
+
+        st = target.stat()
+        raw_bytes = target.read_bytes()
+        truncated = len(raw_bytes) > max_bytes
+        sample = raw_bytes[:max_bytes]
+        if b'\x00' in sample[:4096]:
+            return {
+                'path': clean,
+                'exists': True,
+                'binary': True,
+                'size': st.st_size,
+                'updated_at': dt.datetime.fromtimestamp(st.st_mtime).isoformat(timespec='seconds'),
+                'content': '（检测到二进制文件，暂不支持文本预览）',
+                'truncated': False,
+                'lines': 0,
+            }
+        text = store.redact(sample.decode('utf-8', errors='replace'))
+        return {
+            'path': clean,
+            'exists': True,
+            'binary': False,
+            'size': st.st_size,
+            'updated_at': dt.datetime.fromtimestamp(st.st_mtime).isoformat(timespec='seconds'),
+            'content': text,
+            'truncated': truncated,
+            'lines': text.count('\n') + (1 if text else 0),
+        }
+
+    def _append_ui_user_evidence(self, raw_dir: Path, text: str) -> tuple[str, str]:
+        """Append verbatim user decision statement to raw/ui-user-decisions.json for V0.5 hard audit."""
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        ev_file = raw_dir / 'ui-user-decisions.json'
+        rows = _safe_read_json(ev_file, {})
+        if not isinstance(rows, dict):
+            rows = {}
+        now_utc = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+        seq = len(rows) + 1
+        msg_id = f"u_{dt.datetime.now().strftime('%Y%m%d%H%M%S')}_{seq}"
+        while msg_id in rows:
+            seq += 1
+            msg_id = f"u_{dt.datetime.now().strftime('%Y%m%d%H%M%S')}_{seq}"
+        rows[msg_id] = [now_utc, '用户', text]
+        _write_json_atomic(ev_file, rows)
+        links.build(ev_file, rows)
+        return 'raw/ui-user-decisions.json', msg_id
+
+    def _next_decision_id(self, raw_dir: Path, prefix: str = 'DEC') -> str:
+        today = dt.datetime.now().strftime('%Y%m%d')
+        existing = {d['event_id'] for d in decisions.compute_states(raw_dir)}
+        idx = 1
+        while True:
+            cand = f'{prefix}-{today}-{idx:02d}'
+            if cand not in existing:
+                return cand
+            idx += 1
+
+    def _bind_decision_deps(self, raw_dir: Path, decision_id: str, dep_refs_raw: str) -> None:
+        if not dep_refs_raw:
+            return
+        parts = [p.strip() for p in re.split(r'[,，\n;；]+', dep_refs_raw) if p.strip()]
+        for ref in parts:
+            decisions.add_dependency(raw_dir, decision_id, 'draft', ref, 'WeaveDesk-UI-User')
+
+    def create_user_decision(self, payload: dict) -> dict:
+        project_id = (payload.get('project_id') or '').strip()
+        _, project = self._find_project(project_id)
+        topic = (payload.get('topic') or '').strip()
+        summary = (payload.get('summary') or '').strip()
+        quote = (payload.get('quote') or summary).strip()
+        dep_refs = (payload.get('dep_refs') or '').strip()
+
+        if not topic:
+            raise ValueError('决策主题不能为空')
+        if len(summary) < 4:
+            raise ValueError('决策内容至少需要 4 个字符')
+        if len(quote) < 4:
+            quote = summary
+
+        raw_dir = _raw_dir_for_project(project)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+        ev_text = f'【用户在 WeaveDesk 界面确认决策】主题：{topic}｜内容：{quote}'
+        source_file, msg_id = self._append_ui_user_evidence(raw_dir, ev_text)
+        event_id = self._next_decision_id(raw_dir, 'DEC')
+
+        res = decisions.record_decision(
+            raw_dir,
+            event_id=event_id,
+            topic=topic,
+            actor='user',
+            kind='confirmed',
+            summary=summary,
+            source_file=source_file,
+            message_id=msg_id,
+            quote=quote,
+            recorded_by='WeaveDesk-UI-User',
+        )
+        self._bind_decision_deps(raw_dir, event_id, dep_refs)
+        out = next((d for d in self._project_decisions(project) if d['event_id'] == event_id), res.get('decision', {}))
+        return out
+
+    def modify_user_decision(self, event_id: str, payload: dict) -> dict:
+        project_id = (payload.get('project_id') or '').strip()
+        _, project = self._find_project(project_id)
+        raw_dir = _raw_dir_for_project(project)
+        all_decs = decisions.compute_states(raw_dir)
+        target = next((d for d in all_decs if d['event_id'] == event_id), None)
+        if target is None:
+            raise KeyError(f'找不到决策：{event_id}')
+
+        action = (payload.get('action') or 'edit').strip().lower()
+        dep_refs = (payload.get('dep_refs') or '').strip()
+
+        if action == 'bind_dep':
+            if target.get('kind') != 'confirmed' or target.get('actor') != 'user':
+                raise ValueError('只能给已确认的用户决定绑定稿件依赖')
+            if not dep_refs:
+                raise ValueError('请填写要绑定的项目相对路径')
+            self._bind_decision_deps(raw_dir, event_id, dep_refs)
+            return next(d for d in self._project_decisions(project) if d['event_id'] == event_id)
+
+        if action == 'retract':
+            if target.get('status') != 'active' or target.get('kind') != 'confirmed':
+                raise ValueError('仅支持撤回当前处于「现行」状态的用户决定')
+            reason = (payload.get('summary') or f"撤回决定 {event_id}（{target['topic']}）").strip()
+            if len(reason) < 4:
+                reason = f"撤回决定 {event_id}"
+            ev_text = f"【用户在 WeaveDesk 界面撤回决策】撤回 {event_id}（{target['topic']}）：{reason}"
+            source_file, msg_id = self._append_ui_user_evidence(raw_dir, ev_text)
+            new_id = self._next_decision_id(raw_dir, 'RET')
+            decisions.record_decision(
+                raw_dir,
+                event_id=new_id,
+                topic=target['topic'],
+                actor='user',
+                kind='retracted',
+                replaces=event_id,
+                summary=reason,
+                source_file=source_file,
+                message_id=msg_id,
+                quote=reason,
+                recorded_by='WeaveDesk-UI-User',
+            )
+            return next(d for d in self._project_decisions(project) if d['event_id'] == new_id)
+
+        # Default action: 'edit' (supersede active decision OR confirm/refine pending proposal)
+        new_summary = (payload.get('summary') or '').strip()
+        if len(new_summary) < 4:
+            raise ValueError('修改后的决策内容至少需要 4 个字符')
+        new_quote = (payload.get('quote') or new_summary).strip()
+        if len(new_quote) < 4:
+            new_quote = new_summary
+
+        if target.get('kind') == 'confirmed' and target.get('status') == 'active':
+            # Same-topic superseding revision keeps full V0.5 audit trail & auto-marks old bound drafts stale
+            topic = target['topic']
+            replaces = event_id
+            ev_text = f'【用户在 WeaveDesk 界面修订决策】替代 {event_id}（{topic}）：{new_quote}'
+        elif target.get('kind') in ('proposal', 'fact_unverified'):
+            # Confirming an AI proposal creates a new active confirmed user decision
+            topic = (payload.get('topic') or target['topic']).strip() or target['topic']
+            replaces = ''
+            ev_text = f'【用户在 WeaveDesk 界面拍板确认】基于 {event_id}（{topic}）：{new_quote}'
+        else:
+            raise ValueError(f"当前决策状态为「{DECISION_STATUS_LABELS.get(target.get('status', ''), target.get('status', ''))}」，不可直接修订，请基于最新现行决定修改或新建决定")
+
+        source_file, msg_id = self._append_ui_user_evidence(raw_dir, ev_text)
+        new_id = self._next_decision_id(raw_dir, 'DEC')
+        decisions.record_decision(
+            raw_dir,
+            event_id=new_id,
+            topic=topic,
+            actor='user',
+            kind='confirmed',
+            replaces=replaces,
+            summary=new_summary,
+            source_file=source_file,
+            message_id=msg_id,
+            quote=new_quote,
+            recorded_by='WeaveDesk-UI-User',
+        )
+        self._bind_decision_deps(raw_dir, new_id, dep_refs)
+        return next(d for d in self._project_decisions(project) if d['event_id'] == new_id)
+
+    # ==================== HARNESS EXECUTION & LOCAL CONFIG ====================
+
+    def get_harness_config(self) -> dict:
+        return {
+            'harness': self.harness.get_public_config(),
+            'agent_catalog': self._build_agent_catalog(),
+        }
+
+    def update_harness_config(self, payload: dict) -> dict:
+        pub = self.harness.update_config(payload)
+        return {
+            'harness': pub,
+            'agent_catalog': self._build_agent_catalog(),
+        }
+
+    def test_harness_connection(self, provider: str) -> dict:
+        return self.harness.test_connection(provider)
+
+    def _collect_checked_resources(self, project_id: str, project: dict, max_per_file: int = 2000, max_total: int = 6000) -> list[dict]:
+        collected = []
+        used = 0
+        for res in project.get('resources') or []:
+            if not res.get('checked', True):
+                continue
+            rel = (res.get('path') or '').strip()
+            if not rel:
+                continue
+            try:
+                info = self.read_project_file(project_id, rel, max_bytes=32_000)
+            except Exception:
+                continue
+            if info.get('binary'):
+                continue
+            content = (info.get('content') or '').strip()
+            if not content:
+                continue
+            remaining = max_total - used
+            if remaining <= 0:
+                break
+            cap = min(max_per_file, remaining)
+            if len(content) > cap:
+                content = content[:cap].rstrip() + '\n…（已按上下文预算截断）'
+            collected.append({'path': rel, 'content': content})
+            used += len(content)
+        return collected
+
+    def _recent_session_history(self, project: dict, session_id: str, limit: int = 4) -> list[dict]:
+        if not session_id:
+            return []
+        _, conn = self._open_memory(project)
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                """
+                SELECT prompt_clean, answer_clean
+                FROM turns
+                WHERE session_id = ? AND category = 'normal'
+                ORDER BY turn_seq DESC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            conn.close()
+
+        history: list[dict] = []
+        for r in reversed(rows):
+            q = (r['prompt_clean'] or '').strip()
+            a = (r['answer_clean'] or '').strip()
+            if q:
+                history.append({'role': 'user', 'content': q[:1200]})
+            if a:
+                history.append({'role': 'assistant', 'content': a[:1800]})
+        return history
+
+    def _archive_chat_turn(
+        self,
+        project: dict,
+        *,
+        session_id: str,
+        prompt: str,
+        answer: str,
+        agent: str,
+        model: str,
+        changed_files: list[str] | None = None,
+    ) -> tuple[str, str]:
+        """Safely archive a real Harness chat turn (and verified changed_files) into .local-memory."""
+        raw_dir = _raw_dir_for_project(project)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        # Never mutate external CLI raw logs (Codex / Antigravity / DSH); write only to wd-* sessions.
+        clean_sid = (session_id or '').strip()
+        if not re.fullmatch(r'wd-[a-zA-Z0-9._-]{3,80}', clean_sid):
+            slug = re.sub(r'[^a-zA-Z0-9_-]+', '-', project.get('id') or 'project').strip('-')[:24] or 'project'
+            clean_sid = f"wd-{slug}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+        raw_file = raw_dir / f'{clean_sid}.json'
+        lock_file = raw_dir.parent / '.bridge.lock'
+        now_utc = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        safe_prompt = store.redact(prompt)
+        safe_answer = store.redact(answer)
+        wt = (project.get('window_tag') or '').strip()
+        stored_prompt = f'[{wt}] {safe_prompt}' if (wt and not safe_prompt.startswith('[')) else safe_prompt
+
+        actual_turn_uid = ''
+        with paths.file_lock(lock_file):
+            rows = _safe_read_json(raw_file, {})
+            if not isinstance(rows, dict):
+                rows = {}
+            next_idx = max((int(k) for k in rows if str(k).isdigit()), default=len(rows) - 1) + 1
+            while str(next_idx) in rows:
+                next_idx += 1
+            u_key = str(next_idx)
+            next_idx += 1
+            while str(next_idx) in rows:
+                next_idx += 1
+            a_key = str(next_idx)
+
+            rows[u_key] = [now_utc, '用户', stored_prompt]
+            rows[a_key] = [now_utc, '助手', safe_answer]
+            _write_json_atomic(raw_file, rows)
+            links.build(raw_file, rows)
+            store.sync_index(raw_dir)
+
+            conn = store.connect(raw_dir)
+            try:
+                row = conn.execute(
+                    'SELECT turn_uid FROM turns WHERE session_id = ? ORDER BY turn_seq DESC LIMIT 1',
+                    (clean_sid,),
+                ).fetchone()
+                actual_turn_uid = row['turn_uid'] if row else f'{clean_sid}#{u_key}'
+                clean_files = [
+                    str(f).replace('\\', '/').strip().lstrip('/')
+                    for f in (changed_files or [])
+                    if str(f).strip() and '..' not in str(f).replace('\\', '/').split('/')
+                ]
+                if clean_files:
+                    conn.executemany(
+                        'INSERT OR IGNORE INTO turn_files(turn_uid, path) VALUES (?, ?)',
+                        ((actual_turn_uid, rel) for rel in clean_files),
+                    )
+                    conn.commit()
+            finally:
+                conn.close()
+
+        return clean_sid, actual_turn_uid or f'{clean_sid}#{u_key}'
+
+    def run_chat_turn(self, payload: dict) -> dict:
+        project_id = (payload.get('project_id') or 'weavedesk').strip()
+        _, project = self._find_project(project_id)
+
+        prompt = str(payload.get('prompt') or payload.get('query') or '').strip()
+        if not prompt:
+            raise ValueError('提问内容不能为空')
+
+        agent = str(payload.get('agent') or project.get('active_agent') or 'Ollama').strip()
+        model = str(payload.get('model') or project.get('active_model') or '').strip()
+        effort = str(payload.get('reasoning_effort') or project.get('reasoning_effort') or '').strip().lower()
+        session_id = str(payload.get('session_id') or '').strip()
+        use_memory = bool(payload.get('use_memory', True))
+        persist = bool(payload.get('persist', True))
+
+        recall = self.explain_recall(project_id, prompt, current_session_id=session_id, use_memory=use_memory)
+        recalled_memories: list[dict] = []
+        if use_memory:
+            for item in recall.get('hot') or []:
+                recalled_memories.append(dict(item, tier='热记忆'))
+            for item in recall.get('warm') or []:
+                recalled_memories.append(dict(item, tier='温记忆'))
+
+        resources = self._collect_checked_resources(project_id, project)
+        history = self._recent_session_history(project, session_id, limit=4)
+
+        req = RunRequest(
+            prompt=prompt,
+            agent=agent,
+            model=model,
+            project_id=project_id,
+            session_id=session_id,
+            workspace_root=str(project.get('root') or ''),
+            reasoning_effort=effort,
+            history=history,
+            global_rules=recall.get('pinned_global_rules') or [],
+            pinned_decisions=recall.get('pinned_decisions') or [],
+            recalled_memories=recalled_memories,
+            resources=resources,
+            temperature=payload.get('temperature'),
+            max_tokens=payload.get('max_tokens'),
+            timeout=payload.get('timeout'),
+        )
+        result = self.harness.run(req)
+
+        saved_session_id = session_id
+        turn_uid = f'live-{int(dt.datetime.now().timestamp() * 1000)}'
+        if persist:
+            saved_session_id, turn_uid = self._archive_chat_turn(
+                project,
+                session_id=session_id,
+                prompt=prompt,
+                answer=result.answer,
+                agent=result.agent,
+                model=result.model,
+                changed_files=result.changed_files,
+            )
+
+        usage_dict = result.usage.to_dict()
+        turn_entry = {
+            'turn_uid': turn_uid,
+            'session_id': saved_session_id,
+            'created_at': dt.datetime.now().isoformat(timespec='seconds'),
+            'source': f'{result.agent} / {result.model}',
+            'window_tag': project.get('window_tag') or '实时对话',
+            'prompt': store.redact(prompt),
+            'answer': store.redact(result.answer),
+            'reasoning': store.redact(result.reasoning) if result.reasoning else '',
+            'files': list(result.changed_files),
+            'est_tokens': usage_dict['total_tokens'],
+            'usage': usage_dict,
+            'latency_ms': result.latency_ms,
+            'persisted': persist,
+        }
+        return {
+            'turn': turn_entry,
+            'result': result.to_dict(),
+            'recall': recall,
+            'session_id': saved_session_id,
+            'changed_files': list(result.changed_files),
+            'resources_used': [r['path'] for r in resources],
+            'token_counter': {
+                'turn_tokens': usage_dict['total_tokens'],
+                'input_tokens': usage_dict['input_tokens'],
+                'output_tokens': usage_dict['output_tokens'],
+                'exact': usage_dict['exact'],
+                'injected_memory_tokens': recall.get('budget', {}).get('used_tokens', 0),
+            },
+        }

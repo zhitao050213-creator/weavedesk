@@ -56,6 +56,42 @@ RANKED_LIMIT = 3
 
 # Context and compact previews
 CONTEXT_LIMIT = 4500
+DYNAMIC_CONTEXT_ENABLED = False
+SCHEDULER_CANDIDATES = 16
+SCHEDULER_MAX_ITEMS = 8
+VIEW_LIMITS = (60, 150, 400, 1500)
+PATH_EVIDENCE_LIMIT = 3
+VALUE_EVIDENCE_PER_TYPE = 2
+VALUE_EVIDENCE_CANDIDATES = 6
+VALUE_EVIDENCE_CONTEXT = 20
+QUESTION_MODEL_ENV = 'MEMORY_QWEN_DECOMPOSE'
+QUESTION_MODEL = 'qwen3:4b'
+QUESTION_MODEL_TIMEOUT = 12
+QUESTION_CANDIDATE_LIMIT = 20
+QUESTION_EVIDENCE_LIMIT = 4
+PASSAGE_MODEL_ENV = 'MEMORY_PASSAGE_MODEL'
+PASSAGE_PORT_ENV = 'MEMORY_PASSAGE_PORT'
+PASSAGE_MIN_CHARS = 400
+PASSAGE_CHARS = 220
+PASSAGE_SUPPLEMENT_CHARS = 120
+PASSAGE_SUPPLEMENT_MIN_CHARS = 60
+PASSAGE_LIMIT = 24
+PASSAGE_TIMEOUT = 2
+PASSAGE_MIN_COSINE = 0.45
+PASSAGE_MIN_MARGIN = 0.03
+# Query cues and answer cues for long passages without useful lexical anchors.
+EVIDENCE_CUES = (
+    (r'多少|几[个本册次人件台天秒分钟]|上限|限额|容量',
+     r'(?:[0-9]+(?:\.[0-9]+)?|[零〇一二两三四五六七八九十百千万]+)\s*(?:册|本|件|个|台|人|次|天|秒|分钟|小时|条|份|公斤|%|％)'),
+    (r'为什么|原因|为何', r'因为|由于|原因是|源于|所致'),
+    (r'在哪|哪里|位置|何处', r'位于|设在|放在|安置于'),
+)
+# Target view for the strongest hit and supporting turns.
+TASK_VIEWS = {
+    '概览': (2, 1), '设计': (3, 2), '开发': (3, 2),
+    '调试': (3, 3), '追溯': (3, 3), '核验': (3, 2),
+    '接续': (3, 1), '通用': (2, 1),
+}
 PRIMARY_PROMPT = 800
 PRIMARY_ANSWER = 2500
 HOT_PROMPT = 500

@@ -1,0 +1,457 @@
+"""Automated tests for WeaveDesk app/ V0.1 Slice 1 API & explainable memory recall.
+
+Uses temporary directories and fictional transcripts only.
+"""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.parse
+import urllib.request
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT / 'app'))
+sys.path.insert(0, str(REPO_ROOT / 'memory' / 'src'))
+
+import decisions  # noqa: E402
+import links  # noqa: E402
+import server  # noqa: E402
+import store  # noqa: E402
+
+
+def _http_json(url: str, method: str = 'GET', payload=None) -> tuple[int, dict]:
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
+    headers = {'Content-Type': 'application/json'} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=5) as resp:
+        return resp.status, json.loads(resp.read().decode('utf-8'))
+
+
+class AppV01Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / 'demo_proj'
+        self.data_dir = self.root / '.local-memory'
+        self.raw_dir = self.data_dir / 'raw'
+        self.raw_dir.mkdir(parents=True)
+
+        # Create fictional project deliverable files
+        (self.root / 'README.md').write_text('# Demo Thesis\n', encoding='utf-8')
+        (self.root / 'docs').mkdir()
+        (self.root / 'docs' / 'method.md').write_text('# Method Draft\n', encoding='utf-8')
+
+        # Create fictional sanitized conversation log (chronological keys)
+        raw_session = {
+            '1': ['2026-12-20T09:00:00Z', '用户', '请帮我设计实验方案A，采样频率设为 100Hz。'],
+            '2': ['2026-12-20T09:00:10Z', '助手', '好的，实验方案A采用 100Hz 采样频率并写入 docs/method.md。'],
+            '3': ['2026-12-21T10:00:00Z', '用户', '确认用实验方案B替代实验方案A，采样频率改成 200Hz。'],
+            '4': ['2026-12-21T10:00:15Z', '助手', '已记录实验方案B替代方案A，200Hz 为现行标准。'],
+            '5': ['2026-12-22T11:00:00Z', '用户', '顺便提醒我答辩 PPT 封面字体用黑体。'],
+            '6': ['2026-12-22T11:00:08Z', '助手', '好的，答辩封面标题建议用黑体 36pt。'],
+        }
+        raw_file = self.raw_dir / 'agy-demo.json'
+        raw_file.write_text(json.dumps(raw_session, ensure_ascii=False), encoding='utf-8')
+        links.build(raw_file, raw_session)
+        store.sync_index(self.raw_dir)
+
+        # Register fictional decision A -> replaced by B with stale deliverable binding
+        decisions.record_decision(
+            self.raw_dir,
+            event_id='D-A',
+            topic='实验采样方案',
+            actor='user',
+            kind='confirmed',
+            summary='采用实验方案A（100Hz）',
+            source_file='raw/agy-demo.json',
+            message_id='1',
+            quote='设计实验方案A，采样频率设为 100Hz',
+            recorded_by='MainModel',
+        )
+        decisions.add_dependency(
+            self.raw_dir,
+            'D-A',
+            'draft',
+            'docs/method.md',
+            'MainModel',
+        )
+        decisions.record_decision(
+            self.raw_dir,
+            event_id='D-B',
+            topic='实验采样方案',
+            actor='user',
+            kind='confirmed',
+            replaces='D-A',
+            summary='改用实验方案B（200Hz）',
+            source_file='raw/agy-demo.json',
+            message_id='3',
+            quote='确认用实验方案B替代实验方案A，采样频率改成 200Hz',
+            recorded_by='MainModel',
+        )
+
+        self.srv = server.create_server(
+            '127.0.0.1',
+            0,
+            repo_root=self.root,
+            data_dir=self.data_dir,
+            state_file=self.data_dir / 'app_state.json',
+        )
+        self.port = self.srv.server_address[1]
+        self.base = f'http://127.0.0.1:{self.port}'
+        self.thread = threading.Thread(target=self.srv.serve_forever, daemon=True)
+        self.thread.start()
+
+    def tearDown(self):
+        self.srv.shutdown()
+        self.srv.server_close()
+        self.tmp.cleanup()
+
+    def test_home_separates_decisions_and_memories_and_shows_project_status(self):
+        code, home = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        self.assertEqual(len(home['projects']), 1)
+        proj = home['projects'][0]
+        # Bound draft docs/method.md became stale -> project card surfaces 待裁定 status
+        self.assertEqual(proj['effective_status'], 'attention')
+        self.assertEqual(proj['status_label'], '待裁定')
+        self.assertTrue(proj['recent_activity']['summary'])
+        # Decisions and memories are strictly separated; memories expose hot/warm tier & reason
+        self.assertGreaterEqual(len(home['decisions']), 2)
+        self.assertGreaterEqual(len(home['memories']), 3)
+        self.assertIn(home['memories'][0]['memory_tier'], ('hot', 'warm'))
+        self.assertTrue(home['memories'][0].get('hot_reason'))
+        # Calendar heatmap has 8+ week columns
+        self.assertGreaterEqual(len(home['calendar']['weeks']), 8)
+
+        # Search filters both decisions and memories independently
+        code, searched = _http_json(f'{self.base}/api/home?q=%E5%AE%9E%E9%AA%8C%E6%96%B9%E6%A1%88')
+        self.assertEqual(code, 200)
+        self.assertTrue(all('实验' in (d['topic'] + d['summary']) for d in searched['decisions']))
+        self.assertGreaterEqual(len(searched['memories']), 1)
+
+    def test_project_workspace_blocker_todo_and_explainable_recall(self):
+        # Update blocker, next_todo, and status
+        code, patched = _http_json(
+            f'{self.base}/api/projects/weavedesk',
+            method='PATCH',
+            payload={'status': 'paused', 'blocker': '方法稿尚未按 200Hz 修订', 'next_todo': '核对 docs/method.md'},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(patched['project']['status'], 'paused')
+
+        code, detail = _http_json(f'{self.base}/api/projects/weavedesk')
+        self.assertEqual(code, 200)
+        self.assertEqual(detail['project']['blocker'], '方法稿尚未按 200Hz 修订')
+        self.assertEqual(detail['project']['next_todo'], '核对 docs/method.md')
+        # Deliverable docs/method.md must surface stale status
+        method_deliv = next((d for d in detail['deliverables'] if d['path'] == 'docs/method.md'), None)
+        self.assertIsNotNone(method_deliv)
+        self.assertEqual(method_deliv['status'], 'stale')
+
+        # Explainable recall returns explicit hot/warm/cold reasons
+        code, recall = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={'project_id': 'weavedesk', 'query': '实验方案 采样频率 200Hz', 'use_memory': True},
+        )
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(len(recall['hot']), 1)
+        self.assertEqual(recall['query_tokens'], 8)
+        self.assertGreater(recall['budget']['used_tokens'], 0)
+        self.assertTrue(recall['hot'][0]['reason'])
+        self.assertTrue(recall['hot'][0]['demote_rule'])
+        self.assertGreaterEqual(len(recall['cold_archive']['rules']), 3)
+
+    def test_preview_matches_hook_turns(self):
+        session_id = 'agy-demo'
+        for query in ('实验方案B', '继续刚才', '实验方案 采样频率 200Hz', '不带记忆 实验'):
+            with self.subTest(query=query):
+                _, preview = _http_json(
+                    f'{self.base}/api/recall', method='POST',
+                    payload={'project_id': 'weavedesk', 'query': query, 'session_id': session_id},
+                )
+                picks = store.query_memory(query, self.raw_dir, current_session_id=session_id)
+                # Each fictional turn has a unique short prompt. V0.5 omits IDs in titles.
+                with closing(store.connect(self.raw_dir)) as conn:
+                    by_prompt = dict(conn.execute('SELECT prompt_clean, turn_uid FROM turns'))
+                expected = [
+                    by_prompt[value] for _, parts in picks
+                    for label, value in parts if label == '我的提问'
+                ]
+                actual = [item['turn_uid'] for item in preview['hot'] + preview['warm']]
+                self.assertEqual(actual, expected)
+
+        with patch.object(store.cfg, 'DYNAMIC_CONTEXT_ENABLED', True):
+            query = '实验方案 采样频率 200Hz'
+            _, preview = _http_json(
+                f'{self.base}/api/recall', method='POST',
+                payload={'project_id': 'weavedesk', 'query': query, 'session_id': session_id},
+            )
+            picks = store.query_memory(query, self.raw_dir, current_session_id=session_id)
+            entries = [(title, parts) for title, parts in picks if parts[-1][0].startswith('原件定位')]
+            self.assertTrue(entries)
+            self.assertCountEqual(
+                [item['turn_uid'] for item in preview['hot'] + preview['warm']],
+                [parts[-1][1] for _, parts in entries],
+            )
+            self.assertEqual(preview['budget']['used_chars'], len(json.dumps(entries, ensure_ascii=False)))
+
+    def test_create_project_and_read_turn_detail(self):
+        code, created = _http_json(
+            f'{self.base}/api/projects',
+            method='POST',
+            payload={'name': '毕业论文项目', 'template': '毕业论文', 'blocker': '开题待定', 'next_todo': '整理文献'},
+        )
+        self.assertEqual(code, 201)
+        self.assertEqual(created['project']['name'], '毕业论文项目')
+
+        # Left sidebar recent_conversations shows exactly 1 latest entry per project (no duplicates)
+        code, home = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        recent_proj_ids = [r['project_id'] for r in home['recent_conversations']]
+        self.assertEqual(len(recent_proj_ids), len(set(recent_proj_ids)))
+        self.assertEqual(len(recent_proj_ids), 2)
+        self.assertEqual(home['recent_conversations'][0]['project_id'], 'weavedesk')
+        self.assertTrue(home['recent_conversations'][0]['has_conversation'])
+        self.assertFalse(home['recent_conversations'][1]['has_conversation'])
+
+        _, detail = _http_json(f'{self.base}/api/projects/weavedesk')
+        first_uid = detail['messages'][0]['turn_uid']
+        code, turn = _http_json(
+            f'{self.base}/api/turn?project_id=weavedesk&turn_uid={urllib.parse.quote(first_uid, safe="")}'
+        )
+        self.assertEqual(code, 200)
+        self.assertIn('实验方案A', turn['entry']['prompt'])
+        self.assertGreaterEqual(len(turn['timeline']), 1)
+
+    def test_agent_and_model_selection_and_custom_model(self):
+        code, added = _http_json(
+            f'{self.base}/api/models',
+            method='POST',
+            payload={'agent': 'Codex', 'model': 'my-custom-codex-model'},
+        )
+        self.assertEqual(code, 201)
+        codex_entry = next(a for a in added['agent_catalog'] if a['id'] == 'Codex')
+        self.assertIn('my-custom-codex-model', codex_entry['models'])
+
+        code, patched = _http_json(
+            f'{self.base}/api/projects/weavedesk',
+            method='PATCH',
+            payload={'active_agent': 'Codex', 'active_model': 'my-custom-codex-model', 'reasoning_effort': 'high'},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(patched['project']['active_agent'], 'Codex')
+        self.assertEqual(patched['project']['active_model'], 'my-custom-codex-model')
+        self.assertEqual(patched['project']['reasoning_effort'], 'high')
+
+        code, detail = _http_json(f'{self.base}/api/projects/weavedesk')
+        self.assertEqual(code, 200)
+        self.assertEqual(detail['project']['active_agent'], 'Codex')
+        self.assertEqual(detail['project']['active_model'], 'my-custom-codex-model')
+        self.assertTrue(any(a['id'] == 'Ollama' for a in detail['agent_catalog']))
+
+    def test_user_decision_create_edit_and_retract_with_hard_audit(self):
+        # 1. Create a brand-new user decision with bound draft
+        code, created = _http_json(
+            f'{self.base}/api/decisions',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'topic': '界面视觉规范',
+                'summary': '默认采用明亮浅色纸张风格，设置内支持切深色',
+                'dep_refs': 'README.md',
+            },
+        )
+        self.assertEqual(code, 201)
+        dec1 = created['decision']
+        self.assertEqual(dec1['status'], 'active')
+        self.assertEqual(dec1['kind'], 'confirmed')
+        self.assertEqual(decisions.validate_ledger(self.raw_dir), [])
+
+        # 2. Modify the active decision -> creates superseding version, marks old draft stale
+        code, edited = _http_json(
+            f"{self.base}/api/decisions/{dec1['event_id']}",
+            method='PATCH',
+            payload={
+                'project_id': 'weavedesk',
+                'action': 'edit',
+                'summary': '默认明亮浅色纸张风格，并支持首页项目卡显示状态与待办',
+            },
+        )
+        self.assertEqual(code, 200)
+        dec2 = edited['decision']
+        self.assertEqual(dec2['status'], 'active')
+        self.assertEqual(dec2['replaces'], dec1['event_id'])
+        self.assertEqual(decisions.validate_ledger(self.raw_dir), [])
+
+        # 3. Retract the revised active decision
+        code, retracted = _http_json(
+            f"{self.base}/api/decisions/{dec2['event_id']}",
+            method='PATCH',
+            payload={
+                'project_id': 'weavedesk',
+                'action': 'retract',
+                'summary': '暂撤回旧版视觉约定，待下轮定稿',
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(retracted['decision']['kind'], 'retracted')
+        self.assertEqual(decisions.validate_ledger(self.raw_dir), [])
+
+        # 4. UI decision evidence file must NOT pollute left-column recent conversations
+        _, home = _http_json(f'{self.base}/api/home')
+        self.assertTrue(all(r['session_id'] != 'ui-user-decisions' for r in home['recent_conversations']))
+
+    def test_main_and_subproject_hierarchy_and_no_double_counting(self):
+        _, home_before = _http_json(f'{self.base}/api/home')
+        turns_before = home_before['overview']['total_turns']
+
+        # Create a sub-project under main project 'weavedesk'
+        code, created = _http_json(
+            f'{self.base}/api/projects',
+            method='POST',
+            payload={
+                'parent_id': 'weavedesk',
+                'code': '01',
+                'name': '产品研究',
+                'blocker': '竞品矩阵待定',
+                'next_todo': '整理首轮结论',
+            },
+        )
+        self.assertEqual(code, 201)
+        sub = created['project']
+        self.assertEqual(sub['parent_id'], 'weavedesk')
+        self.assertEqual(sub['code'], '01')
+        self.assertEqual(sub['name'], '01 产品研究')
+
+        # Home nests sub-project under main project & does NOT double count turns
+        code, home_after = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        self.assertEqual(len(home_after['projects']), 1)
+        self.assertEqual(len(home_after['projects'][0]['subprojects']), 1)
+        self.assertEqual(home_after['projects'][0]['subprojects'][0]['id'], sub['id'])
+        self.assertEqual(home_after['overview']['total_turns'], turns_before)
+        self.assertEqual(home_after['overview']['total_subprojects'], 1)
+
+        # Opening sub-project returns full hierarchy & shares main project decisions
+        code, detail = _http_json(f"{self.base}/api/projects/{sub['id']}")
+        self.assertEqual(code, 200)
+        self.assertTrue(detail['hierarchy']['is_subproject'])
+        self.assertEqual(detail['hierarchy']['main_project']['id'], 'weavedesk')
+        self.assertGreaterEqual(len(detail['decisions']), 2)
+
+    def test_inline_file_preview_api_and_path_safety(self):
+        code, file_data = _http_json(
+            f"{self.base}/api/file?project_id=weavedesk&path={urllib.parse.quote('docs/method.md', safe='')}"
+        )
+        self.assertEqual(code, 200)
+        self.assertIn('# Method Draft', file_data['content'])
+        self.assertFalse(file_data['binary'])
+
+        # Path traversal must be rejected (HTTP 400)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            _http_json(f"{self.base}/api/file?project_id=weavedesk&path=../secret.txt")
+        self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
+
+    def test_create_project_from_conversational_idea(self):
+        code, res = _http_json(
+            f'{self.base}/api/projects/from-idea',
+            method='POST',
+            payload={'idea': '我想做一个自动整理每周科研文献并生成综述大纲的本地工具'},
+        )
+        self.assertEqual(code, 201)
+        proj = res['project']
+        self.assertTrue(2 <= len(proj['name']) <= 14)
+        self.assertNotIn('我想做一个', proj['name'])
+        self.assertIn(proj['template'], ('毕业论文', '软件开发'))
+        self.assertTrue(res['distilled']['reply'])
+
+        # Newly auto-created project immediately appears on Home with its first conversation turn
+        code, home = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        found = next((p for p in home['projects'] if p['id'] == proj['id']), None)
+        self.assertIsNotNone(found)
+        self.assertEqual(found['stats']['turn_count'], 1)
+
+    def test_idea_draft_only_creates_project_after_confirmation(self):
+        endpoint = f'{self.base}/api/projects/from-idea'
+        idea = '我想整理本科论文的参考文献并写一份综述'
+        _, before = _http_json(f'{self.base}/api/home')
+        code, response = _http_json(f'{endpoint}/draft', method='POST', payload={'idea': idea})
+        self.assertEqual(code, 200)
+        draft = response['draft']
+        self.assertEqual(draft['template'], '毕业论文')
+        self.assertTrue(draft['title'])
+        self.assertTrue(draft['blocker'])
+        self.assertTrue(draft['next_todo'])
+        self.assertFalse((self.data_dir / 'projects').exists())
+        _, after = _http_json(f'{self.base}/api/home')
+        self.assertEqual([p['id'] for p in before['projects']], [p['id'] for p in after['projects']])
+
+        edits = {
+            'title': '文献证据台账',
+            'template': '深度调研',
+            'blocker': '',
+            'next_todo': '标注首批五篇参考文献',
+        }
+        code, result = _http_json(endpoint, method='POST', payload={'idea': idea, **edits})
+        self.assertEqual(code, 201)
+        project = result['project']
+        self.assertEqual(project['name'], edits['title'])
+        for field in ('template', 'blocker', 'next_todo'):
+            self.assertEqual(project[field], edits[field])
+        kickoff = Path(project['data_dir']) / 'raw' / 'agy-idea-kickoff.json'
+        turns = json.loads(kickoff.read_text(encoding='utf-8'))
+        self.assertEqual(turns['1'][2], idea)
+        self.assertIn(edits['title'], turns['2'][2])
+        self.assertIn(edits['next_todo'], turns['2'][2])
+
+    def test_global_rules_crud_and_cross_project_enforcement(self):
+        # Create a global rule
+        code, created = _http_json(
+            f'{self.base}/api/global-rules',
+            method='POST',
+            payload={'title': '结论先行', 'content': '所有项目的每次回复必须先给直接结论，再展开细节'},
+        )
+        self.assertEqual(code, 201)
+        rule_id = created['rule']['id']
+
+        # Edit the global rule
+        code, edited = _http_json(
+            f'{self.base}/api/global-rules/{rule_id}',
+            method='PATCH',
+            payload={'content': '所有项目与对话回复均须结论先行并标注出处'},
+        )
+        self.assertEqual(code, 200)
+        self.assertIn('标注出处', edited['rule']['content'])
+
+        # Create another separate project and verify the Global Rule is pinned in BOTH projects' recall!
+        _, other = _http_json(
+            f'{self.base}/api/projects',
+            method='POST',
+            payload={'name': '独立新项目'},
+        )
+        other_id = other['project']['id']
+        for pid in ('weavedesk', other_id):
+            code, recall = _http_json(
+                f'{self.base}/api/recall',
+                method='POST',
+                payload={'project_id': pid, 'query': '测试问题', 'use_memory': True},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(any(r['id'] == rule_id for r in recall['pinned_global_rules']))
+
+        # Delete the global rule
+        code, deleted = _http_json(f'{self.base}/api/global-rules/{rule_id}', method='DELETE')
+        self.assertEqual(code, 200)
+        self.assertEqual(deleted['deleted'], rule_id)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
