@@ -15,6 +15,15 @@ _FILE_PATH = re.compile(
     r'(?:[\w.@+~-]+[/\\])+[\w.@+~-]+\.[A-Za-z][A-Za-z0-9]{0,9}\b'
     r'(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?'
 )
+_NUMBER = r'(?<![\d.])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?'
+_VALUE_PATTERNS = (
+    (re.compile(r'耗时|延迟|用时|时长|响应时间|毫秒|P95|P99', re.I),
+     re.compile(_NUMBER + r'\s*(?:毫秒|微秒|纳秒|分钟|小时|秒|ms\b|us\b|µs\b|ns\b|s\b)', re.I)),
+    (re.compile(r'数量|预算|字数|多少(?:个|条|项|轮|字|次)|上限|字符数|token|样本(?:量|数|规模)|几(?:个|条|项|轮|次)', re.I),
+     re.compile(_NUMBER + r'\s*(?:个|条|项|轮|字(?:符)?|次|份|组|处|tokens?\b)', re.I)),
+    (re.compile(r'版本|发布版|\bv\d+\.\d+', re.I),
+     re.compile(r'\bv\d+(?:\.\d+){1,3}(?:[-+][a-z0-9.-]+)?\b', re.I)),
+)
 
 
 @dataclass
@@ -138,6 +147,67 @@ def _answer_parts(answer, focus, limit, keys, summary, paths):
     return [detail, ['文件路径摘录', evidence]]
 
 
+def _value_evidence(answer, query):
+    """Rank labeled measurements and versions in the original answer."""
+    intents = [pattern for cue, pattern in _VALUE_PATTERNS if cue.search(query)]
+    if not intents:
+        return []
+    query_terms = set(store.extract_terms(query, drop_stop=True))
+    radius = cfg.VALUE_EVIDENCE_CONTEXT
+    ranked_types = []
+    for kind, pattern in enumerate(intents):
+        candidates = {}
+        for match in pattern.finditer(answer):
+            value = match.group()
+            left = answer[max(0, match.start() - radius):match.start()]
+            right = answer[match.end():match.end() + radius]
+            left = re.split(r'[。！？；\n]', left)[-1]
+            right = re.split(r'[。！？；\n]', right)[0]
+            span = (left + value + right).strip()
+            context_terms = set(store.extract_terms(span, drop_stop=True))
+            score = len(query_terms & context_terms)
+            if value not in candidates or score > candidates[value][0]:
+                candidates[value] = (score, value, span)
+        ranked = sorted(candidates.values(), key=lambda candidate: candidate[0], reverse=True)
+        ranked_types.append([(kind, value, span) for _, value, span in ranked[:cfg.VALUE_EVIDENCE_CANDIDATES]])
+    # Give each requested type one slot before adding a second candidate of any type.
+    return [ranked[index] for index in range(cfg.VALUE_EVIDENCE_CANDIDATES)
+            for ranked in ranked_types if index < len(ranked)]
+
+
+def _with_values(parts, answer, focus, limit, keys, summary, values):
+    if len(answer) <= limit or not values:
+        return parts
+    other_chars = sum(len(text) for _, text in parts[1:])
+    allowance = (limit - other_chars) // 3
+    spans = []
+    used = 0
+    counts = {}
+    for kind, value, span in values:
+        if counts.get(kind, 0) >= cfg.VALUE_EVIDENCE_PER_TYPE:
+            continue
+        if any(value in text for _, text in parts) or any(value in text for text in spans):
+            continue
+        available = allowance - used - bool(spans)
+        if available < len(value) + 8:
+            continue
+        if len(span) > available:
+            offset = span.index(value)
+            before = min(offset, (available - len(value)) * 2 // 3)
+            span = span[offset - before:offset - before + available]
+        spans.append(span)
+        used += len(span) + (len(spans) > 1)
+        counts[kind] = counts.get(kind, 0) + 1
+    if not spans:
+        return parts
+    detail = _answer_part(answer, focus, limit - other_chars - used, keys, summary)
+    evidence = '\n'.join(spans)
+    if any(value in parts[0][1] and value not in detail[1] and value not in evidence
+           for _, value, _ in values):
+        return parts
+    return [detail, *parts[1:], ['数值与版本摘录', evidence]]
+
+
 def add_passage_evidence(entry, row, keys, query, remaining):
     """Spend spare budget on model evidence while retaining the rule view verbatim."""
     title, parts = entry
@@ -169,6 +239,7 @@ def build_views(row, origin, keys, target, files, previous, query, prefer_summar
     prompt = row['prompt_clean']
     answer = row['answer_clean']
     paths = _file_evidence(answer, query) if len(answer) > cfg.VIEW_LIMITS[0] else []
+    values = _value_evidence(answer, query) if len(answer) > cfg.VIEW_LIMITS[0] else []
     focus = _focus(answer, prompt, keys)
     if focus is None and len(answer) > cfg.VIEW_LIMITS[1]:
         focus = _fallback_focus(answer, query)
@@ -187,7 +258,9 @@ def build_views(row, origin, keys, target, files, previous, query, prefer_summar
                 parts.append(['我的提问', store._best_excerpt(prompt, keys, prompt_cap)])
             if answer:
                 summary = row['summary'] if prefer_summary and level == 2 else ''
-                parts.extend(_answer_parts(answer, focus, limit - prompt_cap, keys, summary, paths))
+                available = limit - prompt_cap
+                answer_parts = _answer_parts(answer, focus, available, keys, summary, paths)
+                parts.extend(_with_values(answer_parts, answer, focus, available, keys, summary, values))
             if level >= 2:
                 if previous and previous['prompt_clean'] != query:
                     parts.append(['上一轮提问', previous['prompt_clean'][:cfg.ADJACENT_PROMPT]])
