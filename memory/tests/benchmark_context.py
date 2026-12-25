@@ -1,5 +1,6 @@
 """Paired end-to-end replay on synthetic turns, with no optional model."""
 import json
+import argparse
 import math
 import os
 import statistics
@@ -9,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from test_recall_v05 import cfg, store, write
+import granularity
 
 
 def fixture(raw):
@@ -32,6 +34,8 @@ def fixture(raw):
     write(raw, 'key', '松鼠邮局密码箱', '密码箱需要两人开启。')
     write(raw, 'van', '松鼠邮局运输车', '运输车使用靛蓝色。')
     write(raw, 'archive', '纸鸢图书室借阅规则', notes * 55 + '每人限取四册。' + notes * 55)
+    write(raw, 'greenhouse', '雪松温室停运记录', notes * 70 + '由于玻璃顶破裂，暂停开放。' + notes * 70)
+    write(raw, 'pier', '海棠栈桥物资安排', notes * 70 + '救生圈位于灰柜内。' + notes * 70)
     store.sync_index(raw)
     return [
         ('概览青岚泵站各装置', [f'QP{i}' for i in range(6)]),
@@ -50,10 +54,12 @@ def fixture(raw):
         ('概括松鼠邮局密码箱和运输车', ['两人开启', '靛蓝色']),
         ('核实松鼠邮局运输车颜色', ['靛蓝色']),
         ('纸鸢图书室能借多少本书', ['四册']),
+        ('雪松温室为什么停止营业', ['玻璃顶破裂']),
+        ('海棠栈桥装备放在哪儿', ['灰柜']),
     ]
 
 
-def benchmark():
+def benchmark(compare_evidence=False):
     with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {cfg.BGE_DIR_ENV: ''}):
         raw = Path(temp) / 'raw'
         cases = fixture(raw)
@@ -65,7 +71,12 @@ def benchmark():
                 for query, expected in cases:
                     for dynamic in ([False, True] if repeat % 2 == 0 else [True, False]):
                         start = time.perf_counter()
-                        picks = store.query_memory(query, raw, max_chars=budget, dynamic=dynamic)
+                        if compare_evidence and not dynamic:
+                            # V0.6.3 used only the lexical anchor and head/tail fallback.
+                            with patch.object(granularity, '_fallback_focus', return_value=None):
+                                picks = store.query_memory(query, raw, max_chars=budget, dynamic=True)
+                        else:
+                            picks = store.query_memory(query, raw, max_chars=budget, dynamic=dynamic)
                         injection = store.format_injection(picks)
                         elapsed = (time.perf_counter() - start) * 1000
                         if repeat:
@@ -79,7 +90,8 @@ def benchmark():
             for dynamic, rows in results.items():
                 costs, full, hits, total = zip(*rows)
                 samples = sorted(times[dynamic])
-                print(budget, 'dynamic', dynamic, 'chars', statistics.mean(costs),
+                version = 'V0.6.3.1' if dynamic else 'V0.6.3' if compare_evidence else 'V0.5'
+                print(budget, version, 'chars', statistics.mean(costs),
                       'injected', statistics.mean(full), 'hits', sum(hits), '/', sum(total),
                       'complete', sum(h == t for h, t in zip(hits, total)),
                       'over', sum(size > budget for size in costs),
@@ -88,4 +100,6 @@ def benchmark():
 
 
 if __name__ == '__main__':
-    benchmark()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--compare-evidence', action='store_true')
+    benchmark(parser.parse_args().compare_evidence)

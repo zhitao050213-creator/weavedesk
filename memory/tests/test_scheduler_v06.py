@@ -74,6 +74,15 @@ class TestSchedule(unittest.TestCase):
         picks = store.query_memory('排查鱼尾阀门复位故障', self.raw, max_chars=600)
         self.assertIn('拉绳', str(picks))
 
+    def test_middle_evidence_with_different_wording(self):
+        padding = '值班日志每天归档。' * 170
+        write(self.raw, 'gallery', '桦木展馆入场规定',
+              padding + '单批限额为十二人。' + padding)
+        picks = store.query_memory('桦木展馆能进去多少人', self.raw, max_chars=800)
+        self.assertIn('十二人', str(picks))
+        self.assertIn('gallery#t', str(picks))
+        self.assertLessEqual(len(json.dumps(picks, ensure_ascii=False)), 800)
+
     def test_pinned(self):
         quote = '确认采用石竹接头'
         write(self.raw, 'choice', quote, '已记录')

@@ -38,6 +38,8 @@
 
 在仓库根目录运行 `python3 -B tests/test_memory.py` 做回归，运行 `python3 -B -X utf8 memory/tests/benchmark_context.py` 做配对回放。后者创建临时虚构项目，禁用可选语义模型，每个预算各预热一遍再交替计时五遍。输出依次包含普通历史字符数、含提示的总字符数、命中证据数和预期证据数。命中按注入文字包含指定答案片段统计，未调用主模型。若问题与答案措辞不同且关键内容在长文中间，首尾摘录可能漏掉答案。
 
+V0.6.3.1 在词法定位缺乏有效锚点时扫描完整脱敏回答，用数量、原因和位置等答案线索定位中段原文。多个同等线索仍保留渐进式回读。使用 `python3 -B -X utf8 memory/tests/benchmark_context.py --compare-evidence` 对比 V0.6.3 与该增强版本。
+
 ## 目录结构
 
 ```text

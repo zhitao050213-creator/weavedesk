@@ -1,5 +1,6 @@
 """On-demand views over redacted turns. V4 uses store.get_entry(uid, raw_dir)."""
 import json
+import re
 from bisect import bisect_left
 from dataclasses import dataclass
 
@@ -48,6 +49,29 @@ def _excerpt(text, focus, limit):
     return ('…' if start else '') + text[start:end] + ('…' if end < len(text) else '')
 
 
+def _fallback_focus(answer, query):
+    """Use answer-type cues across the full text when lexical anchoring fails."""
+    patterns = [pattern for intent, pattern in cfg.EVIDENCE_CUES if re.search(intent, query)]
+    if not patterns:
+        return None
+    matches = {}
+    for sentence in re.finditer(r'[^。！？；\n]+', answer):
+        content = sentence.group().strip()
+        cues = [hit for pattern in patterns if (hit := re.search(pattern, sentence.group()))]
+        if cues:
+            if content in matches:
+                matches[content] = None  # Repeated boilerplate provides weak evidence.
+            else:
+                matches[content] = (len(cues), sentence.start() + cues[0].start())
+    candidates = [match for match in matches.values() if match is not None]
+    if not candidates:
+        return None
+    candidates.sort(reverse=True)
+    if len(candidates) > 1 and candidates[0][0] == candidates[1][0]:
+        return None  # Competing spans still require the original.
+    return candidates[0][1]
+
+
 def _answer_part(answer, focus, limit, keys, summary):
     detail = _excerpt(answer, focus, limit)
     if summary and len(answer) > limit:
@@ -64,6 +88,10 @@ def build_views(row, origin, keys, target, files, previous, query, prefer_summar
     prompt = row['prompt_clean']
     answer = row['answer_clean']
     focus = _focus(answer, prompt, keys)
+    if focus is None and len(answer) > cfg.VIEW_LIMITS[1]:
+        focus = _fallback_focus(answer, query)
+        if focus is not None:
+            prefer_summary = False
     label = origin + '记忆' if origin in ('热', '温') else origin
     title = f"{label} · {row['created_at'][:10]} · {row['source']} · {row['window_tag']}"
     views = []
