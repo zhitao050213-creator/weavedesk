@@ -195,6 +195,17 @@ def make_handler(ws: AppWorkspace):
                     self._send_json(ws.test_harness_connection(provider))
                     return
 
+                if path == '/api/harness/install-cli':
+                    agent = body.get('agent') or 'antigravity'
+                    open_login = bool(body.get('open_login', False))
+                    self._send_json(ws.install_cli_agent(agent, open_login=open_login))
+                    return
+
+                if path == '/api/harness/open-cli-login':
+                    agent = body.get('agent') or 'antigravity'
+                    self._send_json(ws.open_cli_login(agent))
+                    return
+
                 if path == '/api/chat/run':
                     self._send_json(ws.run_chat_turn(body))
                     return

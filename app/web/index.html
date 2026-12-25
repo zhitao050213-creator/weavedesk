@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=25" />
+  <link rel="stylesheet" href="/styles.css?v=26" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -430,6 +430,7 @@
             <button type="button" id="btn-stop-chat" class="composer-stop hidden">⏹ 停止</button>
           </form>
           <p id="proj-recall-error" class="form-error" role="alert"></p>
+          <div id="proj-error-actions" class="composer-error-actions hidden"></div>
         </div>
       </main>
 
@@ -664,7 +665,11 @@
             <div class="harness-subcard">
               <div class="harness-subhead">
                 <strong>🖥️ 本地 CLI Agent 接入（Codex / DSH / Antigravity）</strong>
-                <button type="button" id="btn-test-cli" class="chip-btn">探测本机 CLI</button>
+                <div class="header-actions">
+                  <button type="button" id="btn-install-agy-cli" class="chip-btn chip-accent" title="自动下载官方脚本安装 agy 并自动写入路径">⚡ 一键安装 Antigravity CLI</button>
+                  <button type="button" id="btn-login-agy-cli" class="chip-btn" title="弹出终端运行 agy 完成首次账号授权">🔑 终端登录 agy</button>
+                  <button type="button" id="btn-test-cli" class="chip-btn">探测本机 CLI</button>
+                </div>
               </div>
               <div class="field-row">
                 <label class="field">
@@ -937,6 +942,6 @@
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=25"></script>
+  <script src="/app.js?v=26"></script>
 </body>
 </html>

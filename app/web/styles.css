@@ -3416,3 +3416,11 @@ body.is-split-mode .col-right.split-open {
 .res-manual-row input {
   flex: 1;
 }
+
+.composer-error-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}

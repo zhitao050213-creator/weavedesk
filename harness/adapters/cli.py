@@ -33,6 +33,8 @@ def _common_extra_dirs() -> list[Path]:
     dirs = [
         home / '.local' / 'bin',
         home / 'bin',
+        home / '.antigravity' / 'bin',
+        home / '.gemini' / 'antigravity-cli' / 'bin',
         Path('/usr/local/bin'),
         Path('/opt/homebrew/bin'),
     ]
@@ -46,8 +48,23 @@ def _common_extra_dirs() -> list[Path]:
                 [
                     Path(localappdata) / 'Programs' / 'antigravity' / 'bin',
                     Path(localappdata) / 'Programs' / 'Antigravity' / 'bin',
+                    Path(localappdata) / 'antigravity-cli',
+                    Path(localappdata) / 'antigravity-cli' / 'bin',
+                    Path(localappdata) / 'Antigravity' / 'bin',
                 ]
             )
+        # Also inspect current Windows user PATH from registry so newly installed CLIs are found without restart
+        try:
+            import winreg  # type: ignore
+
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r'Environment') as key:
+                user_path, _ = winreg.QueryValueEx(key, 'Path')
+                for entry in str(user_path or '').split(';'):
+                    entry = os.path.expandvars(entry.strip().strip('"'))
+                    if entry:
+                        dirs.append(Path(entry))
+        except OSError:
+            pass
     return dirs
 
 
@@ -218,7 +235,7 @@ class CLIAdapter(BaseAdapter):
         if not exe:
             raise HarnessError(
                 f'未找到 {self.agent_label} 本地 CLI 可执行文件。'
-                '请在左下角「⚙ 设置 → 本地 CLI Agent 接入」填写路径，或先切换为「Ollama 本地 / OpenAI 兼容 API」。',
+                '请点击「🔌 API 配置 → 本地 CLI Agent 接入」一键安装或填写路径，或先切换为「Ollama 本地 / OpenAI 兼容 API」。',
                 code='cli_not_found',
             )
 
@@ -349,5 +366,5 @@ class AntigravityCLIAdapter(CLIAdapter):
         prompt_text: str,
         output_file: Path,
     ) -> tuple[list[str], str | None]:
-        args = ['exec', '-']
-        return [exe, *args], prompt_text
+        args = ['-p', prompt_text]
+        return [exe, *args], None

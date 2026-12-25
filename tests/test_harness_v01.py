@@ -650,6 +650,62 @@ class HarnessV01Test(unittest.TestCase):
         self.assertEqual(oa_done['token_counter']['turn_tokens'], 255)
         self.assertTrue(oa_done['token_counter']['exact'])
 
+    def test_one_click_install_antigravity_cli_endpoint(self):
+        from unittest.mock import MagicMock, patch
+
+        fake_bin = Path(self.tmp.name) / 'fake_agy.cmd'
+        fake_bin.write_text('@echo off\necho ok\n', encoding='utf-8')
+
+        # Simulate: first discover -> missing, download + run installer -> succeeds, subsequent discover -> fake_bin
+        calls = {'n': 0}
+
+        def _fake_discover(candidates, configured=''):
+            if configured:
+                return configured
+            calls['n'] += 1
+            return '' if calls['n'] == 1 else str(fake_bin)
+
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return b'# fictional installer\n'
+
+        orig_urlopen = urllib.request.urlopen
+
+        def _fake_urlopen(req_or_url, *args, **kwargs):
+            url_str = req_or_url.full_url if hasattr(req_or_url, 'full_url') else str(req_or_url)
+            if 'antigravity.google' in url_str:
+                return _FakeResp()
+            return orig_urlopen(req_or_url, *args, **kwargs)
+
+        fake_proc = MagicMock(returncode=0, stdout='installed ok', stderr='')
+        with patch('harness.adapters.cli.discover_cli_binary', side_effect=_fake_discover), patch(
+            'urllib.request.urlopen', side_effect=_fake_urlopen
+        ), patch('subprocess.run', return_value=fake_proc):
+            code, res = _http_json(
+                f'{self.app_url}/api/harness/install-cli',
+                method='POST',
+                payload={'agent': 'antigravity', 'open_login': False},
+            )
+        self.assertEqual(code, 200)
+        self.assertTrue(res['ok'])
+        self.assertEqual(res['executable'], str(fake_bin))
+        self.assertTrue(res['needs_login'])
+        self.assertEqual(res['config']['cli']['antigravity']['command'], str(fake_bin))
+
+        # Unsupported agent returns 400
+        bad_code, _ = _http_json(
+            f'{self.app_url}/api/harness/install-cli',
+            method='POST',
+            payload={'agent': 'unknown-cli'},
+        )
+        self.assertEqual(bad_code, 400)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

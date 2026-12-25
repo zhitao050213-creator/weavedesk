@@ -2491,6 +2491,20 @@ function wireEvents() {
   };
   wireHarnessTest('btn-test-ollama', 'ollama', 'harness-ollama-test-msg');
   wireHarnessTest('btn-test-openai', 'openai_compat', 'harness-openai-test-msg');
+  const installAgyBtn = $('btn-install-agy-cli');
+  if (installAgyBtn) {
+    installAgyBtn.addEventListener('click', () => {
+      runOneClickInstallAntigravityCli($('harness-cli-test-msg'), installAgyBtn);
+    });
+  }
+
+  const loginAgyBtn = $('btn-login-agy-cli');
+  if (loginAgyBtn) {
+    loginAgyBtn.addEventListener('click', () => {
+      runOpenAntigravityCliLogin($('harness-cli-test-msg'), loginAgyBtn);
+    });
+  }
+
   const testCliBtn = $('btn-test-cli');
   if (testCliBtn) {
     testCliBtn.addEventListener('click', async () => {
@@ -3064,6 +3078,7 @@ function wireEvents() {
       const useMemory = $('proj-use-memory').checked;
 
       error.textContent = '';
+      clearChatErrorActions();
       runChatBtn.disabled = true;
       if (previewBtn) previewBtn.disabled = true;
       if (stopChatBtn) stopChatBtn.classList.remove('hidden');
@@ -3099,6 +3114,7 @@ function wireEvents() {
       let accText = '';
       let donePayload = null;
       let streamErr = '';
+      let streamErrCode = '';
       let wasAborted = false;
 
       try {
@@ -3152,6 +3168,7 @@ function wireEvents() {
             donePayload = payload;
           } else if (evName === 'error') {
             streamErr = payload.error || '执行失败';
+            streamErrCode = payload.code || '';
           }
         };
 
@@ -3194,8 +3211,10 @@ function wireEvents() {
       if (streamErr) {
         livePair.remove();
         error.textContent = `执行失败（已保留输入）：${streamErr}`;
+        renderChatErrorActions(agent, streamErrCode, streamErr);
         return;
       }
+      clearChatErrorActions();
       if (!donePayload) {
         livePair.remove();
         error.textContent = '执行未返回完整结果（已保留输入），请重试。';
@@ -3220,6 +3239,163 @@ function wireEvents() {
       }
     });
   }
+}
+
+async function runOneClickInstallAntigravityCli(msgEl, btnEl, { onDone } = {}) {
+  const origLabel = btnEl ? btnEl.textContent : '';
+  if (btnEl) {
+    btnEl.disabled = true;
+    btnEl.textContent = '⏳ 正在安装 agy…';
+  }
+  if (msgEl) {
+    msgEl.textContent = '正在下载并运行 Antigravity CLI 官方安装脚本，预计需 10～60 秒…';
+    msgEl.className = 'harness-test-msg';
+  }
+  try {
+    const res = await apiSend('POST', '/api/harness/install-cli', { agent: 'antigravity', open_login: false });
+    if (res.config?.cli?.antigravity?.command && $('harness-cli-agy')) {
+      $('harness-cli-agy').value = res.config.cli.antigravity.command;
+    }
+    if (res.agent_catalog) {
+      state.agentCatalog = res.agent_catalog;
+      if (state.homeData?.system) {
+        state.homeData.system.agent_catalog = res.agent_catalog;
+        if (res.harness && state.homeData.system.harness) {
+          state.homeData.system.harness.cli = res.harness;
+        }
+        renderSettingsInfo(state.homeData.system);
+      }
+      if (state.projectData) {
+        state.projectData.agent_catalog = res.agent_catalog;
+      }
+    }
+    if (msgEl) {
+      msgEl.textContent = `✅ ${res.message}`;
+      msgEl.className = 'harness-test-msg is-ok';
+    }
+    if (typeof onDone === 'function') onDone(res);
+    return res;
+  } catch (err) {
+    if (msgEl) {
+      msgEl.textContent = `❌ 安装失败：${err.message}`;
+      msgEl.className = 'harness-test-msg is-err';
+    }
+    return null;
+  } finally {
+    if (btnEl) {
+      btnEl.disabled = false;
+      btnEl.textContent = origLabel;
+    }
+  }
+}
+
+async function runOpenAntigravityCliLogin(msgEl, btnEl) {
+  if (btnEl) btnEl.disabled = true;
+  try {
+    const res = await apiSend('POST', '/api/harness/open-cli-login', { agent: 'antigravity' });
+    if (msgEl) {
+      msgEl.textContent = `🔑 ${res.message}`;
+      msgEl.className = 'harness-test-msg is-ok';
+    }
+  } catch (err) {
+    if (msgEl) {
+      msgEl.textContent = `❌ ${err.message}`;
+      msgEl.className = 'harness-test-msg is-err';
+    }
+  } finally {
+    if (btnEl) btnEl.disabled = false;
+  }
+}
+
+function clearChatErrorActions() {
+  const box = $('proj-error-actions');
+  if (!box) return;
+  box.innerHTML = '';
+  box.classList.add('hidden');
+}
+
+function renderChatErrorActions(agent, errCode, errMsg) {
+  const box = $('proj-error-actions');
+  if (!box) return;
+  box.innerHTML = '';
+  const needsSetup =
+    errCode === 'cli_not_found' ||
+    errCode === 'auth_error' ||
+    errCode === 'config_error' ||
+    /未找到.*CLI|未配置 API Key/.test(errMsg || '');
+  if (!needsSetup) {
+    box.classList.add('hidden');
+    return;
+  }
+
+  const catalog = state.projectData?.agent_catalog || state.agentCatalog || [];
+  const prefOrder = ['Ollama', 'OpenAI-API', 'DSH', 'Codex', 'Antigravity'];
+  const fallback = prefOrder
+    .filter((name) => name !== agent)
+    .map((name) => catalog.find((item) => item.name === name && item.can_execute))
+    .find(Boolean);
+
+  if (fallback) {
+    const switchBtn = document.createElement('button');
+    switchBtn.type = 'button';
+    switchBtn.className = 'chip-btn chip-accent';
+    switchBtn.textContent = `🚀 一键改用 ${fallback.label || fallback.name}`;
+    switchBtn.addEventListener('click', async () => {
+      switchBtn.disabled = true;
+      try {
+        const nextModel = fallback.default_model || (fallback.models && fallback.models[0]) || '';
+        await apiSend('PATCH', `/api/projects/${encodeURIComponent(state.activeProjectId)}`, {
+          agent: fallback.name,
+          model: nextModel,
+        });
+        await loadProjectDetail();
+        const errNode = $('proj-recall-error');
+        if (errNode) errNode.textContent = '';
+        clearChatErrorActions();
+      } catch (err) {
+        const errNode = $('proj-recall-error');
+        if (errNode) errNode.textContent = `切换失败：${err.message}`;
+      } finally {
+        switchBtn.disabled = false;
+      }
+    });
+    box.appendChild(switchBtn);
+  }
+
+  if (agent === 'Antigravity' && (errCode === 'cli_not_found' || /未找到/.test(errMsg || ''))) {
+    const installBtn = document.createElement('button');
+    installBtn.type = 'button';
+    installBtn.className = 'chip-btn';
+    installBtn.textContent = '⚡ 一键安装并配置 Antigravity CLI';
+    installBtn.addEventListener('click', () => {
+      const errNode = $('proj-recall-error');
+      runOneClickInstallAntigravityCli(errNode, installBtn, {
+        onDone: (res) => {
+          box.innerHTML = '';
+          if (res?.needs_login) {
+            const loginBtn = document.createElement('button');
+            loginBtn.type = 'button';
+            loginBtn.className = 'chip-btn chip-accent';
+            loginBtn.textContent = '🔑 打开终端完成首次登录';
+            loginBtn.addEventListener('click', () => runOpenAntigravityCliLogin(errNode, loginBtn));
+            box.appendChild(loginBtn);
+          }
+        },
+      });
+    });
+    box.appendChild(installBtn);
+  }
+
+  const cfgBtn = document.createElement('button');
+  cfgBtn.type = 'button';
+  cfgBtn.className = 'chip-btn';
+  cfgBtn.textContent = '🔌 打开 API 配置';
+  cfgBtn.addEventListener('click', () => {
+    $('btn-open-harness-settings')?.click();
+  });
+  box.appendChild(cfgBtn);
+
+  box.classList.remove('hidden');
 }
 
 /* ==================== IDEA PLACEHOLDER CAROUSEL ==================== */

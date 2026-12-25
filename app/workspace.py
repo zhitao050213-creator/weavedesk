@@ -2545,3 +2545,148 @@ class AppWorkspace:
             'output': buf.getvalue().strip(),
             'agent_catalog': self._build_agent_catalog(),
         }
+
+    def install_cli_agent(self, agent: str = 'antigravity', *, open_login: bool = False) -> dict:
+        """One-click install and auto-configure a supported local CLI agent (currently Antigravity `agy`)."""
+        key = (agent or '').strip().lower()
+        if key not in ('antigravity', 'agy'):
+            raise ValueError(f'暂仅支持一键安装 Antigravity CLI，不支持：{agent}')
+
+        from harness.adapters.cli import AntigravityCLIAdapter, discover_cli_binary  # noqa: E402
+
+        pub_cfg = self.harness.get_public_config()
+        cfg_cmd = str((pub_cfg.get('cli') or {}).get('antigravity', {}).get('command') or '').strip()
+        existing = discover_cli_binary(AntigravityCLIAdapter.binary_candidates, cfg_cmd)
+        already_installed = bool(existing)
+        install_output = ''
+
+        if not existing:
+            import subprocess
+            import tempfile
+            import urllib.request
+
+            is_win = os.name == 'nt'
+            url = (
+                'https://antigravity.google/cli/install.ps1'
+                if is_win
+                else 'https://antigravity.google/cli/install.sh'
+            )
+            suffix = '.ps1' if is_win else '.sh'
+            try:
+                req = urllib.request.Request(url, headers={'User-Agent': 'WeaveDesk/0.1'})
+                with urllib.request.urlopen(req, timeout=30) as resp:
+                    script_text = resp.read().decode('utf-8', errors='replace')
+            except Exception as exc:
+                raise HarnessError(
+                    f'下载 Antigravity CLI 官方安装脚本失败（请检查网络连接）：{exc}',
+                    code='cli_install_download_failed',
+                ) from exc
+
+            with tempfile.TemporaryDirectory(prefix='wd-agy-install-') as tmp_dir:
+                script_path = Path(tmp_dir) / f'install{suffix}'
+                script_path.write_text(script_text, encoding='utf-8')
+                if is_win:
+                    cmd = [
+                        'powershell',
+                        '-NoProfile',
+                        '-ExecutionPolicy',
+                        'Bypass',
+                        '-File',
+                        str(script_path),
+                    ]
+                else:
+                    cmd = ['sh', str(script_path)]
+                try:
+                    proc = subprocess.run(
+                        cmd,
+                        capture_output=True,
+                        text=True,
+                        encoding='utf-8',
+                        errors='replace',
+                        timeout=180,
+                        shell=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise HarnessError('Antigravity CLI 安装超时（>180s），请检查网络后重试', code='timeout') from exc
+                except OSError as exc:
+                    raise HarnessError(f'无法启动安装脚本：{exc}', code='cli_install_failed') from exc
+
+                install_output = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
+                if proc.returncode != 0:
+                    raise HarnessError(
+                        f'Antigravity CLI 安装脚本退出码 {proc.returncode}：{install_output or "安装失败"}',
+                        code='cli_install_failed',
+                    )
+
+            existing = discover_cli_binary(AntigravityCLIAdapter.binary_candidates, '')
+            if not existing:
+                raise HarnessError(
+                    '安装脚本已执行，但暂未自动找到 agy 可执行文件。请重启终端后点击「探测本机 CLI」或手动填入路径。',
+                    code='cli_not_found',
+                )
+
+        # Persist discovered executable into harness_config.json automatically
+        updated_cfg = self.harness.update_config({'cli': {'antigravity': {'command': existing}}})
+        login_launched = False
+        if open_login:
+            try:
+                self._spawn_interactive_cli_terminal(existing, 'Antigravity CLI 登录')
+                login_launched = True
+            except OSError:
+                login_launched = False
+
+        msg = (
+            f'已检测到本机 Antigravity CLI 并自动配置完成：{existing}'
+            if already_installed
+            else f'已一键安装并自动配置 Antigravity CLI：{existing}（首次使用请点击「打开终端登录」完成账号授权）'
+        )
+        return {
+            'ok': True,
+            'agent': 'antigravity',
+            'executable': existing,
+            'already_installed': already_installed,
+            'needs_login': not already_installed,
+            'login_launched': login_launched,
+            'message': msg,
+            'output': install_output,
+            'config': updated_cfg,
+            'harness': self.harness.cli_statuses(),
+            'agent_catalog': self._build_agent_catalog(),
+        }
+
+    def _spawn_interactive_cli_terminal(self, executable: str, title: str) -> None:
+        import subprocess
+
+        if os.name == 'nt':
+            comspec = os.environ.get('COMSPEC') or 'cmd.exe'
+            subprocess.Popen(
+                [comspec, '/c', 'start', title, executable],
+                shell=False,
+            )
+            return
+        if sys.platform == 'darwin':
+            subprocess.Popen(['open', '-a', 'Terminal', executable], shell=False)
+            return
+        raise OSError('当前系统暂不支持自动弹出终端窗口，请在终端手动运行 agy 完成登录')
+
+    def open_cli_login(self, agent: str = 'antigravity') -> dict:
+        """Open a local interactive terminal running the installed CLI so the user can sign in once."""
+        key = (agent or '').strip().lower()
+        if key not in ('antigravity', 'agy'):
+            raise ValueError(f'暂仅支持打开 Antigravity CLI 登录终端，不支持：{agent}')
+        from harness.adapters.cli import AntigravityCLIAdapter, discover_cli_binary  # noqa: E402
+
+        pub_cfg = self.harness.get_public_config()
+        cfg_cmd = str((pub_cfg.get('cli') or {}).get('antigravity', {}).get('command') or '').strip()
+        exe = discover_cli_binary(AntigravityCLIAdapter.binary_candidates, cfg_cmd)
+        if not exe:
+            raise HarnessError('尚未安装 Antigravity CLI，请先点击「⚡ 一键安装并自动配置」。', code='cli_not_found')
+        try:
+            self._spawn_interactive_cli_terminal(exe, 'Antigravity CLI 登录')
+        except OSError as exc:
+            raise HarnessError(f'打开登录终端失败：{exc}', code='cli_login_launch_failed') from exc
+        return {
+            'ok': True,
+            'executable': exe,
+            'message': '已弹出本机终端运行 agy，按屏幕提示完成一次登录授权后即可在 WeaveDesk 直接对话。',
+        }
