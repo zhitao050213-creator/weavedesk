@@ -165,48 +165,48 @@ html, body {
 .view-home {
   grid-template-columns: 280px minmax(360px, 1fr) 360px;
 }
-.view-home.right-wide:not(.right-collapsed) {
+.view-home.right-wide:not(.left-collapsed):not(.right-collapsed) {
   grid-template-columns: 280px minmax(340px, 1fr) 480px;
 }
-.view-home.left-collapsed {
-  grid-template-columns: 0px minmax(360px, 1fr) 360px;
+.view-home.left-collapsed:not(.right-collapsed) {
+  grid-template-columns: minmax(360px, 1fr) 360px;
 }
 .view-home.left-collapsed.right-wide:not(.right-collapsed) {
-  grid-template-columns: 0px minmax(340px, 1fr) 520px;
+  grid-template-columns: minmax(340px, 1fr) 520px;
 }
-.view-home.right-collapsed {
-  grid-template-columns: 280px minmax(360px, 1fr) 0px;
+.view-home.right-collapsed:not(.left-collapsed) {
+  grid-template-columns: 280px minmax(360px, 1fr);
 }
 .view-home.left-collapsed.right-collapsed {
-  grid-template-columns: 0px minmax(360px, 1fr) 0px;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .view-project {
   grid-template-columns: 275px minmax(360px, 1fr) 375px;
 }
-.view-project.left-wide:not(.left-collapsed) {
+.view-project.left-wide:not(.left-collapsed):not(.right-collapsed) {
   grid-template-columns: 440px minmax(320px, 1fr) 375px;
 }
-.view-project.right-wide:not(.right-collapsed) {
+.view-project.right-wide:not(.left-collapsed):not(.right-collapsed) {
   grid-template-columns: 275px minmax(320px, 1fr) 490px;
 }
 .view-project.left-wide.right-wide:not(.left-collapsed):not(.right-collapsed) {
   grid-template-columns: 420px minmax(300px, 1fr) 440px;
 }
-.view-project.left-collapsed {
-  grid-template-columns: 0px minmax(360px, 1fr) 375px;
+.view-project.left-collapsed:not(.right-collapsed) {
+  grid-template-columns: minmax(360px, 1fr) 375px;
 }
 .view-project.left-collapsed.right-wide:not(.right-collapsed) {
-  grid-template-columns: 0px minmax(320px, 1fr) 520px;
+  grid-template-columns: minmax(320px, 1fr) 520px;
 }
-.view-project.right-collapsed {
-  grid-template-columns: 275px minmax(360px, 1fr) 0px;
+.view-project.right-collapsed:not(.left-collapsed) {
+  grid-template-columns: 275px minmax(360px, 1fr);
 }
 .view-project.right-collapsed.left-wide:not(.left-collapsed) {
-  grid-template-columns: 480px minmax(320px, 1fr) 0px;
+  grid-template-columns: 480px minmax(320px, 1fr);
 }
 .view-project.left-collapsed.right-collapsed {
-  grid-template-columns: 0px minmax(360px, 1fr) 0px;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 .col-pane-stack {
