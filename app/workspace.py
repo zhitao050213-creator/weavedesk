@@ -6,13 +6,15 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import io
 import json
 import os
 import re
 import sqlite3
 import sys
+import threading
 import urllib.request
-from contextlib import closing
+from contextlib import closing, redirect_stdout
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -659,13 +661,20 @@ class AppWorkspace:
                     pass
 
                 turn_count = len(rows)
+                measured_map = self._measured_usage_map()
                 latest_ts = max((float(r['ts'] or 0.0) for r in rows), default=0.0)
                 for r in rows:
                     p_clean = (r['prompt_clean'] or '').strip()
                     a_clean = (r['answer_clean'] or '').strip()
-                    p_tok = estimate_tokens(p_clean)
-                    a_tok = estimate_tokens(a_clean)
-                    t_tok = p_tok + a_tok
+                    m_use = measured_map.get(r['turn_uid'])
+                    if m_use and m_use.get('exact') and isinstance(m_use.get('total_tokens'), int):
+                        t_tok = int(m_use['total_tokens'])
+                        tok_exact = True
+                    else:
+                        p_tok = estimate_tokens(p_clean)
+                        a_tok = estimate_tokens(a_clean)
+                        t_tok = p_tok + a_tok
+                        tok_exact = False
                     est_tokens += t_tok
                     daily_rows.append((_safe_iso_date(r['created_at']), t_tok, r['source'] or 'Unknown'))
 
@@ -683,6 +692,7 @@ class AppWorkspace:
                         'summary': (r['summary'] or a_clean.replace('\n', ' ')[:140]),
                         'answer_chars': len(a_clean),
                         'est_tokens': t_tok,
+                        'token_exact': tok_exact,
                     }
                     if len(recent_turns) < 30:
                         recent_turns.append(item)
@@ -1457,6 +1467,7 @@ class AppWorkspace:
                 if not active_sid and sessions_out:
                     active_sid = sessions_out[0]['session_id']
 
+                measured_map = self._measured_usage_map(state)
                 if active_sid:
                     t_rows = conn.execute(
                         """
@@ -1469,8 +1480,17 @@ class AppWorkspace:
                         (active_sid,),
                     ).fetchall()
                     for tr in t_rows:
-                        p_tok = estimate_tokens(tr['prompt_clean'] or '')
-                        a_tok = estimate_tokens(tr['answer_clean'] or '')
+                        m_use = measured_map.get(tr['turn_uid'])
+                        if m_use and m_use.get('exact') and isinstance(m_use.get('total_tokens'), int):
+                            p_tok = int(m_use.get('input_tokens') or 0)
+                            a_tok = int(m_use.get('output_tokens') or 0)
+                            tot_tok = int(m_use['total_tokens'])
+                            tok_exact = True
+                        else:
+                            p_tok = estimate_tokens(tr['prompt_clean'] or '')
+                            a_tok = estimate_tokens(tr['answer_clean'] or '')
+                            tot_tok = p_tok + a_tok
+                            tok_exact = False
                         files = associations.files(conn, tr['turn_uid'])
                         messages_out.append(
                             {
@@ -1485,18 +1505,22 @@ class AppWorkspace:
                                 'summary': tr['summary'] or '',
                                 'prompt_tokens': p_tok,
                                 'answer_tokens': a_tok,
-                                'est_tokens': p_tok + a_tok,
+                                'est_tokens': tot_tok,
+                                'token_exact': tok_exact,
                                 'files': files,
                             }
                         )
 
                 project_rows = conn.execute(
-                    "SELECT prompt_clean, answer_clean FROM turns WHERE category = 'normal'"
+                    "SELECT turn_uid, prompt_clean, answer_clean FROM turns WHERE category = 'normal'"
                 )
-                project_total_tokens = sum(
-                    estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
-                    for row in project_rows
-                )
+                project_total_tokens = 0
+                for row in project_rows:
+                    m_use = measured_map.get(row['turn_uid'])
+                    if m_use and m_use.get('exact') and isinstance(m_use.get('total_tokens'), int):
+                        project_total_tokens += int(m_use['total_tokens'])
+                    else:
+                        project_total_tokens += estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
             finally:
                 conn.close()
 
@@ -2221,6 +2245,7 @@ class AppWorkspace:
 
         saved_session_id = session_id
         turn_uid = f'live-{int(dt.datetime.now().timestamp() * 1000)}'
+        usage_dict = result.usage.to_dict()
         if persist:
             saved_session_id, turn_uid = self._archive_chat_turn(
                 project,
@@ -2231,7 +2256,53 @@ class AppWorkspace:
                 model=result.model,
                 changed_files=result.changed_files,
             )
+            if usage_dict.get('exact'):
+                self._record_measured_usage(turn_uid, usage_dict, result.agent, result.model)
 
+        return self._format_chat_turn_response(
+            project=project,
+            prompt=prompt,
+            result=result,
+            recall=recall,
+            resources=resources,
+            saved_session_id=saved_session_id,
+            turn_uid=turn_uid,
+            persist=persist,
+        )
+
+    def _measured_usage_map(self, state: dict | None = None) -> dict[str, dict]:
+        st = state if state is not None else self._load_state()
+        raw = st.get('measured_usage')
+        return raw if isinstance(raw, dict) else {}
+
+    def _record_measured_usage(self, turn_uid: str, usage_dict: dict, agent: str, model: str) -> None:
+        if not turn_uid or not usage_dict.get('exact'):
+            return
+        state = self._load_state()
+        usage_map = state.setdefault('measured_usage', {})
+        usage_map[turn_uid] = {
+            'input_tokens': int(usage_dict.get('input_tokens') or 0),
+            'output_tokens': int(usage_dict.get('output_tokens') or 0),
+            'total_tokens': int(usage_dict.get('total_tokens') or 0),
+            'exact': True,
+            'agent': agent,
+            'model': model,
+            'recorded_at': dt.datetime.now().isoformat(timespec='seconds'),
+        }
+        self._save_state(state)
+
+    def _format_chat_turn_response(
+        self,
+        *,
+        project: dict,
+        prompt: str,
+        result,
+        recall: dict,
+        resources: list[dict],
+        saved_session_id: str,
+        turn_uid: str,
+        persist: bool,
+    ) -> dict:
         usage_dict = result.usage.to_dict()
         turn_entry = {
             'turn_uid': turn_uid,
@@ -2244,6 +2315,7 @@ class AppWorkspace:
             'reasoning': store.redact(result.reasoning) if result.reasoning else '',
             'files': list(result.changed_files),
             'est_tokens': usage_dict['total_tokens'],
+            'token_exact': bool(usage_dict['exact']),
             'usage': usage_dict,
             'latency_ms': result.latency_ms,
             'persisted': persist,
@@ -2262,4 +2334,214 @@ class AppWorkspace:
                 'exact': usage_dict['exact'],
                 'injected_memory_tokens': recall.get('budget', {}).get('used_tokens', 0),
             },
+        }
+
+    def run_chat_turn_stream(self, payload: dict, cancel_event: threading.Event | None = None):
+        """Yield structured SSE events (meta -> delta/reasoning/status -> done/cancelled)."""
+        project_id = (payload.get('project_id') or 'weavedesk').strip()
+        _, project = self._find_project(project_id)
+
+        prompt = str(payload.get('prompt') or payload.get('query') or '').strip()
+        if not prompt:
+            raise ValueError('提问内容不能为空')
+
+        agent = str(payload.get('agent') or project.get('active_agent') or 'Ollama').strip()
+        model = str(payload.get('model') or project.get('active_model') or '').strip()
+        effort = str(payload.get('reasoning_effort') or project.get('reasoning_effort') or '').strip().lower()
+        session_id = str(payload.get('session_id') or '').strip()
+        use_memory = bool(payload.get('use_memory', True))
+        persist = bool(payload.get('persist', True))
+
+        recall = self.explain_recall(project_id, prompt, current_session_id=session_id, use_memory=use_memory)
+        recalled_memories: list[dict] = []
+        if use_memory:
+            for item in recall.get('hot') or []:
+                recalled_memories.append(dict(item, tier='热记忆'))
+            for item in recall.get('warm') or []:
+                recalled_memories.append(dict(item, tier='温记忆'))
+
+        resources = self._collect_checked_resources(project_id, project)
+        history = self._recent_session_history(project, session_id, limit=4)
+
+        yield {
+            'type': 'meta',
+            'recall': recall,
+            'resources_used': [r['path'] for r in resources],
+            'agent': agent,
+            'model': model,
+        }
+
+        req = RunRequest(
+            prompt=prompt,
+            agent=agent,
+            model=model,
+            project_id=project_id,
+            session_id=session_id,
+            workspace_root=str(project.get('root') or ''),
+            reasoning_effort=effort,
+            history=history,
+            global_rules=recall.get('pinned_global_rules') or [],
+            pinned_decisions=recall.get('pinned_decisions') or [],
+            recalled_memories=recalled_memories,
+            resources=resources,
+            temperature=payload.get('temperature'),
+            max_tokens=payload.get('max_tokens'),
+            timeout=payload.get('timeout'),
+        )
+
+        for ev in self.harness.run_stream(req, cancel_event=cancel_event):
+            ev_type = ev.get('type')
+            if ev_type in ('delta', 'reasoning', 'status', 'cancelled'):
+                yield ev
+            elif ev_type == 'done':
+                result = ev['result']
+                saved_session_id = session_id
+                turn_uid = f'live-{int(dt.datetime.now().timestamp() * 1000)}'
+                usage_dict = result.usage.to_dict()
+                if persist:
+                    saved_session_id, turn_uid = self._archive_chat_turn(
+                        project,
+                        session_id=session_id,
+                        prompt=prompt,
+                        answer=result.answer,
+                        agent=result.agent,
+                        model=result.model,
+                        changed_files=result.changed_files,
+                    )
+                    if usage_dict.get('exact'):
+                        self._record_measured_usage(turn_uid, usage_dict, result.agent, result.model)
+                done_payload = self._format_chat_turn_response(
+                    project=project,
+                    prompt=prompt,
+                    result=result,
+                    recall=recall,
+                    resources=resources,
+                    saved_session_id=saved_session_id,
+                    turn_uid=turn_uid,
+                    persist=persist,
+                )
+                done_payload['type'] = 'done'
+                yield done_payload
+
+    # ==================== VISUAL FILE PICKER, IMPORT & ONE-CLICK HOOKS ====================
+
+    ALLOWED_IMPORT_EXTS = {
+        '.md', '.markdown', '.txt', '.json', '.py', '.csv', '.yaml', '.yml',
+        '.toml', '.html', '.css', '.js', '.ts', '.sql', '.log',
+    }
+
+    def list_project_files(self, project_id: str, q: str = '', limit: int = 200) -> dict:
+        """List safe relative files inside project root for the visual resource picker."""
+        _, project = self._find_project(project_id)
+        root = Path(project['root']).resolve()
+        mounted_set = {
+            str(r.get('path') or '').replace('\\', '/').strip()
+            for r in (project.get('resources') or [])
+            if r.get('path')
+        }
+        q_low = (q or '').strip().lower()
+        ignore_dirs = {'.git', '.local-memory', '.memory', '.worktrees', '__pycache__', '.venv', 'node_modules'}
+        items = []
+        if root.is_dir():
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = sorted(d for d in dirnames if d not in ignore_dirs and not d.startswith('.'))
+                for fn in sorted(filenames):
+                    if fn.startswith('.') or fn.endswith(('.pyc', '.sqlite', '.sqlite-wal', '.sqlite-shm')):
+                        continue
+                    fp = Path(dirpath) / fn
+                    try:
+                        st = fp.stat()
+                    except OSError:
+                        continue
+                    rel = fp.relative_to(root).as_posix()
+                    if q_low and q_low not in rel.lower():
+                        continue
+                    items.append(
+                        {
+                            'path': rel,
+                            'name': fn,
+                            'size': st.st_size,
+                            'mounted': rel in mounted_set,
+                        }
+                    )
+                    if len(items) >= limit:
+                        break
+                if len(items) >= limit:
+                    break
+        return {'project_id': project['id'], 'root': str(root), 'files': items}
+
+    def import_project_file(self, payload: dict) -> dict:
+        """Save an uploaded/dropped text file into <project_root>/resources/ and mount it."""
+        project_id = (payload.get('project_id') or '').strip()
+        state, project = self._find_project(project_id)
+        raw_name = str(payload.get('filename') or '').strip()
+        content = payload.get('content')
+        if not raw_name or content is None:
+            raise ValueError('文件名与文件内容不能为空')
+        if not isinstance(content, str):
+            raise ValueError('目前仅支持导入 UTF-8 文本类资料')
+        if any(c in raw_name for c in ('/', '\\', '\x00')) or '..' in raw_name:
+            raise ValueError('非法文件名，禁止包含路径分隔符或上级目录引用')
+        safe_name = re.sub(r'[^a-zA-Z0-9\u4e00-\u9fff._ -]+', '_', raw_name).strip(' .')
+        if not safe_name:
+            raise ValueError('文件名无效')
+        ext = Path(safe_name).suffix.lower()
+        if ext not in self.ALLOWED_IMPORT_EXTS:
+            raise ValueError(f'暂不支持导入 {ext or "无后缀"} 文件，请导入 Markdown / TXT / CSV / JSON / 代码等文本资料')
+        encoded = content.encode('utf-8')
+        if len(encoded) > 512 * 1024:
+            raise ValueError('单份导入资料不能超过 512 KB')
+
+        root = Path(project['root']).resolve()
+        dest_dir = (root / 'resources').resolve()
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        target = (dest_dir / safe_name).resolve()
+        if dest_dir not in target.parents:
+            raise ValueError('目标路径超出项目 resources 目录范围')
+        target.write_bytes(encoded)
+        rel_path = target.relative_to(root).as_posix()
+
+        resources = list(project.get('resources') or [])
+        existing = next((r for r in resources if str(r.get('path') or '').replace('\\', '/') == rel_path), None)
+        if existing is not None:
+            existing['checked'] = True
+        else:
+            resources.append({'path': rel_path, 'label': safe_name, 'checked': True})
+        project['resources'] = resources
+        project['updated_at'] = dt.datetime.now().isoformat(timespec='seconds')
+        self._save_state(state)
+        return {
+            'path': rel_path,
+            'label': safe_name,
+            'size': len(encoded),
+            'resources': resources,
+        }
+
+    def install_project_hooks(self, project_id: str, *, dry_run: bool = False) -> dict:
+        """Reuse memory/setup_hooks.py directly to install Antigravity & Codex hooks for a project."""
+        _, project = self._find_project(project_id)
+        root = Path(project['root']).resolve()
+        data_dir = Path(project['data_dir']).resolve()
+        if not root.is_dir():
+            raise ValueError(f'项目目录不存在：{root}')
+
+        mem_root = str(REPO_ROOT / 'memory')
+        if mem_root not in sys.path:
+            sys.path.insert(0, mem_root)
+        import setup_hooks  # noqa: E402
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            setup_hooks.install_hooks(root, data_dir, sys.executable, dry_run=bool(dry_run))
+
+        return {
+            'ok': True,
+            'dry_run': bool(dry_run),
+            'project_id': project['id'],
+            'project_root': str(root),
+            'data_dir': str(data_dir),
+            'agents_hook': str(root / '.agents' / 'hooks.json'),
+            'codex_hook': str(root / '.codex' / 'hooks.json'),
+            'output': buf.getvalue().strip(),
+            'agent_catalog': self._build_agent_catalog(),
         }

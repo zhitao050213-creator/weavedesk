@@ -100,6 +100,19 @@ class _MockProviderServer:
                 if self.path == '/api/chat':
                     msgs = body.get('messages') or []
                     user_text = msgs[-1]['content'] if msgs else ''
+                    if body.get('stream'):
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'application/x-ndjson; charset=utf-8')
+                        self.end_headers()
+                        chunks = [
+                            {'model': body.get('model') or 'qwen2.5:1.5b', 'message': {'role': 'assistant', 'content': '流式本地'}, 'done': False},
+                            {'model': body.get('model') or 'qwen2.5:1.5b', 'message': {'role': 'assistant', 'content': f'回复：{user_text}'}, 'done': False},
+                            {'model': body.get('model') or 'qwen2.5:1.5b', 'message': {'role': 'assistant', 'content': ''}, 'done': True, 'done_reason': 'stop', 'prompt_eval_count': 71, 'eval_count': 29},
+                        ]
+                        for ch in chunks:
+                            self.wfile.write((json.dumps(ch, ensure_ascii=False) + '\n').encode('utf-8'))
+                            self.wfile.flush()
+                        return
                     self._send(
                         200,
                         {
@@ -128,6 +141,21 @@ class _MockProviderServer:
                     sys_text = msgs[0]['content'] if msgs else ''
                     has_rule = '全局规定' in sys_text
                     has_res = 'notes/plan.md' in sys_text
+                    if body.get('stream'):
+                        self.send_response(200)
+                        self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+                        self.end_headers()
+                        events = [
+                            {'model': body.get('model') or 'deepseek-chat', 'choices': [{'index': 0, 'delta': {'content': '云端流式：'}}]},
+                            {'model': body.get('model') or 'deepseek-chat', 'choices': [{'index': 0, 'delta': {'content': f'规则={has_rule}'}, 'finish_reason': 'stop'}]},
+                            {'model': body.get('model') or 'deepseek-chat', 'choices': [], 'usage': {'prompt_tokens': 210, 'completion_tokens': 45, 'total_tokens': 255}},
+                        ]
+                        for ev in events:
+                            self.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode('utf-8'))
+                            self.wfile.flush()
+                        self.wfile.write(b'data: [DONE]\n\n')
+                        self.wfile.flush()
+                        return
                     self._send(
                         200,
                         {
@@ -535,6 +563,92 @@ class HarnessV01Test(unittest.TestCase):
         )
         self.assertEqual(to_code, 504)
         self.assertEqual(to_res.get('code'), 'timeout')
+
+    def test_sse_streaming_and_measured_token_persistence(self):
+        # Configure both Ollama and OpenAI-compatible mock endpoints
+        _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={
+                'ollama': {'base_url': self.mock.base_url, 'default_model': 'qwen2.5:1.5b'},
+                'openai_compat': {
+                    'preset': 'deepseek',
+                    'base_url': f'{self.mock.base_url}/v1',
+                    'default_model': 'deepseek-chat',
+                    'api_key': self.mock.expected_api_key,
+                },
+            },
+        )
+
+        def _post_sse(payload: dict) -> list[tuple[str, dict]]:
+            data = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            req = urllib.request.Request(
+                f'{self.app_url}/api/chat/stream',
+                data=data,
+                headers={'Content-Type': 'application/json'},
+                method='POST',
+            )
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode('utf-8')
+            parsed = []
+            for block in raw.split('\n\n'):
+                if not block.strip():
+                    continue
+                ev_name = 'message'
+                data_lines = []
+                for ln in block.splitlines():
+                    if ln.startswith('event:'):
+                        ev_name = ln[6:].strip()
+                    elif ln.startswith('data:'):
+                        data_lines.append(ln[5:].strip())
+                if data_lines:
+                    parsed.append((ev_name, json.loads('\n'.join(data_lines))))
+            return parsed
+
+        # 1. Ollama SSE streaming + persisted exact measured tokens (71 + 29 = 100)
+        ol_events = _post_sse(
+            {
+                'project_id': 'weavedesk',
+                'prompt': '虚构流式测试',
+                'agent': 'Ollama',
+                'model': 'qwen2.5:1.5b',
+                'use_memory': True,
+                'persist': True,
+            }
+        )
+        ol_names = [e[0] for e in ol_events]
+        self.assertIn('meta', ol_names)
+        self.assertIn('delta', ol_names)
+        self.assertIn('done', ol_names)
+        ol_done = next(p for n, p in ol_events if n == 'done')
+        self.assertEqual(ol_done['token_counter']['turn_tokens'], 100)
+        self.assertTrue(ol_done['token_counter']['exact'])
+
+        # Reloading project detail must retain persisted exact measured tokens (100, token_exact=True)
+        p_code, p_res = _http_json(
+            f"{self.app_url}/api/projects/weavedesk?session_id={ol_done['session_id']}"
+        )
+        self.assertEqual(p_code, 200)
+        self.assertEqual(p_res['messages'][0]['est_tokens'], 100)
+        self.assertTrue(p_res['messages'][0]['token_exact'])
+
+        # 2. OpenAI-compatible SSE streaming + exact usage (255)
+        oa_events = _post_sse(
+            {
+                'project_id': 'weavedesk',
+                'session_id': ol_done['session_id'],
+                'prompt': '检查云端流式',
+                'agent': 'OpenAI-API',
+                'model': 'deepseek-chat',
+                'use_memory': True,
+                'persist': True,
+            }
+        )
+        oa_deltas = ''.join(p.get('text', '') for n, p in oa_events if n == 'delta')
+        self.assertIn('云端流式：规则=True', oa_deltas)
+        oa_done = next(p for n, p in oa_events if n == 'done')
+        self.assertEqual(oa_done['token_counter']['turn_tokens'], 255)
+        self.assertTrue(oa_done['token_counter']['exact'])
 
 
 if __name__ == '__main__':

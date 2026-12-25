@@ -9,6 +9,7 @@ import argparse
 import json
 import mimetypes
 import sys
+import threading
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,6 +119,12 @@ def make_handler(ws: AppWorkspace):
                     self._send_json(ws.read_project_file(project_id, rel_path))
                     return
 
+                if path == '/api/files/list':
+                    project_id = (qs.get('project_id') or ['weavedesk'])[0]
+                    q = (qs.get('q') or [''])[0]
+                    self._send_json(ws.list_project_files(project_id, q=q))
+                    return
+
                 if path == '/api/harness/config':
                     self._send_json(ws.get_harness_config())
                     return
@@ -192,6 +199,20 @@ def make_handler(ws: AppWorkspace):
                     self._send_json(ws.run_chat_turn(body))
                     return
 
+                if path == '/api/chat/stream':
+                    self._handle_chat_stream(body)
+                    return
+
+                if path == '/api/files/import':
+                    self._send_json(ws.import_project_file(body), HTTPStatus.CREATED)
+                    return
+
+                if path.startswith('/api/projects/') and path.endswith('/install-hooks') and path.count('/') == 4:
+                    project_id = urllib.parse.unquote(path.split('/')[3])
+                    dry_run = bool(body.get('dry_run', False))
+                    self._send_json(ws.install_project_hooks(project_id, dry_run=dry_run))
+                    return
+
                 self._send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
             except HarnessError as exc:
                 self._send_json({'error': str(exc), 'code': exc.code}, _harness_error_status(exc))
@@ -201,6 +222,42 @@ def make_handler(ws: AppWorkspace):
                 self._send_json({'error': str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
                 self._send_json({'error': str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def _send_sse_event(self, event_name: str, payload: dict) -> None:
+            raw = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode('utf-8')
+            self.wfile.write(raw)
+            self.wfile.flush()
+
+        def _handle_chat_stream(self, body: dict) -> None:
+            cancel_event = threading.Event()
+            self.send_response(HTTPStatus.OK)
+            self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
+            self.send_header('Cache-Control', 'no-cache')
+            self.send_header('X-Accel-Buffering', 'no')
+            self.end_headers()
+            try:
+                for ev in ws.run_chat_turn_stream(body, cancel_event=cancel_event):
+                    ev_type = str(ev.get('type') or 'message')
+                    try:
+                        self._send_sse_event(ev_type, ev)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                        cancel_event.set()
+                        return
+            except HarnessError as exc:
+                try:
+                    self._send_sse_event('error', {'error': str(exc), 'code': exc.code})
+                except OSError:
+                    pass
+            except (ValueError, KeyError) as exc:
+                try:
+                    self._send_sse_event('error', {'error': str(exc), 'code': 'bad_request'})
+                except OSError:
+                    pass
+            except Exception as exc:
+                try:
+                    self._send_sse_event('error', {'error': str(exc), 'code': 'internal_error'})
+                except OSError:
+                    pass
 
         def do_PATCH(self):
             parsed = urllib.parse.urlparse(self.path)

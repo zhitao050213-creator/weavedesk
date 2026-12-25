@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=24" />
+  <link rel="stylesheet" href="/styles.css?v=25" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -427,6 +427,7 @@
             />
             <button type="submit" id="btn-preview-recall" class="composer-preview">预览记忆召回</button>
             <button type="button" id="btn-run-chat" class="composer-send">发送执行</button>
+            <button type="button" id="btn-stop-chat" class="composer-stop hidden">⏹ 停止</button>
           </form>
           <p id="proj-recall-error" class="form-error" role="alert"></p>
         </div>
@@ -697,7 +698,11 @@
         </div>
 
         <div class="setting-section">
-          <div class="setting-title">本机 Agent 与多端同步检测</div>
+          <div class="setting-title-row">
+            <div class="setting-title">本机 Agent 与多端同步检测</div>
+            <button type="button" id="btn-install-project-hooks" class="chip-btn chip-accent" title="为当前项目一键写入 .agents/hooks.json 与 .codex/hooks.json">🪝 一键安装项目记忆钩子</button>
+          </div>
+          <div id="harness-hooks-msg" class="harness-test-msg"></div>
           <div id="settings-agents-list" class="status-list"></div>
         </div>
 
@@ -873,12 +878,65 @@
     </div>
   </div>
 
+  <!-- Add / Upload Resource Modal (replaces window.prompt) -->
+  <div id="modal-add-resource" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>📎 挂载或上传参考资料</h3>
+        <button class="modal-close" data-close="modal-add-resource">×</button>
+      </div>
+      <div class="modal-body form-stack">
+        <div id="res-drop-zone" class="res-drop-zone" tabindex="0">
+          <div class="res-drop-title">拖入本地文本资料（.md / .txt / .json / .csv / 代码）或点击选择文件</div>
+          <div class="res-drop-sub">文件将安全复制到当前项目的 <code>resources/</code> 目录并自动勾选纳入上下文（≤ 512 KB）</div>
+          <input id="res-file-input" type="file" class="hidden" accept=".md,.markdown,.txt,.json,.py,.csv,.yaml,.yml,.toml,.html,.css,.js,.ts,.sql,.log" />
+          <button type="button" id="btn-res-pick-local" class="btn-secondary">选择本地文件上传</button>
+        </div>
+
+        <div class="field">
+          <span>从当前项目目录中挑选已有文件</span>
+          <input id="res-picker-search" type="search" placeholder="输入文件名或路径筛选…" autocomplete="off" />
+        </div>
+        <div id="res-picker-list" class="res-picker-list scroll-list"></div>
+
+        <form id="form-res-manual" class="res-manual-row">
+          <input id="res-manual-path" type="text" placeholder="或手动输入项目相对路径（如 docs/plan.md）…" autocomplete="off" />
+          <button type="submit" class="btn-primary">挂载路径</button>
+        </form>
+        <p id="res-modal-msg" class="harness-test-msg"></p>
+      </div>
+    </div>
+  </div>
+
+  <!-- Reusable Quick Input Modal (replaces remaining window.prompt calls) -->
+  <div id="modal-quick-input" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="quick-input-title">输入内容</h3>
+        <button class="modal-close" data-close="modal-quick-input">×</button>
+      </div>
+      <form id="form-quick-input" class="modal-body form-stack">
+        <label class="field">
+          <span id="quick-input-label">请输入</span>
+          <input id="quick-input-field" type="text" list="quick-input-datalist" autocomplete="off" required />
+          <datalist id="quick-input-datalist"></datalist>
+        </label>
+        <div id="quick-input-hint" class="setting-desc"></div>
+        <p id="quick-input-error" class="form-error" role="alert"></p>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close="modal-quick-input">取消</button>
+          <button type="submit" id="btn-quick-input-submit" class="btn-primary">确认</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Floating Calendar Tooltip -->
   <div id="calendar-tooltip" class="cal-tooltip hidden"></div>
 
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=20"></script>
+  <script src="/app.js?v=25"></script>
 </body>
 </html>

@@ -426,6 +426,11 @@ function openModal(modalId, focusEl = null) {
 function closeModal(modalId, restoreFocus = true) {
   const modal = $(modalId);
   if (modal) modal.classList.add('hidden');
+  if (modalId === 'modal-quick-input' && quickInputResolver) {
+    const fn = quickInputResolver;
+    quickInputResolver = null;
+    fn(null);
+  }
   const idx = state.openModalStack.findIndex((m) => m.id === modalId);
   const entry = idx >= 0 ? state.openModalStack.splice(idx, 1)[0] : null;
   if (restoreFocus && entry?.triggerEl && document.contains(entry.triggerEl)) {
@@ -1006,8 +1011,45 @@ function renderSettingsInfo(sys) {
   `;
 }
 
+/* ==================== NATIVE QUICK INPUT & RESOURCE PICKER MODALS ==================== */
+let quickInputResolver = null;
+
+function openQuickInputModal(opts = {}) {
+  return new Promise((resolve) => {
+    if (quickInputResolver) {
+      quickInputResolver(null);
+      quickInputResolver = null;
+    }
+    const modal = $('modal-quick-input');
+    const field = $('quick-input-field');
+    const dl = $('quick-input-datalist');
+    const err = $('quick-input-error');
+    $('quick-input-title').textContent = opts.title || '输入内容';
+    $('quick-input-label').textContent = opts.label || '请输入';
+    $('quick-input-hint').textContent = opts.hint || '';
+    $('btn-quick-input-submit').textContent = opts.submitLabel || '确认';
+    field.value = opts.defaultValue || '';
+    field.placeholder = opts.placeholder || '';
+    field.dataset.minLength = String(opts.minLength || 1);
+    err.textContent = '';
+    dl.innerHTML = (opts.suggestions || [])
+      .map((s) => `<option value="${escapeHtml(s)}"></option>`)
+      .join('');
+    quickInputResolver = resolve;
+    openModal('modal-quick-input', field);
+    if (field.value) {
+      field.setSelectionRange(0, field.value.length);
+    }
+  });
+}
+
 async function promptAddCustomModel(agentId) {
-  const name = window.prompt(`为 ${agentId} 添加自定义模型名称（例如 claude-opus-4 / deepseek-v3 / qwen2.5:7b）：`);
+  const name = await openQuickInputModal({
+    title: `＋ 为 ${agentId} 添加自定义模型`,
+    label: '模型名称 *',
+    placeholder: '例如 claude-opus-4 / deepseek-v3 / qwen2.5:7b',
+    hint: '添加后会保存在本机配置并立即出现在该 Agent 的模型下拉列表中。',
+  });
   if (!name || !name.trim()) return null;
   const clean = name.trim();
   const res = await apiSend('POST', '/api/models', { agent: agentId, model: clean });
@@ -1017,6 +1059,116 @@ async function promptAddCustomModel(agentId) {
     renderSettingsInfo(state.homeData.system);
   }
   return clean;
+}
+
+async function mountProjectResourcePath(relPath) {
+  const clean = (relPath || '').replace(/\\/g, '/').trim();
+  if (!clean || !state.activeProjectId) return;
+  const existing = (state.projectData?.project?.resources || []).map((r) => ({
+    path: r.path,
+    label: r.label,
+    checked: r.checked,
+  }));
+  const found = existing.find((r) => r.path === clean);
+  if (found) {
+    found.checked = true;
+  } else {
+    existing.push({ path: clean, label: clean.split('/').pop(), checked: true });
+  }
+  await apiSend('PATCH', `/api/projects/${encodeURIComponent(state.activeProjectId)}`, { resources: existing });
+  await loadProjectDetail();
+}
+
+async function loadResourcePickerList(q = '') {
+  const listEl = $('res-picker-list');
+  if (!listEl || !state.activeProjectId) return;
+  listEl.innerHTML = '<div class="empty-state">正在扫描项目文件…</div>';
+  try {
+    const params = new URLSearchParams({ project_id: state.activeProjectId });
+    if (q.trim()) params.set('q', q.trim());
+    const data = await apiGet(`/api/files/list?${params.toString()}`);
+    const files = data.files || [];
+    if (!files.length) {
+      listEl.innerHTML = '<div class="empty-state">未找到匹配的项目文件，可在上方直接拖入或上传本地文件。</div>';
+      return;
+    }
+    listEl.innerHTML = files
+      .map(
+        (f) => `
+        <button type="button" class="res-picker-row ${f.mounted ? 'is-mounted' : ''}" data-pick-path="${escapeHtml(f.path)}">
+          <span>${f.mounted ? '✅ ' : '📄 '}${escapeHtml(f.path)}</span>
+          <span class="res-picker-meta">${f.mounted ? '已挂载' : `${fmtNum(f.size)} B · 点击挂载`}</span>
+        </button>`
+      )
+      .join('');
+    listEl.querySelectorAll('[data-pick-path]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const p = btn.dataset.pickPath;
+        const msg = $('res-modal-msg');
+        try {
+          await mountProjectResourcePath(p);
+          if (msg) {
+            msg.textContent = `✅ 已挂载并勾选：${p}`;
+            msg.className = 'harness-test-msg is-ok';
+          }
+          await loadResourcePickerList($('res-picker-search')?.value || '');
+        } catch (err) {
+          if (msg) {
+            msg.textContent = `挂载失败：${err.message}`;
+            msg.className = 'harness-test-msg is-err';
+          }
+        }
+      });
+    });
+  } catch (err) {
+    listEl.innerHTML = `<div class="empty-state">扫描失败：${escapeHtml(err.message)}</div>`;
+  }
+}
+
+async function handleResourceFileUpload(file) {
+  const msg = $('res-modal-msg');
+  if (!file || !state.activeProjectId) return;
+  if (file.size > 512 * 1024) {
+    if (msg) {
+      msg.textContent = '单份上传资料不能超过 512 KB';
+      msg.className = 'harness-test-msg is-err';
+    }
+    return;
+  }
+  if (msg) {
+    msg.textContent = `正在导入 ${file.name}…`;
+    msg.className = 'harness-test-msg';
+  }
+  try {
+    const content = await file.text();
+    const res = await apiSend('POST', '/api/files/import', {
+      project_id: state.activeProjectId,
+      filename: file.name,
+      content,
+    });
+    if (msg) {
+      msg.textContent = `✅ 已导入并挂载：${res.path}`;
+      msg.className = 'harness-test-msg is-ok';
+    }
+    await loadProjectDetail();
+    await loadResourcePickerList($('res-picker-search')?.value || '');
+  } catch (err) {
+    if (msg) {
+      msg.textContent = `导入失败：${err.message}`;
+      msg.className = 'harness-test-msg is-err';
+    }
+  }
+}
+
+function openAddResourceModal() {
+  if ($('res-picker-search')) $('res-picker-search').value = '';
+  if ($('res-manual-path')) $('res-manual-path').value = '';
+  if ($('res-modal-msg')) {
+    $('res-modal-msg').textContent = '';
+    $('res-modal-msg').className = 'harness-test-msg';
+  }
+  openModal('modal-add-resource', $('res-picker-search'));
+  loadResourcePickerList('');
 }
 
 /* ==================== STARTER TEMPLATES & NEW IDEA DIALOG ==================== */
@@ -1364,7 +1516,8 @@ async function persistProjectEngineSelection() {
 function updateTokenCounter(tc) {
   if (!tc) return;
   $('proj-turn-tokens').textContent = fmtNum(tc.turn_tokens);
-  $('proj-token-breakdown').textContent = `注入记忆 ${fmtNum(tc.injected_memory_tokens)} tok · 本会话累计 ${fmtNum(tc.session_tokens)} tok`;
+  const exactTag = tc.exact ? '实测 · ' : '';
+  $('proj-token-breakdown').textContent = `${exactTag}注入记忆 ${fmtNum(tc.injected_memory_tokens)} tok · 本会话累计 ${fmtNum(tc.session_tokens)} tok`;
   // Update rail/pill hints on live token or recall changes
   if (state.projectData) {
     state.projectData.token_counter = { ...(state.projectData.token_counter || {}), ...(tc || {}) };
@@ -1996,7 +2149,20 @@ function openDecisionDrawer(dec) {
   const bindBtn = $('drawer-dec-bind');
   if (bindBtn) {
     bindBtn.addEventListener('click', async () => {
-      const ref = window.prompt('请输入要绑定到此决策的项目相对路径（例如 docs/method.md）：');
+      let suggestions = [];
+      try {
+        const listed = await apiGet(`/api/files/list?project_id=${encodeURIComponent(dec.project_id || state.activeProjectId || 'weavedesk')}`);
+        suggestions = (listed.files || []).map((f) => f.path);
+      } catch {
+        // ignore autocomplete lookup errors
+      }
+      const ref = await openQuickInputModal({
+        title: `📎 绑定受影响稿件 · ${dec.event_id}`,
+        label: '项目相对路径 *',
+        placeholder: '例如 docs/method.md（可从下拉提示选择）',
+        hint: '绑定后，若此决策日后被修订或撤回，该稿件将自动亮起 stale 预警提醒复核。',
+        suggestions,
+      });
       if (!ref || !ref.trim()) return;
       try {
         const res = await apiSend('PATCH', `/api/decisions/${encodeURIComponent(dec.event_id)}`, {
@@ -2014,7 +2180,14 @@ function openDecisionDrawer(dec) {
   const retractBtn = $('drawer-dec-retract');
   if (retractBtn) {
     retractBtn.addEventListener('click', async () => {
-      const reason = window.prompt(`确认撤回「${dec.topic}」？请输入撤回理由（至少 4 个字）：`, `撤回决定 ${dec.event_id}，暂不设替代`);
+      const reason = await openQuickInputModal({
+        title: `🚫 撤回决定 · ${dec.event_id}`,
+        label: `撤回「${dec.topic}」的理由（至少 4 个字）*`,
+        defaultValue: `撤回决定 ${dec.event_id}，暂不设替代`,
+        minLength: 4,
+        submitLabel: '确认撤回',
+        hint: '撤回将写入原话证据，并自动把已绑定的旧稿标记为 stale。',
+      });
       if (!reason || !reason.trim()) return;
       try {
         await apiSend('PATCH', `/api/decisions/${encodeURIComponent(dec.event_id)}`, {
@@ -2591,20 +2764,143 @@ function wireEvents() {
     await loadProjectDetail();
   });
 
-  // Add resource
-  $('btn-add-resource').addEventListener('click', async () => {
-    const path = window.prompt('请输入要挂载的项目相对路径（例如 docs/plan.md）：');
-    if (!path || !path.trim()) return;
-    const clean = path.trim();
-    const existing = (state.projectData?.project?.resources || []).map((r) => ({
-      path: r.path,
-      label: r.label,
-      checked: r.checked,
-    }));
-    existing.push({ path: clean, label: clean.split('/').pop(), checked: true });
-    await apiSend('PATCH', `/api/projects/${encodeURIComponent(state.activeProjectId)}`, { resources: existing });
-    await loadProjectDetail();
-  });
+  // Add / Upload resource (visual modal with file picker & drag-drop)
+  $('btn-add-resource').addEventListener('click', () => openAddResourceModal());
+
+  let resSearchTimer = null;
+  const resSearchInput = $('res-picker-search');
+  if (resSearchInput) {
+    resSearchInput.addEventListener('input', () => {
+      clearTimeout(resSearchTimer);
+      resSearchTimer = setTimeout(() => loadResourcePickerList(resSearchInput.value), 160);
+    });
+  }
+  const resPickBtn = $('btn-res-pick-local');
+  const resFileInput = $('res-file-input');
+  const resDropZone = $('res-drop-zone');
+  if (resPickBtn && resFileInput) {
+    resPickBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      resFileInput.click();
+    });
+    resFileInput.addEventListener('change', () => {
+      const f = resFileInput.files?.[0];
+      if (f) handleResourceFileUpload(f);
+      resFileInput.value = '';
+    });
+  }
+  if (resDropZone && resFileInput) {
+    resDropZone.addEventListener('click', () => resFileInput.click());
+    resDropZone.addEventListener('dragover', (ev) => {
+      ev.preventDefault();
+      resDropZone.classList.add('is-dragover');
+    });
+    resDropZone.addEventListener('dragleave', () => resDropZone.classList.remove('is-dragover'));
+    resDropZone.addEventListener('drop', (ev) => {
+      ev.preventDefault();
+      resDropZone.classList.remove('is-dragover');
+      const f = ev.dataTransfer?.files?.[0];
+      if (f) handleResourceFileUpload(f);
+    });
+  }
+  const resManualForm = $('form-res-manual');
+  if (resManualForm) {
+    resManualForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const inp = $('res-manual-path');
+      const msg = $('res-modal-msg');
+      const val = (inp?.value || '').trim();
+      if (!val) return;
+      try {
+        await mountProjectResourcePath(val);
+        inp.value = '';
+        if (msg) {
+          msg.textContent = `✅ 已挂载：${val}`;
+          msg.className = 'harness-test-msg is-ok';
+        }
+        await loadResourcePickerList($('res-picker-search')?.value || '');
+      } catch (err) {
+        if (msg) {
+          msg.textContent = `挂载失败：${err.message}`;
+          msg.className = 'harness-test-msg is-err';
+        }
+      }
+    });
+  }
+
+  // Reusable quick input modal form & cancel handling
+  const quickForm = $('form-quick-input');
+  if (quickForm) {
+    quickForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const field = $('quick-input-field');
+      const err = $('quick-input-error');
+      const minLen = Number(field.dataset.minLength || '1');
+      const val = (field.value || '').trim();
+      if (val.length < minLen) {
+        err.textContent = `请至少输入 ${minLen} 个字符。`;
+        return;
+      }
+      const resFn = quickInputResolver;
+      quickInputResolver = null;
+      closeModal('modal-quick-input', true);
+      if (resFn) resFn(val);
+    });
+  }
+  const quickModal = $('modal-quick-input');
+  if (quickModal) {
+    quickModal.querySelectorAll('[data-close="modal-quick-input"]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        if (quickInputResolver) {
+          const fn = quickInputResolver;
+          quickInputResolver = null;
+          fn(null);
+        }
+      });
+    });
+    quickModal.addEventListener('click', (ev) => {
+      if (ev.target === quickModal && quickInputResolver) {
+        const fn = quickInputResolver;
+        quickInputResolver = null;
+        fn(null);
+      }
+    });
+  }
+
+  // One-click install project memory hooks in Settings
+  const installHooksBtn = $('btn-install-project-hooks');
+  if (installHooksBtn) {
+    installHooksBtn.addEventListener('click', async () => {
+      const msgEl = $('harness-hooks-msg');
+      const pid = state.activeProjectId || state.homeData?.projects?.[0]?.id || 'weavedesk';
+      installHooksBtn.disabled = true;
+      if (msgEl) {
+        msgEl.textContent = '正在为当前项目安装 Antigravity & Codex 记忆钩子…';
+        msgEl.className = 'harness-test-msg';
+      }
+      try {
+        const res = await apiSend('POST', `/api/projects/${encodeURIComponent(pid)}/install-hooks`, { dry_run: false });
+        if (res.agent_catalog) {
+          state.agentCatalog = res.agent_catalog;
+          if (state.homeData?.system) {
+            state.homeData.system.agent_catalog = res.agent_catalog;
+            renderSettingsInfo(state.homeData.system);
+          }
+        }
+        if (msgEl) {
+          msgEl.textContent = `✅ 已为项目安装并保护记忆钩子（${res.project_root}）`;
+          msgEl.className = 'harness-test-msg is-ok';
+        }
+      } catch (err) {
+        if (msgEl) {
+          msgEl.textContent = `❌ 安装失败：${err.message}`;
+          msgEl.className = 'harness-test-msg is-err';
+        }
+      } finally {
+        installHooksBtn.disabled = false;
+      }
+    });
+  }
 
   // Switch session
   $('proj-session-select').addEventListener('change', (ev) => {
@@ -2741,8 +3037,15 @@ function wireEvents() {
     });
   });
 
-  // Real model execution via Harness (Ollama local / OpenAI-compatible API)
+  // Real model execution via Harness SSE Streaming + Stop Generation
+  let activeChatAbort = null;
   const runChatBtn = $('btn-run-chat');
+  const stopChatBtn = $('btn-stop-chat');
+  if (stopChatBtn) {
+    stopChatBtn.addEventListener('click', () => {
+      if (activeChatAbort) activeChatAbort.abort();
+    });
+  }
   if (runChatBtn) {
     runChatBtn.addEventListener('click', async () => {
       const box = $('proj-input-box');
@@ -2750,6 +3053,7 @@ function wireEvents() {
       const q = originalInput.trim();
       const previewBtn = $('btn-preview-recall');
       const error = $('proj-recall-error');
+      const streamEl = $('proj-chat-stream');
       if (!q || runChatBtn.disabled) return;
 
       const projectId = state.activeProjectId;
@@ -2762,46 +3066,156 @@ function wireEvents() {
       error.textContent = '';
       runChatBtn.disabled = true;
       if (previewBtn) previewBtn.disabled = true;
+      if (stopChatBtn) stopChatBtn.classList.remove('hidden');
       const origLabel = runChatBtn.textContent;
-      runChatBtn.textContent = '执行中…';
+      runChatBtn.textContent = '生成中…';
 
-      let res;
+      const controller = new AbortController();
+      activeChatAbort = controller;
+
+      // Append live streaming bubble immediately
+      const livePair = document.createElement('div');
+      livePair.className = 'turn-pair focused';
+      livePair.innerHTML = `
+        <div class="msg-row user">
+          <div class="msg-bubble">${escapeHtml(q)}</div>
+          <div class="msg-meta">${escapeHtml(agent)} / ${escapeHtml(model)} · 实时流式执行中…</div>
+        </div>
+        <div class="msg-row ai">
+          <div class="msg-bubble md-content streaming-bubble">
+            <div class="streaming-status">正在组装记忆与全局规定…</div>
+            <div class="streaming-text"></div>
+          </div>
+        </div>`;
+      if (streamEl) {
+        const empty = streamEl.querySelector('.empty-state');
+        if (empty) empty.remove();
+        streamEl.appendChild(livePair);
+        streamEl.scrollTop = streamEl.scrollHeight;
+      }
+      const statusNode = livePair.querySelector('.streaming-status');
+      const textNode = livePair.querySelector('.streaming-text');
+
+      let accText = '';
+      let donePayload = null;
+      let streamErr = '';
+      let wasAborted = false;
+
       try {
-        res = await apiSend('POST', '/api/chat/run', {
-          project_id: projectId,
-          session_id: sessionId,
-          prompt: q,
-          agent,
-          model,
-          reasoning_effort: effort,
-          use_memory: useMemory,
-          persist: true,
+        const resp = await fetch('/api/chat/stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            project_id: projectId,
+            session_id: sessionId,
+            prompt: q,
+            agent,
+            model,
+            reasoning_effort: effort,
+            use_memory: useMemory,
+            persist: true,
+          }),
+          signal: controller.signal,
         });
-      } catch (err) {
-        if (state.view === 'project' && state.activeProjectId === projectId) {
-          error.textContent = `执行失败（已保留输入）：${err.message}`;
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
         }
-        return;
+        const reader = resp.body.getReader();
+        const decoder = new TextDecoder('utf-8');
+        let buffer = '';
+
+        const handleBlock = (block) => {
+          let evName = 'message';
+          const dataLines = [];
+          for (const rawLine of block.split(/\r?\n/)) {
+            if (rawLine.startsWith('event:')) evName = rawLine.slice(6).trim();
+            else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
+          }
+          if (!dataLines.length) return;
+          let payload;
+          try {
+            payload = JSON.parse(dataLines.join('\n'));
+          } catch {
+            return;
+          }
+          if (evName === 'meta') {
+            if (statusNode) statusNode.textContent = `已加载 ${(payload.recall?.pinned_global_rules || []).length} 条全局规定，等待 ${agent} 响应…`;
+            if (payload.recall) renderRecallPanel(payload.recall, { expandDetails: true });
+          } else if (evName === 'status') {
+            if (statusNode) statusNode.textContent = payload.message || '执行中…';
+          } else if (evName === 'delta') {
+            if (statusNode) statusNode.classList.add('hidden');
+            accText += payload.text || '';
+            if (textNode) textNode.innerHTML = renderMarkdown(accText);
+            if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+          } else if (evName === 'done') {
+            donePayload = payload;
+          } else if (evName === 'error') {
+            streamErr = payload.error || '执行失败';
+          }
+        };
+
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const parts = buffer.split(/\r?\n\r?\n/);
+          buffer = parts.pop() || '';
+          for (const part of parts) {
+            if (part.trim()) handleBlock(part);
+          }
+        }
+        if (buffer.trim()) handleBlock(buffer);
+      } catch (err) {
+        if (err && err.name === 'AbortError') {
+          wasAborted = true;
+        } else {
+          streamErr = err?.message || String(err);
+        }
       } finally {
+        activeChatAbort = null;
         runChatBtn.disabled = false;
         if (previewBtn) previewBtn.disabled = false;
+        if (stopChatBtn) stopChatBtn.classList.add('hidden');
         runChatBtn.textContent = origLabel;
       }
 
       if (state.view !== 'project' || state.activeProjectId !== projectId) return;
+
+      if (wasAborted) {
+        if (statusNode) {
+          statusNode.classList.remove('hidden');
+          statusNode.textContent = accText ? '⏹ 已手动停止生成（未归档，输入框已保留）' : '⏹ 已取消本次执行';
+        }
+        if (!accText) livePair.remove();
+        error.textContent = '已停止生成，输入框内容已保留。';
+        return;
+      }
+      if (streamErr) {
+        livePair.remove();
+        error.textContent = `执行失败（已保留输入）：${streamErr}`;
+        return;
+      }
+      if (!donePayload) {
+        livePair.remove();
+        error.textContent = '执行未返回完整结果（已保留输入），请重试。';
+        return;
+      }
+
       if (box.value === originalInput) box.value = '';
       state.debugMessages = [];
-      state.activeSessionId = res.session_id || state.activeSessionId;
-      state.focusTurnUid = res.turn?.turn_uid || '';
+      state.activeSessionId = donePayload.session_id || state.activeSessionId;
+      state.focusTurnUid = donePayload.turn?.turn_uid || '';
       await loadProjectDetail(q);
-      if (res.recall) {
-        renderRecallPanel(res.recall, { expandDetails: true });
+      if (donePayload.recall) {
+        renderRecallPanel(donePayload.recall, { expandDetails: true });
       }
-      if (res.token_counter) {
+      if (donePayload.token_counter) {
         updateTokenCounter({
-          turn_tokens: res.token_counter.turn_tokens || 0,
-          session_tokens: state.projectData?.token_counter?.session_tokens || res.token_counter.turn_tokens || 0,
-          injected_memory_tokens: res.token_counter.injected_memory_tokens || 0,
+          turn_tokens: donePayload.token_counter.turn_tokens || 0,
+          session_tokens: state.projectData?.token_counter?.session_tokens || donePayload.token_counter.turn_tokens || 0,
+          injected_memory_tokens: donePayload.token_counter.injected_memory_tokens || 0,
+          exact: Boolean(donePayload.token_counter.exact),
         });
       }
     });

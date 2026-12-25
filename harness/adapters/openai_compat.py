@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
 from typing import Any
 
 from ..config import validate_http_url
@@ -238,3 +240,163 @@ class OpenAICompatAdapter(BaseAdapter):
             reasoning=reasoning,
             raw_meta={'base_url': self.base_url},
         )
+
+    def run_stream(
+        self,
+        req: RunRequest,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        if not self.api_key:
+            raise HarnessError(
+                '尚未配置 OpenAI 兼容 API Key，请点击左下角「⚙ 设置」填写 API Key 或设置环境变量',
+                code='config_missing',
+            )
+
+        model = (req.model or self.default_model).strip()
+        if not model:
+            raise HarnessError('请先选择或填写要调用的模型名称', code='invalid_config')
+
+        messages = build_messages(req)
+        payload: dict[str, Any] = {
+            'model': model,
+            'messages': messages,
+            'stream': True,
+            'stream_options': {'include_usage': True},
+        }
+        if req.temperature is not None:
+            payload['temperature'] = float(req.temperature)
+        if req.max_tokens is not None and req.max_tokens > 0:
+            payload['max_tokens'] = int(req.max_tokens)
+
+        url = self._endpoint('/chat/completions')
+        body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        headers = self._headers()
+        headers['Accept'] = 'text/event-stream, application/json'
+        http_req = urllib.request.Request(url, data=body, headers=headers, method='POST')
+        timeout = float(req.timeout or self.timeout)
+        t0 = time.perf_counter()
+
+        chunks: list[str] = []
+        reasoning_chunks: list[str] = []
+        final_model = model
+        finish_reason = 'stop'
+        usage_raw: dict[str, Any] = {}
+
+        try:
+            with urllib.request.urlopen(http_req, timeout=timeout) as resp:
+                for raw_line in resp:
+                    if cancel_event is not None and cancel_event.is_set():
+                        yield {'type': 'cancelled', 'partial': ''.join(chunks)}
+                        return
+                    line = raw_line.decode('utf-8', errors='replace').strip()
+                    if not line or line.startswith(':'):
+                        continue
+                    if not line.startswith('data:'):
+                        continue
+                    data_str = line[5:].strip()
+                    if data_str == '[DONE]':
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if not isinstance(chunk, dict):
+                        continue
+                    if chunk.get('model'):
+                        final_model = str(chunk['model'])
+                    if isinstance(chunk.get('usage'), dict):
+                        usage_raw = chunk['usage']
+                    choices = chunk.get('choices')
+                    if isinstance(choices, list) and choices:
+                        first = choices[0] if isinstance(choices[0], dict) else {}
+                        if first.get('finish_reason'):
+                            finish_reason = str(first['finish_reason'])
+                        delta = first.get('delta') if isinstance(first.get('delta'), dict) else {}
+                        r_delta = str(delta.get('reasoning_content') or '')
+                        if r_delta:
+                            reasoning_chunks.append(r_delta)
+                            yield {'type': 'reasoning', 'text': r_delta}
+                        c_delta = _extract_content_text(delta.get('content')) if not isinstance(delta.get('content'), str) else delta.get('content', '')
+                        if c_delta:
+                            chunks.append(c_delta)
+                            yield {'type': 'delta', 'text': c_delta}
+        except urllib.error.HTTPError as exc:
+            err_msg = ''
+            try:
+                err_raw = exc.read().decode('utf-8', errors='ignore')
+                err_json = json.loads(err_raw)
+                if isinstance(err_json, dict) and isinstance(err_json.get('error'), dict):
+                    err_msg = str(err_json['error'].get('message') or '')[:260]
+                else:
+                    err_msg = err_raw.strip()[:260]
+            except Exception:
+                err_msg = str(exc.reason or '')
+            finally:
+                exc.close()
+            if self.api_key:
+                err_msg = err_msg.replace(self.api_key, '[REDACTED]')
+            if exc.code in (401, 403):
+                raise HarnessError(
+                    f'API 鉴权失败（HTTP {exc.code}），请核对设置中的 API Key：{err_msg}',
+                    code='auth_error',
+                    status_code=exc.code,
+                ) from exc
+            if exc.code == 429:
+                raise HarnessError(
+                    f'API 触发限流或配额不足（HTTP 429）：{err_msg}',
+                    code='rate_limited',
+                    status_code=429,
+                ) from exc
+            raise HarnessError(
+                f'API 请求失败（HTTP {exc.code}）：{err_msg}',
+                code='http_error',
+                status_code=exc.code,
+            ) from exc
+        except TimeoutError as exc:
+            raise HarnessError(f'请求 API 超时（>{int(timeout)}s）', code='timeout') from exc
+        except urllib.error.URLError as exc:
+            raise HarnessError(
+                f'无法连接到 API 端点（{self.base_url}），请检查网络或地址配置',
+                code='network_error',
+            ) from exc
+
+        answer = ''.join(chunks).strip()
+        reasoning = ''.join(reasoning_chunks).strip()
+        if not answer:
+            raise HarnessError('模型返回内容为空', code='empty_response')
+
+        latency_ms = int((time.perf_counter() - t0) * 1000)
+        p_tok = usage_raw.get('prompt_tokens')
+        c_tok = usage_raw.get('completion_tokens')
+        t_tok = usage_raw.get('total_tokens')
+        if isinstance(p_tok, int) and isinstance(c_tok, int):
+            usage = UsageStats(
+                input_tokens=p_tok,
+                output_tokens=c_tok,
+                total_tokens=t_tok if isinstance(t_tok, int) else (p_tok + c_tok),
+                exact=True,
+            )
+        else:
+            est_in = sum(estimate_tokens(m['content']) for m in messages)
+            est_out = estimate_tokens(answer)
+            usage = UsageStats(
+                input_tokens=est_in,
+                output_tokens=est_out,
+                total_tokens=est_in + est_out,
+                exact=False,
+            )
+
+        yield {
+            'type': 'done',
+            'result': RunResult(
+                answer=answer,
+                agent=req.agent or 'OpenAI-API',
+                model=final_model,
+                provider=self.provider_id,
+                usage=usage,
+                latency_ms=latency_ms,
+                finish_reason=finish_reason,
+                reasoning=reasoning,
+                raw_meta={'base_url': self.base_url, 'streamed': True},
+            ),
+        }
