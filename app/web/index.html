@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=17" />
+  <link rel="stylesheet" href="/styles.css?v=18" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -405,17 +405,19 @@
               <input id="proj-use-memory" type="checkbox" checked />
               <span>带记忆</span>
             </label>
+            <button type="button" id="btn-open-harness-settings" class="chip-btn" title="配置本地 Ollama 或 OpenAI 兼容 API">🔌 API 配置</button>
           </div>
           <form id="proj-input-form" class="composer-form">
             <input
               id="proj-input-box"
               type="text"
               class="composer-input"
-              placeholder="输入问题，实时查看右侧热/温记忆分层与降级/归档理由…"
-              aria-label="要预览记忆召回的问题"
+              placeholder="输入问题：可先「预览记忆召回」核对上下文，或点「发送执行」调用真实模型…"
+              aria-label="输入问题"
               autocomplete="off"
             />
-            <button type="submit" id="btn-preview-recall" class="composer-send">预览记忆召回</button>
+            <button type="submit" id="btn-preview-recall" class="composer-preview">预览记忆召回</button>
+            <button type="button" id="btn-run-chat" class="composer-send">发送执行</button>
           </form>
           <p id="proj-recall-error" class="form-error" role="alert"></p>
         </div>
@@ -591,6 +593,70 @@
             <button id="btn-theme-light" class="seg-btn active">☀ 浅色</button>
             <button id="btn-theme-dark" class="seg-btn">🌙 深色</button>
           </div>
+        </div>
+
+        <div class="setting-section">
+          <div class="setting-title">🔌 模型与 API 接入（Harness · 仅存本机，永不进 Git）</div>
+          <form id="form-harness-config" class="harness-config-box form-stack">
+            <div class="harness-subcard">
+              <div class="harness-subhead">
+                <strong>Ollama 本地模型（零 API 费用）</strong>
+                <button type="button" id="btn-test-ollama" class="chip-btn">测试连通</button>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Ollama 服务地址</span>
+                  <input id="harness-ollama-url" name="ollama_base_url" type="text" placeholder="http://127.0.0.1:11434" />
+                </label>
+                <label class="field">
+                  <span>默认本地模型</span>
+                  <input id="harness-ollama-model" name="ollama_default_model" type="text" placeholder="qwen2.5:1.5b" />
+                </label>
+              </div>
+              <div id="harness-ollama-test-msg" class="harness-test-msg"></div>
+            </div>
+
+            <div class="harness-subcard">
+              <div class="harness-subhead">
+                <strong>OpenAI 兼容 API（DeepSeek / OpenAI / Gemini / OpenRouter）</strong>
+                <button type="button" id="btn-test-openai" class="chip-btn">测试 API</button>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>服务商预设</span>
+                  <select id="harness-openai-preset" name="openai_preset">
+                    <option value="deepseek">DeepSeek 官方 API</option>
+                    <option value="openai">OpenAI 官方 API</option>
+                    <option value="gemini">Gemini OpenAI 兼容端点</option>
+                    <option value="openrouter">OpenRouter</option>
+                    <option value="custom">自定义 OpenAI 兼容服务</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>默认模型</span>
+                  <input id="harness-openai-model" name="openai_default_model" type="text" placeholder="deepseek-chat" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Base URL</span>
+                <input id="harness-openai-url" name="openai_base_url" type="text" placeholder="https://api.deepseek.com/v1" />
+              </label>
+              <label class="field">
+                <span>API Key <small id="harness-key-status" class="harness-key-status">未配置</small></span>
+                <div class="harness-key-row">
+                  <input id="harness-openai-key" name="openai_api_key" type="password" autocomplete="off" placeholder="输入新 Key（留空保持已保存密钥不变）" />
+                  <button type="button" id="btn-clear-openai-key" class="chip-btn">清除 Key</button>
+                </div>
+              </label>
+              <div id="harness-openai-test-msg" class="harness-test-msg"></div>
+            </div>
+
+            <div class="harness-actions-row">
+              <span class="setting-desc">保存路径：<code>.local-memory/harness_config.json</code>（已被 Git 忽略）</span>
+              <button type="submit" id="btn-save-harness" class="btn-primary">保存接入配置</button>
+            </div>
+            <div id="harness-save-msg" class="harness-test-msg"></div>
+          </form>
         </div>
 
         <div class="setting-section">
@@ -787,6 +853,6 @@
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=17"></script>
+  <script src="/app.js?v=18"></script>
 </body>
 </html>

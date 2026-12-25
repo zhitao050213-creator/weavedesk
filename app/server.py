@@ -19,7 +19,20 @@ WEB_DIR = APP_DIR / 'web'
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
-from workspace import AppWorkspace, REPO_ROOT  # noqa: E402
+from workspace import AppWorkspace, HarnessError, REPO_ROOT  # noqa: E402
+
+
+def _harness_error_status(exc: HarnessError) -> HTTPStatus:
+    code = getattr(exc, 'code', '')
+    if code in ('config_missing', 'invalid_config', 'empty_prompt', 'unsupported_agent', 'invalid_provider'):
+        return HTTPStatus.BAD_REQUEST
+    if code == 'auth_error':
+        return HTTPStatus.UNAUTHORIZED
+    if code == 'rate_limited':
+        return HTTPStatus.TOO_MANY_REQUESTS
+    if code == 'timeout':
+        return HTTPStatus.GATEWAY_TIMEOUT
+    return HTTPStatus.BAD_GATEWAY
 
 
 def make_handler(ws: AppWorkspace):
@@ -105,11 +118,17 @@ def make_handler(ws: AppWorkspace):
                     self._send_json(ws.read_project_file(project_id, rel_path))
                     return
 
+                if path == '/api/harness/config':
+                    self._send_json(ws.get_harness_config())
+                    return
+
                 if path == '/api/health':
                     self._send_json({'ok': True})
                     return
 
                 self._send_static(path)
+            except HarnessError as exc:
+                self._send_json({'error': str(exc), 'code': exc.code}, _harness_error_status(exc))
             except ValueError as exc:
                 self._send_json({'error': str(exc)}, HTTPStatus.BAD_REQUEST)
             except KeyError as exc:
@@ -160,7 +179,22 @@ def make_handler(ws: AppWorkspace):
                     self._send_json(result)
                     return
 
+                if path == '/api/harness/config':
+                    self._send_json(ws.update_harness_config(body))
+                    return
+
+                if path == '/api/harness/test':
+                    provider = body.get('provider') or ''
+                    self._send_json(ws.test_harness_connection(provider))
+                    return
+
+                if path == '/api/chat/run':
+                    self._send_json(ws.run_chat_turn(body))
+                    return
+
                 self._send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+            except HarnessError as exc:
+                self._send_json({'error': str(exc), 'code': exc.code}, _harness_error_status(exc))
             except ValueError as exc:
                 self._send_json({'error': str(exc)}, HTTPStatus.BAD_REQUEST)
             except KeyError as exc:

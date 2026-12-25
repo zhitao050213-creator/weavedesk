@@ -17,6 +17,8 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MEMORY_SRC = REPO_ROOT / 'memory' / 'src'
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 if str(MEMORY_SRC) not in sys.path:
     sys.path.insert(0, str(MEMORY_SRC))
 
@@ -26,6 +28,7 @@ import decisions  # noqa: E402
 import links  # noqa: E402
 import paths  # noqa: E402
 import store  # noqa: E402
+from harness import HarnessError, HarnessManager, OPENAI_PRESETS, RunRequest  # noqa: E402
 
 CJK_RE = re.compile(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]')
 STATUS_LABELS = {
@@ -233,6 +236,7 @@ DEFAULT_AGENT_MODELS = {
     'Codex': ['gpt-6.2-sol', 'gpt-5.4', 'o3', 'o4-mini'],
     'DSH': ['deepseek-chat', 'deepseek-reasoner'],
     'Ollama': [cfg.OLLAMA_MODEL],
+    'OpenAI-API': ['deepseek-chat', 'deepseek-reasoner', 'gpt-4o-mini', 'gemini-2.5-flash'],
 }
 VALID_EFFORTS = ('low', 'medium', 'high')
 EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高'}
@@ -265,6 +269,7 @@ class AppWorkspace:
         self.repo_root = Path(repo_root).resolve()
         self.data_dir = Path(data_dir).resolve() if data_dir else (self.repo_root / '.local-memory').resolve()
         self.state_file = Path(state_file).resolve() if state_file else (self.data_dir / 'app_state.json')
+        self.harness = HarnessManager(self.data_dir)
         self._ensure_state()
 
     def _discover_window_subprojects(self, main_proj: dict) -> list[dict]:
@@ -901,22 +906,37 @@ class AppWorkspace:
         st = state if state is not None else self._load_state()
         custom = st.get('custom_models') if isinstance(st.get('custom_models'), dict) else {}
         codex_model, codex_effort = _detect_codex_model()
-        ollama_online, ollama_models = _list_ollama_models()
+        h_pub = self.harness.get_public_config()
+        ol_base = h_pub['ollama']['base_url']
+        ol_default = h_pub['ollama']['default_model']
+        ollama_online, ollama_models = _list_ollama_models(f'{ol_base}/api/generate')
         dsh_dir = paths.dsh_sessions_dir()
+
+        oa_pub = h_pub['openai_compat']
+        preset_models = list(OPENAI_PRESETS.get(oa_pub['preset'], OPENAI_PRESETS['custom'])['models'])
+        oa_models = _dedupe_keep_order(
+            [oa_pub['default_model']]
+            + list(custom.get('OpenAI-API') or [])
+            + preset_models
+            + DEFAULT_AGENT_MODELS['OpenAI-API']
+        )
 
         ag_models = _dedupe_keep_order(list(custom.get('Antigravity') or []) + DEFAULT_AGENT_MODELS['Antigravity'])
         cx_models = _dedupe_keep_order(
             ([codex_model] if codex_model else []) + list(custom.get('Codex') or []) + DEFAULT_AGENT_MODELS['Codex']
         )
         dsh_models = _dedupe_keep_order(list(custom.get('DSH') or []) + DEFAULT_AGENT_MODELS['DSH'])
-        ol_models = _dedupe_keep_order(ollama_models + list(custom.get('Ollama') or []) + DEFAULT_AGENT_MODELS['Ollama'])
+        ol_models = _dedupe_keep_order(
+            ollama_models + [ol_default] + list(custom.get('Ollama') or []) + DEFAULT_AGENT_MODELS['Ollama']
+        )
 
         return [
             {
                 'id': 'Antigravity',
                 'name': 'Antigravity',
                 'ready': (self.repo_root / '.agents' / 'hooks.json').is_file(),
-                'detail': '已配置 .agents/hooks.json' if (self.repo_root / '.agents' / 'hooks.json').is_file() else '未检测到项目钩子',
+                'can_execute': False,
+                'detail': '已配置 .agents/hooks.json（CLI 执行待接入）' if (self.repo_root / '.agents' / 'hooks.json').is_file() else '未检测到项目钩子',
                 'detected_model': ag_models[0],
                 'detected_effort': 'high',
                 'supports_effort': True,
@@ -926,7 +946,8 @@ class AppWorkspace:
                 'id': 'Codex',
                 'name': 'Codex',
                 'ready': (self.repo_root / '.codex' / 'hooks.json').is_file(),
-                'detail': '已配置 .codex/hooks.json' if (self.repo_root / '.codex' / 'hooks.json').is_file() else '未检测到项目钩子',
+                'can_execute': False,
+                'detail': '已配置 .codex/hooks.json（CLI 执行待接入）' if (self.repo_root / '.codex' / 'hooks.json').is_file() else '未检测到项目钩子',
                 'detected_model': codex_model or cx_models[0],
                 'detected_effort': codex_effort if codex_effort in VALID_EFFORTS else 'medium',
                 'supports_effort': True,
@@ -936,7 +957,8 @@ class AppWorkspace:
                 'id': 'DSH',
                 'name': 'DSH',
                 'ready': bool(dsh_dir and dsh_dir.is_dir()),
-                'detail': f'已发现会话目录 ({dsh_dir.name})' if (dsh_dir and dsh_dir.is_dir()) else '未检测到 ~/.dsh/sessions',
+                'can_execute': False,
+                'detail': f'已发现会话目录 ({dsh_dir.name} · CLI 执行待接入)' if (dsh_dir and dsh_dir.is_dir()) else '未检测到 ~/.dsh/sessions',
                 'detected_model': dsh_models[0],
                 'detected_effort': '',
                 'supports_effort': False,
@@ -946,11 +968,27 @@ class AppWorkspace:
                 'id': 'Ollama',
                 'name': 'Ollama 本地',
                 'ready': ollama_online,
-                'detail': f'本机在线（检测到 {len(ollama_models)} 个模型）' if ollama_online else '未启动（纯标准库照常运行）',
+                'can_execute': True,
+                'detail': f'本机在线 · 可直接对话（{len(ollama_models)} 个模型）' if ollama_online else '未启动（可在设置修改地址并测试）',
                 'detected_model': ol_models[0],
                 'detected_effort': '',
                 'supports_effort': False,
                 'models': ol_models,
+            },
+            {
+                'id': 'OpenAI-API',
+                'name': 'OpenAI 兼容 API',
+                'ready': bool(oa_pub['has_api_key']),
+                'can_execute': True,
+                'detail': (
+                    f"已配置 Key ({oa_pub['api_key_preview']}) · 可直接对话"
+                    if oa_pub['has_api_key']
+                    else '未配置 API Key（点击设置填写后可直接对话）'
+                ),
+                'detected_model': oa_models[0],
+                'detected_effort': '',
+                'supports_effort': False,
+                'models': oa_models,
             },
         ]
 
@@ -987,6 +1025,7 @@ class AppWorkspace:
             'agents': catalog,
             'agent_catalog': catalog,
             'ollama_online': bool(ollama_entry and ollama_entry['ready']),
+            'harness': self.harness.get_public_config(),
             'memory_rules': {
                 'hot_min': cfg.HOT_MIN,
                 'warm_min': cfg.WARM_MIN,
@@ -2260,3 +2299,218 @@ class AppWorkspace:
         )
         self._bind_decision_deps(raw_dir, new_id, dep_refs)
         return next(d for d in self._project_decisions(project) if d['event_id'] == new_id)
+
+    # ==================== HARNESS EXECUTION & LOCAL CONFIG ====================
+
+    def get_harness_config(self) -> dict:
+        return {
+            'harness': self.harness.get_public_config(),
+            'agent_catalog': self._build_agent_catalog(),
+        }
+
+    def update_harness_config(self, payload: dict) -> dict:
+        pub = self.harness.update_config(payload)
+        return {
+            'harness': pub,
+            'agent_catalog': self._build_agent_catalog(),
+        }
+
+    def test_harness_connection(self, provider: str) -> dict:
+        return self.harness.test_connection(provider)
+
+    def _collect_checked_resources(self, project_id: str, project: dict, max_per_file: int = 2000, max_total: int = 6000) -> list[dict]:
+        collected = []
+        used = 0
+        for res in project.get('resources') or []:
+            if not res.get('checked', True):
+                continue
+            rel = (res.get('path') or '').strip()
+            if not rel:
+                continue
+            try:
+                info = self.read_project_file(project_id, rel, max_bytes=32_000)
+            except Exception:
+                continue
+            if info.get('binary'):
+                continue
+            content = (info.get('content') or '').strip()
+            if not content:
+                continue
+            remaining = max_total - used
+            if remaining <= 0:
+                break
+            cap = min(max_per_file, remaining)
+            if len(content) > cap:
+                content = content[:cap].rstrip() + '\n…（已按上下文预算截断）'
+            collected.append({'path': rel, 'content': content})
+            used += len(content)
+        return collected
+
+    def _recent_session_history(self, project: dict, session_id: str, limit: int = 4) -> list[dict]:
+        if not session_id:
+            return []
+        _, conn = self._open_memory(project)
+        if conn is None:
+            return []
+        try:
+            rows = conn.execute(
+                """
+                SELECT prompt_clean, answer_clean
+                FROM turns
+                WHERE session_id = ? AND category = 'normal'
+                ORDER BY turn_seq DESC
+                LIMIT ?
+                """,
+                (session_id, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        finally:
+            conn.close()
+
+        history: list[dict] = []
+        for r in reversed(rows):
+            q = (r['prompt_clean'] or '').strip()
+            a = (r['answer_clean'] or '').strip()
+            if q:
+                history.append({'role': 'user', 'content': q[:1200]})
+            if a:
+                history.append({'role': 'assistant', 'content': a[:1800]})
+        return history
+
+    def _archive_chat_turn(
+        self,
+        project: dict,
+        *,
+        session_id: str,
+        prompt: str,
+        answer: str,
+        agent: str,
+        model: str,
+    ) -> tuple[str, str]:
+        """Safely archive a real Harness chat turn into .local-memory using the shared lock."""
+        raw_dir = _raw_dir_for_project(project)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        # Never mutate external CLI raw logs (Codex / Antigravity / DSH); write only to wd-* sessions.
+        clean_sid = (session_id or '').strip()
+        if not re.fullmatch(r'wd-[a-zA-Z0-9._-]{3,80}', clean_sid):
+            slug = re.sub(r'[^a-zA-Z0-9_-]+', '-', project.get('id') or 'project').strip('-')[:24] or 'project'
+            clean_sid = f"wd-{slug}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+
+        raw_file = raw_dir / f'{clean_sid}.json'
+        lock_file = raw_dir.parent / '.bridge.lock'
+        now_utc = dt.datetime.now(dt.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+        safe_prompt = store.redact(prompt)
+        safe_answer = store.redact(answer)
+        wt = (project.get('window_tag') or '').strip()
+        stored_prompt = f'[{wt}] {safe_prompt}' if (wt and not safe_prompt.startswith('[')) else safe_prompt
+
+        with paths.file_lock(lock_file):
+            rows = _safe_read_json(raw_file, {})
+            if not isinstance(rows, dict):
+                rows = {}
+            base_idx = len(rows) + 1
+            stamp = dt.datetime.now().strftime('%Y%m%d%H%M%S')
+            u_key = f'u_{stamp}_{base_idx}'
+            while u_key in rows:
+                base_idx += 1
+                u_key = f'u_{stamp}_{base_idx}'
+            a_key = f'a_{stamp}_{base_idx + 1}'
+            while a_key in rows:
+                base_idx += 1
+                a_key = f'a_{stamp}_{base_idx + 1}'
+
+            rows[u_key] = [now_utc, '用户', stored_prompt]
+            rows[a_key] = [now_utc, '助手', safe_answer]
+            _write_json_atomic(raw_file, rows)
+            links.build(raw_file, rows)
+            store.sync_index(raw_dir)
+
+        turn_uid = f'{clean_sid}#{u_key}'
+        return clean_sid, turn_uid
+
+    def run_chat_turn(self, payload: dict) -> dict:
+        project_id = (payload.get('project_id') or 'weavedesk').strip()
+        _, project = self._find_project(project_id)
+
+        prompt = str(payload.get('prompt') or payload.get('query') or '').strip()
+        if not prompt:
+            raise ValueError('提问内容不能为空')
+
+        agent = str(payload.get('agent') or project.get('active_agent') or 'Ollama').strip()
+        model = str(payload.get('model') or project.get('active_model') or '').strip()
+        session_id = str(payload.get('session_id') or '').strip()
+        use_memory = bool(payload.get('use_memory', True))
+        persist = bool(payload.get('persist', True))
+
+        recall = self.explain_recall(project_id, prompt, current_session_id=session_id, use_memory=use_memory)
+        recalled_memories: list[dict] = []
+        if use_memory:
+            for item in recall.get('hot') or []:
+                recalled_memories.append(dict(item, tier='热记忆'))
+            for item in recall.get('warm') or []:
+                recalled_memories.append(dict(item, tier='温记忆'))
+
+        resources = self._collect_checked_resources(project_id, project)
+        history = self._recent_session_history(project, session_id, limit=4)
+
+        req = RunRequest(
+            prompt=prompt,
+            agent=agent,
+            model=model,
+            project_id=project_id,
+            session_id=session_id,
+            history=history,
+            global_rules=recall.get('pinned_global_rules') or [],
+            pinned_decisions=recall.get('pinned_decisions') or [],
+            recalled_memories=recalled_memories,
+            resources=resources,
+            temperature=payload.get('temperature'),
+            max_tokens=payload.get('max_tokens'),
+            timeout=payload.get('timeout'),
+        )
+        result = self.harness.run(req)
+
+        saved_session_id = session_id
+        turn_uid = f'live-{int(dt.datetime.now().timestamp() * 1000)}'
+        if persist:
+            saved_session_id, turn_uid = self._archive_chat_turn(
+                project,
+                session_id=session_id,
+                prompt=prompt,
+                answer=result.answer,
+                agent=result.agent,
+                model=result.model,
+            )
+
+        usage_dict = result.usage.to_dict()
+        turn_entry = {
+            'turn_uid': turn_uid,
+            'session_id': saved_session_id,
+            'created_at': dt.datetime.now().isoformat(timespec='seconds'),
+            'source': f'{result.agent} / {result.model}',
+            'window_tag': project.get('window_tag') or '实时对话',
+            'prompt': store.redact(prompt),
+            'answer': store.redact(result.answer),
+            'reasoning': store.redact(result.reasoning) if result.reasoning else '',
+            'est_tokens': usage_dict['total_tokens'],
+            'usage': usage_dict,
+            'latency_ms': result.latency_ms,
+            'persisted': persist,
+        }
+        return {
+            'turn': turn_entry,
+            'result': result.to_dict(),
+            'recall': recall,
+            'session_id': saved_session_id,
+            'resources_used': [r['path'] for r in resources],
+            'token_counter': {
+                'turn_tokens': usage_dict['total_tokens'],
+                'input_tokens': usage_dict['input_tokens'],
+                'output_tokens': usage_dict['output_tokens'],
+                'exact': usage_dict['exact'],
+                'injected_memory_tokens': recall.get('budget', {}).get('used_tokens', 0),
+            },
+        }

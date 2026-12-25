@@ -904,8 +904,62 @@ function renderCalendar(cal) {
   });
 }
 
+function renderHarnessSettings(harnessCfg) {
+  if (!harnessCfg) return;
+  state.harnessConfig = harnessCfg;
+  const ol = harnessCfg.ollama || {};
+  const oa = harnessCfg.openai_compat || {};
+  const olUrl = $('harness-ollama-url');
+  const olModel = $('harness-ollama-model');
+  const oaPreset = $('harness-openai-preset');
+  const oaUrl = $('harness-openai-url');
+  const oaModel = $('harness-openai-model');
+  const oaKey = $('harness-openai-key');
+  const keyStatus = $('harness-key-status');
+
+  if (olUrl) olUrl.value = ol.base_url || 'http://127.0.0.1:11434';
+  if (olModel) olModel.value = ol.default_model || 'qwen2.5:1.5b';
+  if (oaPreset) oaPreset.value = oa.preset || 'deepseek';
+  if (oaUrl) oaUrl.value = oa.base_url || 'https://api.deepseek.com/v1';
+  if (oaModel) oaModel.value = oa.default_model || 'deepseek-chat';
+  if (oaKey) oaKey.value = '';
+  if (keyStatus) {
+    if (oa.has_api_key) {
+      const srcLabel = oa.api_key_source === 'config' ? '本地配置' : `环境变量 ${oa.api_key_source.replace(/^env:/, '')}`;
+      keyStatus.textContent = `已配置（${srcLabel} · ${oa.api_key_preview}）`;
+      keyStatus.classList.add('is-ready');
+    } else {
+      keyStatus.textContent = '未配置';
+      keyStatus.classList.remove('is-ready');
+    }
+  }
+}
+
+async function openHarnessSettingsModal() {
+  openModal('modal-settings');
+  try {
+    const res = await apiGet('/api/harness/config');
+    if (res.harness) renderHarnessSettings(res.harness);
+    if (res.agent_catalog) {
+      state.agentCatalog = res.agent_catalog;
+      if (state.homeData?.system) {
+        state.homeData.system.agent_catalog = res.agent_catalog;
+        state.homeData.system.harness = res.harness;
+        renderSettingsInfo(state.homeData.system);
+      }
+    }
+  } catch (err) {
+    const msg = $('harness-save-msg');
+    if (msg) {
+      msg.textContent = `读取配置失败：${err.message}`;
+      msg.className = 'harness-test-msg is-err';
+    }
+  }
+}
+
 function renderSettingsInfo(sys) {
   if (!sys) return;
+  if (sys.harness) renderHarnessSettings(sys.harness);
   const agentsEl = $('settings-agents-list');
   const syncRow = `
     <div class="status-row">
@@ -2143,7 +2197,128 @@ function wireEvents() {
   });
 
   // Home controls & Idea Dialog flow (Hero Idea Hub + Quick Chips + Collapsible Starter Templates)
-  $('btn-open-settings').addEventListener('click', () => openModal('modal-settings'));
+  $('btn-open-settings').addEventListener('click', () => openHarnessSettingsModal());
+  const btnOpenHarness = $('btn-open-harness-settings');
+  if (btnOpenHarness) {
+    btnOpenHarness.addEventListener('click', () => openHarnessSettingsModal());
+  }
+
+  // Harness local config & connectivity test
+  const presetSel = $('harness-openai-preset');
+  if (presetSel) {
+    presetSel.addEventListener('change', () => {
+      const presets = state.harnessConfig?.presets || {};
+      const chosen = presets[presetSel.value];
+      if (!chosen) return;
+      if ($('harness-openai-url')) $('harness-openai-url').value = chosen.base_url || '';
+      if ($('harness-openai-model')) $('harness-openai-model').value = chosen.default_model || '';
+    });
+  }
+
+  const saveHarnessFromForm = async (extraOpenAi = {}) => {
+    const saveMsg = $('harness-save-msg');
+    const btn = $('btn-save-harness');
+    if (btn) btn.disabled = true;
+    if (saveMsg) {
+      saveMsg.textContent = '正在保存到本机配置…';
+      saveMsg.className = 'harness-test-msg';
+    }
+    try {
+      const payload = {
+        ollama: {
+          base_url: ($('harness-ollama-url')?.value || '').trim(),
+          default_model: ($('harness-ollama-model')?.value || '').trim(),
+        },
+        openai_compat: {
+          preset: $('harness-openai-preset')?.value || 'custom',
+          base_url: ($('harness-openai-url')?.value || '').trim(),
+          default_model: ($('harness-openai-model')?.value || '').trim(),
+          api_key: ($('harness-openai-key')?.value || '').trim(),
+          ...extraOpenAi,
+        },
+      };
+      const res = await apiSend('POST', '/api/harness/config', payload);
+      if (res.harness) renderHarnessSettings(res.harness);
+      if (res.agent_catalog) {
+        state.agentCatalog = res.agent_catalog;
+        if (state.homeData?.system) {
+          state.homeData.system.agent_catalog = res.agent_catalog;
+          state.homeData.system.harness = res.harness;
+          renderSettingsInfo(state.homeData.system);
+        }
+        if (state.view === 'project' && state.projectData?.project) {
+          const curAgent = $('proj-agent-select')?.value || state.projectData.project.active_agent;
+          const curModel = $('proj-model-select')?.value || state.projectData.project.active_model;
+          const curEffort = $('proj-effort-select')?.value || state.projectData.project.reasoning_effort;
+          syncAgentModelSelectors(curAgent, curModel, curEffort);
+        }
+      }
+      if (saveMsg) {
+        saveMsg.textContent = '已保存到本机 .local-memory/harness_config.json';
+        saveMsg.className = 'harness-test-msg is-ok';
+      }
+      return true;
+    } catch (err) {
+      if (saveMsg) {
+        saveMsg.textContent = `保存失败：${err.message}`;
+        saveMsg.className = 'harness-test-msg is-err';
+      }
+      return false;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  };
+
+  const harnessForm = $('form-harness-config');
+  if (harnessForm) {
+    harnessForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      await saveHarnessFromForm();
+    });
+  }
+
+  const clearKeyBtn = $('btn-clear-openai-key');
+  if (clearKeyBtn) {
+    clearKeyBtn.addEventListener('click', async () => {
+      if ($('harness-openai-key')) $('harness-openai-key').value = '';
+      await saveHarnessFromForm({ api_key: '', clear_api_key: true });
+    });
+  }
+
+  const wireHarnessTest = (btnId, provider, msgId) => {
+    const btn = $(btnId);
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      const msgEl = $(msgId);
+      btn.disabled = true;
+      if (msgEl) {
+        msgEl.textContent = '正在保存并测试连通…';
+        msgEl.className = 'harness-test-msg';
+      }
+      const saved = await saveHarnessFromForm();
+      if (!saved) {
+        btn.disabled = false;
+        return;
+      }
+      try {
+        const res = await apiSend('POST', '/api/harness/test', { provider });
+        if (msgEl) {
+          const lat = res.latency_ms !== undefined ? `（${res.latency_ms}ms）` : '';
+          msgEl.textContent = `${res.ok ? '✅ ' : '⚠️ '}${res.detail || ''}${lat}`;
+          msgEl.className = `harness-test-msg ${res.ok ? 'is-ok' : 'is-err'}`;
+        }
+      } catch (err) {
+        if (msgEl) {
+          msgEl.textContent = `❌ 检测失败：${err.message}`;
+          msgEl.className = 'harness-test-msg is-err';
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  };
+  wireHarnessTest('btn-test-ollama', 'ollama', 'harness-ollama-test-msg');
+  wireHarnessTest('btn-test-openai', 'openai_compat', 'harness-openai-test-msg');
   $('btn-new-idea').addEventListener('click', () => openIdeaDialog());
   const homeIdeaForm = $('home-idea-form');
   if (homeIdeaForm) {
@@ -2524,6 +2699,70 @@ function wireEvents() {
       injected_memory_tokens: injectedTok,
     });
   });
+
+  // Real model execution via Harness (Ollama local / OpenAI-compatible API)
+  const runChatBtn = $('btn-run-chat');
+  if (runChatBtn) {
+    runChatBtn.addEventListener('click', async () => {
+      const box = $('proj-input-box');
+      const originalInput = box.value;
+      const q = originalInput.trim();
+      const previewBtn = $('btn-preview-recall');
+      const error = $('proj-recall-error');
+      if (!q || runChatBtn.disabled) return;
+
+      const projectId = state.activeProjectId;
+      const sessionId = state.activeSessionId;
+      const agent = $('proj-agent-select').value;
+      const model = $('proj-model-select').value;
+      const useMemory = $('proj-use-memory').checked;
+
+      error.textContent = '';
+      runChatBtn.disabled = true;
+      if (previewBtn) previewBtn.disabled = true;
+      const origLabel = runChatBtn.textContent;
+      runChatBtn.textContent = '执行中…';
+
+      let res;
+      try {
+        res = await apiSend('POST', '/api/chat/run', {
+          project_id: projectId,
+          session_id: sessionId,
+          prompt: q,
+          agent,
+          model,
+          use_memory: useMemory,
+          persist: true,
+        });
+      } catch (err) {
+        if (state.view === 'project' && state.activeProjectId === projectId) {
+          error.textContent = `执行失败（已保留输入）：${err.message}`;
+        }
+        return;
+      } finally {
+        runChatBtn.disabled = false;
+        if (previewBtn) previewBtn.disabled = false;
+        runChatBtn.textContent = origLabel;
+      }
+
+      if (state.view !== 'project' || state.activeProjectId !== projectId) return;
+      if (box.value === originalInput) box.value = '';
+      state.debugMessages = [];
+      state.activeSessionId = res.session_id || state.activeSessionId;
+      state.focusTurnUid = res.turn?.turn_uid || '';
+      await loadProjectDetail(q);
+      if (res.recall) {
+        renderRecallPanel(res.recall, { expandDetails: true });
+      }
+      if (res.token_counter) {
+        updateTokenCounter({
+          turn_tokens: res.token_counter.turn_tokens || 0,
+          session_tokens: state.projectData?.token_counter?.session_tokens || res.token_counter.turn_tokens || 0,
+          injected_memory_tokens: res.token_counter.injected_memory_tokens || 0,
+        });
+      }
+    });
+  }
 }
 
 /* ==================== IDEA PLACEHOLDER CAROUSEL ==================== */

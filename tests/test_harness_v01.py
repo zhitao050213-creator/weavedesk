@@ -1,0 +1,429 @@
+"""Automated regression tests for WeaveDesk Harness V0.1 (Ollama + OpenAI-compatible API).
+
+Uses fictional inputs and local loopback mock HTTP servers (zero external network calls).
+Run from repository root:
+    python3 -B tests/test_harness_v01.py
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+sys.path.insert(0, str(REPO_ROOT / 'app'))
+
+from harness import HarnessConfigStore, HarnessError, RunRequest, build_messages, validate_http_url  # noqa: E402
+from server import create_server  # noqa: E402
+
+
+def _http_json(url: str, method: str = 'GET', payload: dict | None = None) -> tuple[int, dict]:
+    data = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
+    headers = {'Content-Type': 'application/json'} if data is not None else {}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode('utf-8', errors='replace')
+            code = exc.code
+        finally:
+            exc.close()
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = {'error': body}
+        return code, parsed
+
+
+class _MockProviderServer:
+    """Loopback HTTP server mimicking both Ollama and OpenAI-compatible endpoints."""
+
+    def __init__(self, expected_api_key: str = 'sk-mock-secret-9876543210'):
+        self.expected_api_key = expected_api_key
+        self.recorded_requests: list[dict] = []
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def _send(self, code: int, obj: dict):
+                raw = json.dumps(obj, ensure_ascii=False).encode('utf-8')
+                self.send_response(code)
+                self.send_header('Content-Type', 'application/json; charset=utf-8')
+                self.send_header('Content-Length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                if self.path == '/api/tags':
+                    self._send(
+                        200,
+                        {
+                            'models': [
+                                {'name': 'qwen2.5:1.5b'},
+                                {'name': 'bge-m3:latest'},
+                                {'name': 'llama3.2:3b'},
+                            ]
+                        },
+                    )
+                    return
+                if self.path == '/v1/models':
+                    auth = self.headers.get('Authorization', '')
+                    if auth != f'Bearer {outer.expected_api_key}':
+                        self._send(401, {'error': {'message': f'invalid api key {auth}'}})
+                        return
+                    self._send(200, {'data': [{'id': 'deepseek-chat'}, {'id': 'deepseek-reasoner'}]})
+                    return
+                self._send(404, {'error': 'not found'})
+
+            def do_POST(self):
+                length = int(self.headers.get('Content-Length') or '0')
+                body = json.loads(self.rfile.read(length).decode('utf-8')) if length else {}
+                outer.recorded_requests.append(
+                    {
+                        'path': self.path,
+                        'auth': self.headers.get('Authorization', ''),
+                        'body': body,
+                    }
+                )
+                if self.path == '/api/chat':
+                    msgs = body.get('messages') or []
+                    user_text = msgs[-1]['content'] if msgs else ''
+                    self._send(
+                        200,
+                        {
+                            'model': body.get('model') or 'qwen2.5:1.5b',
+                            'message': {
+                                'role': 'assistant',
+                                'content': f'本地模拟回复：已收到「{user_text}」，并泄露测试凭据 sk-testleak1234567890abcdef 以检验脱敏。',
+                            },
+                            'done': True,
+                            'done_reason': 'stop',
+                            'prompt_eval_count': 42,
+                            'eval_count': 18,
+                        },
+                    )
+                    return
+
+                if self.path == '/v1/chat/completions':
+                    auth = self.headers.get('Authorization', '')
+                    if auth != f'Bearer {outer.expected_api_key}':
+                        self._send(
+                            401,
+                            {'error': {'message': f'Authentication failed for token {auth}'}},
+                        )
+                        return
+                    msgs = body.get('messages') or []
+                    sys_text = msgs[0]['content'] if msgs else ''
+                    has_rule = '全局规定' in sys_text
+                    has_res = 'notes/plan.md' in sys_text
+                    self._send(
+                        200,
+                        {
+                            'model': body.get('model') or 'deepseek-chat',
+                            'choices': [
+                                {
+                                    'index': 0,
+                                    'finish_reason': 'stop',
+                                    'message': {
+                                        'role': 'assistant',
+                                        'content': f'云端模拟回复：规则={has_rule}，资料={has_res}，执行完成。',
+                                    },
+                                }
+                            ],
+                            'usage': {
+                                'prompt_tokens': 120,
+                                'completion_tokens': 35,
+                                'total_tokens': 155,
+                            },
+                        },
+                    )
+                    return
+
+                self._send(404, {'error': 'unknown endpoint'})
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        self.port = self.server.server_address[1]
+        self.base_url = f'http://127.0.0.1:{self.port}'
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    def close(self):
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=3)
+
+
+class HarnessV01Test(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name) / 'fictional-project'
+        (self.root / 'notes').mkdir(parents=True, exist_ok=True)
+        (self.root / 'notes' / 'plan.md').write_text('虚构实验方案：采用双盲对照组，采样 64 组。', encoding='utf-8')
+        self.data_dir = self.root / '.local-memory'
+        (self.data_dir / 'raw').mkdir(parents=True, exist_ok=True)
+        # Seed one external Antigravity raw session to verify we never mutate external CLI logs
+        ext_raw = self.data_dir / 'raw' / 'agy-ext-session.json'
+        ext_raw.write_text(
+            json.dumps(
+                {
+                    '0': ['2026-12-25T10:00:00Z', '用户', '请确认虚构方案采样组数'],
+                    '1': ['2026-12-25T10:00:05Z', '助手', '当前虚构方案采用双盲对照组，采样 64 组。'],
+                },
+                ensure_ascii=False,
+            ),
+            encoding='utf-8',
+        )
+        self.ext_raw_before = ext_raw.read_text(encoding='utf-8')
+
+        self.mock = _MockProviderServer()
+        self.app_server = create_server(
+            '127.0.0.1',
+            0,
+            repo_root=self.root,
+            data_dir=self.data_dir,
+            state_file=self.data_dir / 'app_state.json',
+        )
+        self.app_port = self.app_server.server_address[1]
+        self.app_url = f'http://127.0.0.1:{self.app_port}'
+        self.app_thread = threading.Thread(target=self.app_server.serve_forever, daemon=True)
+        self.app_thread.start()
+
+    def tearDown(self):
+        self.app_server.shutdown()
+        self.app_server.server_close()
+        self.app_thread.join(timeout=3)
+        self.mock.close()
+        self.tmp.cleanup()
+
+    def test_protocol_message_assembly_and_url_validation(self):
+        req = RunRequest(
+            prompt='请总结当前计划',
+            agent='Ollama',
+            model='qwen2.5:1.5b',
+            global_rules=[{'title': '禁止编造', 'content': '先核对原文'}],
+            pinned_decisions=[{'event_id': 'DEC-1', 'topic': '采样', 'status_label': '现行', 'summary': '采样 64 组'}],
+            recalled_memories=[{'tier': '热记忆', 'source': 'Codex', 'created_at': '2026-12-25', 'prompt_preview': '采样数', 'answer_preview': '64组'}],
+            resources=[{'path': 'notes/plan.md', 'content': '双盲对照组'}],
+            history=[{'role': 'user', 'content': '上一句'}, {'role': 'assistant', 'content': '上一答'}],
+        )
+        msgs = build_messages(req)
+        self.assertEqual(msgs[0]['role'], 'system')
+        self.assertIn('禁止编造', msgs[0]['content'])
+        self.assertIn('DEC-1', msgs[0]['content'])
+        self.assertIn('热记忆', msgs[0]['content'])
+        self.assertIn('notes/plan.md', msgs[0]['content'])
+        self.assertEqual(msgs[1]['role'], 'user')
+        self.assertEqual(msgs[2]['role'], 'assistant')
+        self.assertEqual(msgs[-1], {'role': 'user', 'content': '请总结当前计划'})
+
+        with self.assertRaises(HarnessError):
+            validate_http_url('file:///etc/passwd')
+        with self.assertRaises(HarnessError):
+            validate_http_url('http://user:pass@127.0.0.1:11434')
+
+    def test_config_masks_api_key_and_preserves_on_empty_update(self):
+        secret = 'sk-mock-secret-9876543210'
+        code, res = _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={
+                'ollama': {'base_url': self.mock.base_url, 'default_model': 'qwen2.5:1.5b'},
+                'openai_compat': {
+                    'preset': 'custom',
+                    'base_url': f'{self.mock.base_url}/v1',
+                    'default_model': 'deepseek-chat',
+                    'api_key': secret,
+                },
+            },
+        )
+        self.assertEqual(code, 200)
+        oa = res['harness']['openai_compat']
+        self.assertTrue(oa['has_api_key'])
+        self.assertEqual(oa['api_key_source'], 'config')
+        self.assertNotIn(secret, json.dumps(res))
+        self.assertIn('***', oa['api_key_preview'])
+
+        # Updating model with empty api_key keeps existing key intact
+        code2, res2 = _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={'openai_compat': {'default_model': 'deepseek-reasoner', 'api_key': ''}},
+        )
+        self.assertEqual(code2, 200)
+        self.assertTrue(res2['harness']['openai_compat']['has_api_key'])
+        self.assertEqual(res2['harness']['openai_compat']['default_model'], 'deepseek-reasoner')
+
+        # Explicit clear removes stored key
+        code3, res3 = _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={'openai_compat': {'clear_api_key': True}},
+        )
+        self.assertEqual(code3, 200)
+        # Unless host env sets a key, config source should no longer be 'config'
+        self.assertNotEqual(res3['harness']['openai_compat']['api_key_source'], 'config')
+
+    def test_ollama_end_to_end_chat_redaction_and_safe_archival(self):
+        # Point Ollama adapter to loopback mock
+        code, _ = _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={'ollama': {'base_url': self.mock.base_url, 'default_model': 'qwen2.5:1.5b'}},
+        )
+        self.assertEqual(code, 200)
+
+        # Connectivity probe filters embedding models
+        t_code, t_res = _http_json(f'{self.app_url}/api/harness/test', method='POST', payload={'provider': 'ollama'})
+        self.assertEqual(t_code, 200)
+        self.assertTrue(t_res['ok'])
+        self.assertIn('qwen2.5:1.5b', t_res['models'])
+        self.assertNotIn('bge-m3:latest', t_res['models'])
+
+        # Execute chat turn while viewing an external Antigravity session
+        r_code, r_res = _http_json(
+            f'{self.app_url}/api/chat/run',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'session_id': 'agy-ext-session',
+                'prompt': '虚构方案采样组数是多少？',
+                'agent': 'Ollama',
+                'model': 'qwen2.5:1.5b',
+                'use_memory': True,
+                'persist': True,
+            },
+        )
+        self.assertEqual(r_code, 200)
+        self.assertTrue(r_res['session_id'].startswith('wd-'))
+        self.assertEqual(r_res['token_counter']['turn_tokens'], 60)
+        self.assertTrue(r_res['token_counter']['exact'])
+        self.assertIn('[已脱敏', r_res['turn']['answer'])
+        self.assertNotIn('sk-testleak1234567890abcdef', r_res['turn']['answer'])
+
+        # External Antigravity raw file MUST remain untouched
+        ext_after = (self.data_dir / 'raw' / 'agy-ext-session.json').read_text(encoding='utf-8')
+        self.assertEqual(ext_after, self.ext_raw_before)
+
+        # Archived wd-* raw file exists, is redacted, and shows up in project detail
+        wd_raw = self.data_dir / 'raw' / f"{r_res['session_id']}.json"
+        self.assertTrue(wd_raw.is_file())
+        self.assertNotIn('sk-testleak1234567890abcdef', wd_raw.read_text(encoding='utf-8'))
+
+        p_code, p_res = _http_json(
+            f"{self.app_url}/api/projects/weavedesk?session_id={r_res['session_id']}"
+        )
+        self.assertEqual(p_code, 200)
+        self.assertEqual(len(p_res['messages']), 1)
+        self.assertIn('本地模拟回复', p_res['messages'][0]['answer'])
+
+    def test_openai_compat_execution_auth_error_and_cli_fallback_isolation(self):
+        # Attach notes/plan.md as a checked project resource
+        p_code, _ = _http_json(
+            f'{self.app_url}/api/projects/weavedesk',
+            method='PATCH',
+            payload={'resources': [{'path': 'notes/plan.md', 'label': '实验计划', 'checked': True}]},
+        )
+        self.assertEqual(p_code, 200)
+
+        # Configure OpenAI-compatible adapter with valid mock key
+        _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={
+                'openai_compat': {
+                    'preset': 'deepseek',
+                    'base_url': f'{self.mock.base_url}/v1',
+                    'default_model': 'deepseek-chat',
+                    'api_key': self.mock.expected_api_key,
+                }
+            },
+        )
+
+        t_code, t_res = _http_json(
+            f'{self.app_url}/api/harness/test',
+            method='POST',
+            payload={'provider': 'openai_compat'},
+        )
+        self.assertEqual(t_code, 200)
+        self.assertTrue(t_res['ok'])
+
+        # Run real turn via OpenAI-compatible API
+        r_code, r_res = _http_json(
+            f'{self.app_url}/api/chat/run',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'prompt': '检查我的实验计划和全局规定',
+                'agent': 'OpenAI-API',
+                'model': 'deepseek-chat',
+                'use_memory': True,
+            },
+        )
+        self.assertEqual(r_code, 200)
+        self.assertIn('规则=True', r_res['turn']['answer'])
+        self.assertIn('资料=True', r_res['turn']['answer'])
+        self.assertEqual(r_res['token_counter']['turn_tokens'], 155)
+        self.assertIn('notes/plan.md', r_res['resources_used'])
+
+        # Bad API key returns 401 and NEVER echoes the secret back
+        bad_key = 'sk-wrong-secret-0000001111'
+        _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={'openai_compat': {'api_key': bad_key}},
+        )
+        e_code, e_res = _http_json(
+            f'{self.app_url}/api/chat/run',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'prompt': '测试错误鉴权',
+                'agent': 'OpenAI-API',
+                'model': 'deepseek-chat',
+            },
+        )
+        self.assertEqual(e_code, 401)
+        self.assertEqual(e_res.get('code'), 'auth_error')
+        self.assertNotIn(bad_key, json.dumps(e_res))
+
+        # Selecting a CLI agent returns clear 400 guidance without breaking recall preview
+        c_code, c_res = _http_json(
+            f'{self.app_url}/api/chat/run',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'prompt': '测试未接 CLI',
+                'agent': 'Codex',
+                'model': 'gpt-5.4',
+            },
+        )
+        self.assertEqual(c_code, 400)
+        self.assertEqual(c_res.get('code'), 'unsupported_agent')
+
+        # Existing recall preview and home endpoints remain completely healthy
+        rec_code, rec_res = _http_json(
+            f'{self.app_url}/api/recall',
+            method='POST',
+            payload={'project_id': 'weavedesk', 'query': '采样组数', 'use_memory': True},
+        )
+        self.assertEqual(rec_code, 200)
+        self.assertIn('pinned_global_rules', rec_res)
+        h_code, h_res = _http_json(f'{self.app_url}/api/home')
+        self.assertEqual(h_code, 200)
+        self.assertIn('harness', h_res['system'])
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
