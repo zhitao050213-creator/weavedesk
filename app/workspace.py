@@ -7,12 +7,12 @@ from __future__ import annotations
 import collections
 import datetime as dt
 import json
-import math
 import os
 import re
 import sqlite3
 import sys
 import urllib.request
+from contextlib import closing
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -28,9 +28,8 @@ import decisions  # noqa: E402
 import links  # noqa: E402
 import paths  # noqa: E402
 import store  # noqa: E402
-from harness import HarnessError, HarnessManager, OPENAI_PRESETS, RunRequest  # noqa: E402
+from harness import HarnessError, HarnessManager, OPENAI_PRESETS, RunRequest, estimate_tokens  # noqa: E402
 
-CJK_RE = re.compile(r'[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef]')
 STATUS_LABELS = {
     'active': '进行中',
     'paused': '已暂停',
@@ -49,15 +48,6 @@ DELIVERABLE_STATUS_LABELS = {
     'stale': '前提已变更',
     'conflict': '冲突待裁定',
 }
-
-
-def estimate_tokens(text: str) -> int:
-    """Deterministic local token estimate (CJK ~0.72 tok/char, ASCII/other ~0.28 tok/char)."""
-    if not text:
-        return 0
-    cjk = len(CJK_RE.findall(text))
-    other = max(0, len(text) - cjk)
-    return max(1, int(round(cjk * 0.72 + other * 0.28)))
 
 
 def _safe_iso_date(ts_str: str) -> str:
@@ -1134,12 +1124,26 @@ class AppWorkspace:
                 if q_clean and is_unique_dd:
                     raw_dir = _raw_dir_for_project(proj)
                     if raw_dir.is_dir() or paths.db_path_for(raw_dir).is_file():
-                        for idx_h, hit in enumerate(store.search_index(q_clean, raw_dir, limit=18)):
+                        hits = store.search_index(q_clean, raw_dir, limit=18)
+                        tokens_by_uid = {}
+                        if hits:
+                            turn_uids = [hit['turn_uid'] for hit in hits]
+                            placeholders = ','.join('?' for _ in turn_uids)
+                            with closing(store.connect(raw_dir)) as conn:
+                                rows = conn.execute(
+                                    f'SELECT turn_uid, prompt_clean, answer_clean FROM turns '
+                                    f'WHERE turn_uid IN ({placeholders})', turn_uids,
+                                )
+                                tokens_by_uid = {
+                                    row['turn_uid']: estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
+                                    for row in rows
+                                }
+                        for idx_h, hit in enumerate(hits):
                             hit['project_id'] = proj['id']
                             hit['project_name'] = proj['name']
                             hit['date'] = _safe_iso_date(hit.get('created_at', ''))
-                            hit['est_tokens'] = estimate_tokens(hit.get('prompt_preview', '')) + max(
-                                1, int(round((hit.get('answer_chars') or 0) * 0.55))
+                            hit['est_tokens'] = tokens_by_uid.get(
+                                hit['turn_uid'], estimate_tokens(hit.get('prompt_preview', ''))
                             )
                             hit['memory_tier'] = 'hot' if idx_h < 3 else 'warm'
                             hit['memory_tier_label'] = '🔴 检索热命中' if idx_h < 3 else '🟡 检索温命中'
@@ -1249,9 +1253,9 @@ class AppWorkspace:
         current_session_id: str = '',
         use_memory: bool = True,
     ) -> dict:
-        """Compute mathematically faithful Hot/Warm/Cold stratification with explicit reasons."""
+        """Adapt the engine's selected turns to the desktop preview contract."""
         state, project = self._find_project(project_id)
-        raw_dir, conn = self._open_memory(project)
+        raw_dir = _raw_dir_for_project(project)
         q_stripped = (query or '').strip()
         active_global_rules = self._active_global_rules(state)
 
@@ -1262,8 +1266,9 @@ class AppWorkspace:
             '归档不删除任何原件：所有冷记忆均保留在 SQLite 索引中，可随时按需点击展开原文与前后时间线',
         ]
 
-        empty_payload = {
+        payload = {
             'query': q_stripped,
+            'query_tokens': estimate_tokens(q_stripped),
             'use_memory': use_memory,
             'extracted_terms': {'all_keys': [], 'specific_keys': [], 'is_recent': False},
             'budget': {'used_chars': 0, 'max_chars': cfg.CONTEXT_LIMIT, 'used_tokens': 0},
@@ -1280,406 +1285,99 @@ class AppWorkspace:
         }
 
         if not use_memory or not q_stripped or store.is_opt_out(q_stripped):
-            if conn is not None:
-                conn.close()
             if not use_memory:
-                empty_payload['cold_archive']['rules'] = ['当前已关闭「带记忆」开关，本轮跳过记忆召回（0 字注入）。']
+                payload['cold_archive']['rules'] = ['当前已关闭「带记忆」开关，本轮跳过记忆召回（0 字注入）。']
             elif store.is_opt_out(q_stripped):
-                empty_payload['cold_archive']['rules'] = ['检测到「不带记忆」指令，本轮跳过记忆召回。']
-            return empty_payload
+                payload['cold_archive']['rules'] = ['检测到「不带记忆」指令，本轮跳过记忆召回。']
+            return payload
 
         decs = self._project_decisions(project)
         pinned_decs = [d for d in decs if d.get('status') in ('active', 'pending', 'conflict')]
-        empty_payload['pinned_decisions'] = pinned_decs
+        payload['pinned_decisions'] = pinned_decs
 
-        if conn is None:
-            return empty_payload
+        if not raw_dir.is_dir() and not paths.db_path_for(raw_dir).is_file():
+            return payload
 
-        try:
-            total_normal = conn.execute("SELECT COUNT(*) FROM turns WHERE category = 'normal'").fetchone()[0]
-            rows = conn.execute(
-                "SELECT * FROM turns WHERE category = 'normal' ORDER BY ts ASC, turn_seq ASC"
-            ).fetchall()
-            current_window = store._detect_current_window(conn, current_session_id)
-        finally:
-            conn.close()
-
-        valid_rows = [
-            r
-            for r in rows
-            if (r['prompt_raw'] or '').strip() != q_stripped
-            and store.MARK not in (r['prompt_raw'] or '')
-            and store.MARK not in (r['answer_raw'] or '')
-            and (r['prompt_clean'] or r['answer_clean'])
-        ]
-        if not valid_rows:
-            empty_payload['cold_archive']['total_cold_count'] = total_normal
-            return empty_payload
-
-        is_recent = bool(store.RECENT_CUE_RE.search(q_stripped))
-        q_terms = store.extract_terms(q_stripped, drop_stop=True)
-        keys = [k for k in q_terms.keys() if len(k) >= cfg.MIN_TERM]
-        specific_keys = [k for k in keys if k not in store.WEAK_GENERIC_TERMS]
-        empty_payload['extracted_terms'] = {
-            'all_keys': keys[:20],
-            'specific_keys': specific_keys[:16],
-            'is_recent': is_recent,
+        trace = store.explain_recall(q_stripped, raw_dir, current_session_id)
+        payload['extracted_terms'] = {
+            'all_keys': trace.keys[:20],
+            'specific_keys': trace.specific_keys[:16],
+            'is_recent': bool(store.RECENT_CUE_RE.search(q_stripped)),
         }
-
-        documents = [store._document(r) for r in valid_rows]
-        df = collections.Counter()
-        for terms, _ in documents:
-            df.update(terms.keys())
-        n_docs = len(valid_rows)
-        avg_len = sum(length for _, length in documents) / max(1, n_docs)
-        idf_floor = cfg.IDF_FLOOR if n_docs < cfg.SMALL_CORPUS else 0.0
-        idf = {t: max(idf_floor, store._idf(n_docs, c)) for t, c in df.items()}
-
-        norm_q = store.normalize_text(q_stripped)
-        turn_scores = []
-        turn_hit_keys = []
-        turn_specific_hits = []
-        turn_flags = []
-
-        for r, (tc, doc_len) in zip(valid_rows, documents):
-            matched = [k for k in keys if k in tc]
-            if not matched:
-                turn_scores.append(0.0)
-                turn_hit_keys.append([])
-                turn_specific_hits.append([])
-                turn_flags.append({})
-                continue
-            matched_specific = [k for k in matched if k not in store.WEAK_GENERIC_TERMS]
-            score = 0.0
-            for k in matched:
-                tf = min(cfg.TF_CAP, tc[k])
-                denom = tf + cfg.K1 * (cfg.LENGTH_BASE + cfg.LENGTH_WEIGHT * (doc_len / avg_len))
-                weight = idf.get(k, 1.0) * (cfg.SPECIFIC_WEIGHT if k not in store.WEAK_GENERIC_TERMS else cfg.GENERIC_WEIGHT)
-                score += weight * (tf * cfg.TF_SCALE) / denom
-            clue_hits = 0
-            if r['clue']:
-                clue_terms = store.extract_terms(r['clue'], drop_stop=True)
-                clue_hits = sum(1 for k in matched if k in clue_terms)
-                if clue_hits:
-                    score += cfg.CLUE_BONUS * clue_hits
-            phrase_hit = False
-            if len(norm_q) >= cfg.PHRASE_MIN and norm_q in store.normalize_text((r['prompt_clean'] or '') + ' ' + (r['answer_clean'] or '')):
-                score += cfg.PHRASE_BONUS
-                phrase_hit = True
-            same_window = bool(current_window and r['window_tag'] == current_window)
-            if same_window:
-                score *= cfg.WINDOW_WEIGHT
-
-            filtered_reason = ''
-            min_specific_needed = 1 if specific_keys else 0
-            if len(matched_specific) < min_specific_needed:
-                score = 0.0
-                filtered_reason = '仅命中宽泛词，未命中核心实义词'
-            elif (
-                len(specific_keys) >= cfg.MULTI_KEY_MIN
-                and len(matched_specific) == 1
-                and not any(len(k) >= cfg.LONG_KEY for k in matched_specific)
-                and idf.get(matched_specific[0], 0.0) < cfg.SINGLE_IDF_MIN
-            ):
-                score = 0.0
-                filtered_reason = f'仅命中单个低区分度词「{matched_specific[0]}」（IDF < {cfg.SINGLE_IDF_MIN}）'
-
-            turn_scores.append(score)
-            turn_hit_keys.append(matched)
-            turn_specific_hits.append(matched_specific)
-            turn_flags.append(
-                {
-                    'clue_hits': clue_hits,
-                    'phrase_hit': phrase_hit,
-                    'same_window': same_window,
-                    'filtered_reason': filtered_reason,
-                }
-            )
-
-        hot_items = []
-        warm_items = []
-        cold_samples = []
-        used_uids = set()
-        used_chars = 0
-
-        def add_hot(row: sqlite3.Row, score: float, hits: list[str], reason: str, demote_rule: str):
-            nonlocal used_chars
+        selected = set()
+        context = []
+        for row, origin, (title, parts), size, view in trace.selected:
             uid = row['turn_uid']
-            if uid in used_uids:
-                return False
-            is_primary = len(hot_items) == 0
-            a_cap = cfg.PRIMARY_ANSWER if is_primary else cfg.HOT_ANSWER
-            excerpt = store._best_excerpt(row['answer_clean'] or '', keys, max_len=a_cap)
-            size = len(row['prompt_clean'][:cfg.PRIMARY_PROMPT if is_primary else cfg.HOT_PROMPT]) + len(excerpt)
-            if hot_items and used_chars + size > cfg.CONTEXT_LIMIT:
-                return False
-            used_uids.add(uid)
-            used_chars += size
-            idx_zh = ['一', '二', '三'][len(hot_items)] if len(hot_items) < 3 else str(len(hot_items) + 1)
-            hot_items.append(
-                {
-                    'slot_label': f'热记忆{idx_zh}',
-                    'tier': 'hot',
-                    'turn_uid': uid,
-                    'session_id': row['session_id'],
-                    'created_at': (row['created_at'] or '')[:19],
-                    'source': row['source'] or 'Unknown',
-                    'window_tag': row['window_tag'] or '通用',
-                    'prompt_preview': (row['prompt_clean'] or '').strip().replace('\n', ' ')[:140],
-                    'context_preview': excerpt[:360],
-                    'answer_chars': len(row['answer_clean'] or ''),
-                    'score': round(score, 2),
-                    'matched_terms': hits[:6],
-                    'char_budget': f'≤ {a_cap} 字上下文',
-                    'used_chars': size,
-                    'reason': reason,
-                    'demote_rule': demote_rule,
-                }
+            selected.add(uid)
+            hot = origin == '热'
+            tier = 'hot' if hot else 'warm'
+            items = payload[tier]
+            index = len(items)
+            ordinal = '一二三四'[index] if index < 4 else str(index + 1)
+            _, score, matched = trace.scores.get(uid, (row, 0, []))
+            context.append(title)
+            context.extend(text for pair in parts for text in pair)
+            label = '热' if hot else '温'
+            reason = '同窗或最近对话续接' if uid == trace.recent_uid else origin
+            if matched:
+                reason += f' · 命中词：{"、".join(matched[:6])}'
+            if view:
+                reason += f' · {view}'
+            item = {
+                'slot_label': f'{label}记忆{ordinal}',
+                'tier': tier,
+                'turn_uid': uid,
+                'session_id': row['session_id'],
+                'created_at': (row['created_at'] or '')[:19],
+                'source': row['source'] or 'Unknown',
+                'window_tag': row['window_tag'] or '通用',
+                'prompt_preview': (row['prompt_clean'] or '').strip().replace('\n', ' ')[:140 if hot else 120],
+                'answer_chars': len(row['answer_clean'] or ''),
+                'score': round(score, 2),
+                'matched_terms': matched[:6],
+                'used_chars': size,
+                'reason': reason,
+            }
+            excerpt = '\n'.join(
+                value for key, value in parts
+                if key.startswith(('AI 回复', '温记忆', '索引', '派生摘要')) or key.endswith('摘录')
             )
-            return True
+            if hot:
+                cap = cfg.PRIMARY_ANSWER if not index else cfg.HOT_ANSWER
+                item.update(
+                    context_preview=excerpt[:360],
+                    char_budget=view or f'≤ {cap} 字上下文',
+                    demote_rule=f'未进入前 {cfg.HOT_PERIODS} 个热时期时，可能以温记忆补位',
+                )
+            else:
+                item.update(
+                    summary_preview=excerpt,
+                    char_budget=view or f'≤ {cfg.WARM_SUMMARY} 字精简摘要',
+                    demote_type=origin if origin != '温' else '温记忆摘要',
+                    archive_rule='超出本轮召回名额或字符预算时归档',
+                )
+            items.append(item)
 
-        def add_warm(row: sqlite3.Row, score: float, hits: list[str], demote_type: str, reason: str):
-            nonlocal used_chars
+        payload['budget'].update(used_chars=trace.used_chars, used_tokens=estimate_tokens(''.join(context)))
+        cold = payload['cold_archive']
+        cold['total_cold_count'] = max(0, trace.total - len(selected))
+        cold['scanned_candidates'] = sum(score > 0 for _, score, _ in trace.scores.values())
+        for row, score, _ in sorted(trace.scores.values(), key=lambda hit: -hit[1]):
             uid = row['turn_uid']
-            if uid in used_uids:
-                return False
-            summary = (row['summary'] or store._best_excerpt(row['answer_clean'] or '', keys, max_len=cfg.WARM_SUMMARY))[:cfg.WARM_SUMMARY]
-            size = len((row['prompt_clean'] or '')[:cfg.WARM_PROMPT]) + len(summary)
-            if hot_items and used_chars + size > cfg.CONTEXT_LIMIT:
-                return False
-            used_uids.add(uid)
-            used_chars += size
-            idx_zh = ['一', '二', '三', '四'][len(warm_items)] if len(warm_items) < 4 else str(len(warm_items) + 1)
-            warm_items.append(
-                {
-                    'slot_label': f'温记忆{idx_zh}',
-                    'tier': 'warm',
-                    'turn_uid': uid,
-                    'session_id': row['session_id'],
-                    'created_at': (row['created_at'] or '')[:19],
-                    'source': row['source'] or 'Unknown',
-                    'window_tag': row['window_tag'] or '通用',
-                    'prompt_preview': (row['prompt_clean'] or '').strip().replace('\n', ' ')[:120],
-                    'summary_preview': summary,
-                    'answer_chars': len(row['answer_clean'] or ''),
-                    'score': round(score, 2),
-                    'matched_terms': hits[:6],
-                    'char_budget': f'≤ {cfg.WARM_SUMMARY} 字精简摘要',
-                    'used_chars': size,
-                    'demote_type': demote_type,
-                    'reason': reason,
-                    'archive_rule': f'若后续主题切换导致得分跌破 {cfg.WARM_MIN}，或被更相关时期挤出前 3 条温位，则自动归档至冷层',
-                }
-            )
-            return True
-
-        # 1. Recent continuation cue
-        if is_recent:
-            recent_sorted = sorted(valid_rows, key=lambda r: (r['ts'], r['turn_seq']), reverse=True)
-            chosen = None
-            if current_window:
-                chosen = next((r for r in recent_sorted if r['window_tag'] == current_window and r['answer_clean']), None)
-            if chosen is None:
-                chosen = next((r for r in recent_sorted if r['answer_clean']), None)
-            if chosen is not None:
-                add_hot(
-                    chosen,
-                    score=cfg.HOT_MIN,
-                    hits=['时间续接'],
-                    reason='命中「刚才/之前/继续」等续接线索，优先保留最近一轮同窗完整上下文',
-                    demote_rule='新问题切到其他主题且不再带续接词时，自动降级为温摘要或归档冷层',
-                )
-
-        # 2. Period stratification (exact match to store._score_and_stratify)
-        period_turns = collections.defaultdict(list)
-        for idx, r in enumerate(valid_rows):
-            period_turns[r['period_id']].append(idx)
-
-        hot_periods = []
-        warm_periods = []
-        cold_period_candidates = []
-
-        for pid, idxs in period_turns.items():
-            pos_idxs = [i for i in idxs if turn_scores[i] > 0]
-            if not pos_idxs:
+            if uid in selected:
                 continue
-            best_i = max(pos_idxs, key=lambda i: turn_scores[i])
-            best_score = turn_scores[best_i]
-            p_len = max(1, len(idxs))
-            p_score = sum(turn_scores[i] for i in pos_idxs) / math.sqrt(p_len)
-            union_specific = []
-            for i in pos_idxs:
-                for k in turn_specific_hits[i]:
-                    if k not in union_specific:
-                        union_specific.append(k)
-
-            if best_score < cfg.WARM_MIN:
-                cold_period_candidates.append(
-                    (
-                        best_score,
-                        best_i,
-                        f'得分 {best_score:.2f} < 温记忆阈值 {cfg.WARM_MIN}，未达注入门槛，自动归档冷层',
-                    )
-                )
-                continue
-
-            hot_reasons = []
-            if best_score >= cfg.HOT_MIN:
-                hot_reasons.append(f'得分 {best_score:.2f} ≥ 热阈值 {cfg.HOT_MIN}')
-            if len(union_specific) >= cfg.HOT_HITS:
-                hot_reasons.append(f'同周期命中 {len(union_specific)} 个实义词（{"、".join(union_specific[:4])}）')
-            if len(specific_keys) == 1 and len(union_specific) == 1 and best_score >= cfg.SINGLE_HOT_MIN:
-                hot_reasons.append(f'单核心词精确命中且得分 {best_score:.2f} ≥ {cfg.SINGLE_HOT_MIN}')
-
-            entry = (p_score, best_score, pid, pos_idxs, union_specific, hot_reasons)
-            if hot_reasons:
-                hot_periods.append(entry)
-            else:
-                warm_periods.append(entry)
-
-        hot_periods.sort(key=lambda x: (x[0], x[1]), reverse=True)
-        warm_periods.sort(key=lambda x: (x[0], x[1]), reverse=True)
-
-        # Pick up to 2 hot memories (matching sketch: 热记忆一 / 热记忆二)
-        for rank_idx, (_, best_score, pid, pos_idxs, union_specific, hot_reasons) in enumerate(hot_periods[: cfg.HOT_PERIODS]):
-            ranked_turns = sorted(pos_idxs, key=lambda i: turn_scores[i], reverse=True)
-            top_i = ranked_turns[0]
-            flags = turn_flags[top_i]
-            extra = []
-            if flags.get('phrase_hit'):
-                extra.append('命中原短语加分')
-            if flags.get('clue_hits'):
-                extra.append('命中检索线索')
-            if flags.get('same_window'):
-                extra.append('同分窗加权 ×1.12')
-            full_reason = '；'.join(hot_reasons + extra) + f'；排在第 {rank_idx + 1} 活跃时期，保留上下文'
-            added = add_hot(
-                valid_rows[top_i],
-                score=turn_scores[top_i],
-                hits=turn_specific_hits[top_i] or turn_hit_keys[top_i],
-                reason=full_reason,
-                demote_rule=f'若新问题得分回落到 {cfg.WARM_MIN}~{cfg.HOT_MIN} 或被更热的前 {cfg.HOT_PERIODS} 时期挤出，将降级为温摘要',
-            )
-            if not added and valid_rows[top_i]['turn_uid'] not in used_uids:
-                cold_period_candidates.append(
-                    (
-                        turn_scores[top_i],
-                        top_i,
-                        f'虽达热分（{turn_scores[top_i]:.2f}），但加入后超出本轮 {cfg.CONTEXT_LIMIT} 字总预算，暂归冷层',
-                    )
-                )
-            if len(hot_items) == 1 and len(ranked_turns) > 1 and turn_scores[ranked_turns[1]] >= cfg.SECOND_HOT_MIN:
-                sec_i = ranked_turns[1]
-                add_hot(
-                    valid_rows[sec_i],
-                    score=turn_scores[sec_i],
-                    hits=turn_specific_hits[sec_i] or turn_hit_keys[sec_i],
-                    reason=f'与热记忆一同属高相关时期，且次高轮得分 {turn_scores[sec_i]:.2f} ≥ {cfg.SECOND_HOT_MIN}',
-                    demote_rule='下一轮若不再连续讨论该时期，自动降级为温摘要',
-                )
-            if len(hot_items) >= 2:
+            cold['samples'].append({
+                'turn_uid': uid,
+                'created_at': (row['created_at'] or '')[:19],
+                'source': row['source'] or 'Unknown',
+                'window_tag': row['window_tag'] or '通用',
+                'prompt_preview': (row['prompt_clean'] or '').strip().replace('\n', ' ')[:95],
+                'score': round(score, 2),
+                'reason': trace.rejected.get(uid, '未入选本轮召回'),
+            })
+            if len(cold['samples']) >= 4:
                 break
-
-        # Pick up to 3 warm memories (matching sketch: 温记忆一 / 温记忆二 / 温记忆三)
-        # First: demoted overflow hot periods (名额挤出降级), then genuine warm periods (相关性降级)
-        overflow_hot = hot_periods[cfg.HOT_PERIODS :]
-        warm_candidates_ordered = [
-            ('名额挤出降级', item) for item in overflow_hot
-        ] + [
-            ('相关性降级', item) for item in warm_periods
-        ]
-
-        for demote_type, (_, best_score, pid, pos_idxs, union_specific, hot_reasons) in warm_candidates_ordered:
-            best_i = max(pos_idxs, key=lambda i: turn_scores[i])
-            if valid_rows[best_i]['turn_uid'] in used_uids:
-                continue
-            if len(warm_items) >= 3:
-                cold_period_candidates.append(
-                    (
-                        best_score,
-                        best_i,
-                        f'得分 {best_score:.2f} 达温门槛，但已超出本轮 3 条温记忆名额上限，归档至冷层待查',
-                    )
-                )
-                continue
-            if demote_type == '名额挤出降级':
-                reason = f'虽达热记忆分数（{best_score:.2f}），但排在前 {cfg.HOT_PERIODS} 个最热时期之后；为省 Token 降级为 ≤{cfg.WARM_SUMMARY} 字精简摘要'
-            else:
-                hits_txt = '、'.join((turn_specific_hits[best_i] or turn_hit_keys[best_i])[:4]) or '次要词'
-                reason = f'得分 {best_score:.2f} 介于温({cfg.WARM_MIN})~热({cfg.HOT_MIN})之间（命中：{hits_txt}），仅需摘要提示，降级为温记忆'
-            added = add_warm(
-                valid_rows[best_i],
-                score=best_score,
-                hits=turn_specific_hits[best_i] or turn_hit_keys[best_i],
-                demote_type=demote_type,
-                reason=reason,
-            )
-            if not added:
-                cold_period_candidates.append(
-                    (
-                        best_score,
-                        best_i,
-                        f'加入后超出本轮 {cfg.CONTEXT_LIMIT} 字上下文预算，自动归档至冷层',
-                    )
-                )
-
-        # Cold archive samples (top 4 most informative cold candidates)
-        cold_period_candidates.sort(key=lambda x: x[0], reverse=True)
-        seen_cold = set(used_uids)
-        for score, idx, reason in cold_period_candidates:
-            r = valid_rows[idx]
-            if r['turn_uid'] in seen_cold:
-                continue
-            seen_cold.add(r['turn_uid'])
-            cold_samples.append(
-                {
-                    'turn_uid': r['turn_uid'],
-                    'created_at': (r['created_at'] or '')[:19],
-                    'source': r['source'] or 'Unknown',
-                    'window_tag': r['window_tag'] or '通用',
-                    'prompt_preview': (r['prompt_clean'] or '').strip().replace('\n', ' ')[:95],
-                    'score': round(score, 2),
-                    'reason': reason,
-                }
-            )
-            if len(cold_samples) >= 4:
-                break
-
-        # If query had few partial matches, show filtered low-specificity examples as cold archive proof
-        if len(cold_samples) < 3:
-            for idx, flags in enumerate(turn_flags):
-                if flags.get('filtered_reason') and valid_rows[idx]['turn_uid'] not in seen_cold:
-                    r = valid_rows[idx]
-                    seen_cold.add(r['turn_uid'])
-                    cold_samples.append(
-                        {
-                            'turn_uid': r['turn_uid'],
-                            'created_at': (r['created_at'] or '')[:19],
-                            'source': r['source'] or 'Unknown',
-                            'window_tag': r['window_tag'] or '通用',
-                            'prompt_preview': (r['prompt_clean'] or '').strip().replace('\n', ' ')[:95],
-                            'score': 0.0,
-                            'reason': flags['filtered_reason'] + ' → 归档冷层',
-                        }
-                    )
-                    if len(cold_samples) >= 4:
-                        break
-
-        injected_count = len(hot_items) + len(warm_items)
-        empty_payload['budget'] = {
-            'used_chars': used_chars,
-            'max_chars': cfg.CONTEXT_LIMIT,
-            'used_tokens': estimate_tokens('x' * used_chars) if used_chars else 0,
-        }
-        empty_payload['hot'] = hot_items
-        empty_payload['warm'] = warm_items
-        empty_payload['cold_archive'] = {
-            'total_cold_count': max(0, total_normal - injected_count),
-            'scanned_candidates': sum(1 for s in turn_scores if s > 0),
-            'rules': base_rules,
-            'samples': cold_samples,
-        }
-        return empty_payload
+        return payload
 
     def get_project_detail(
         self,
@@ -1790,10 +1488,13 @@ class AppWorkspace:
                             }
                         )
 
-                all_len = conn.execute(
-                    "SELECT SUM(LENGTH(prompt_clean) + LENGTH(answer_clean)) FROM turns WHERE category = 'normal'"
-                ).fetchone()[0] or 0
-                project_total_tokens = int(round(all_len * 0.55))
+                project_rows = conn.execute(
+                    "SELECT prompt_clean, answer_clean FROM turns WHERE category = 'normal'"
+                )
+                project_total_tokens = sum(
+                    estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
+                    for row in project_rows
+                )
             finally:
                 conn.close()
 

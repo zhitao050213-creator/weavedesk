@@ -8,6 +8,8 @@ import math
 import re
 import sqlite3
 import sys
+from contextlib import closing
+from dataclasses import dataclass, field
 from pathlib import Path
 
 _DIR = str(Path(__file__).resolve().parent)
@@ -853,7 +855,7 @@ def _document(row):
 
 def _score_and_stratify(
     valid_rows, documents, *, q_stripped, current_window, keys, specific_keys,
-    avg_len, idf, period_sizes, picks, try_add, defer=False,
+    avg_len, idf, period_sizes, picks, try_add, defer=False, trace=None,
 ):
     """FTS uses corpus statistics and full period sizes, fallback uses eligible rows."""
     norm_q = normalize_text(q_stripped)
@@ -896,6 +898,11 @@ def _score_and_stratify(
         turn_scores.append(score)
         turn_hit_keys.append(set(matched))
 
+    if trace is not None:
+        for row, score, matched in zip(valid_rows, turn_scores, turn_hit_keys):
+            if matched and not is_opt_out(row['prompt_raw']):
+                trace.scores[row['turn_uid']] = (row, score, sorted(matched))
+
     period_turns = collections.defaultdict(list)
     for idx, r in enumerate(valid_rows):
         period_turns[r['period_id']].append(idx)
@@ -912,6 +919,9 @@ def _score_and_stratify(
         union_hits = set().union(*(turn_hit_keys[i] for i in pos_idxs))
         specific_hits = [k for k in union_hits if k not in WEAK_GENERIC_TERMS]
         if best_turn_score < cfg.WARM_MIN:
+            if trace is not None:
+                for i in pos_idxs:
+                    trace.rejected[valid_rows[i]['turn_uid']] = f'时期最高分低于温记忆阈值 {cfg.WARM_MIN}'
             continue
         is_hot = (
             best_turn_score >= cfg.HOT_MIN
@@ -964,6 +974,17 @@ def _score_and_stratify(
     return picks
 
 
+def _query_terms(q_stripped, trace):
+    is_recent = bool(RECENT_CUE_RE.search(q_stripped))
+    q_terms = extract_terms(q_stripped, drop_stop=True)
+    keys = [k for k in q_terms.keys() if len(k) >= cfg.MIN_TERM]
+    specific_keys = [k for k in keys if k not in WEAK_GENERIC_TERMS]
+    if trace is not None:
+        trace.keys = keys
+        trace.specific_keys = specific_keys
+    return is_recent, keys, specific_keys
+
+
 def _query_memory_fts5(
     conn: sqlite3.Connection,
     q_stripped: str,
@@ -972,16 +993,14 @@ def _query_memory_fts5(
     max_chars: int,
     picks: list,
     coarse_limit: int = cfg.COARSE_LIMIT,
+    trace=None,
 ) -> list:
     """Two-stage FTS5 funnel:
     Stage 1: SQLite FTS5 bm25() coarse retrieval + fts5vocab exact global DF + sibling period completion.
     Stage 2: Exact V0.4 fine scoring, period Hot/Warm/Cold stratification, and shared character budget.
     """
     current_window = _detect_current_window(conn, current_session_id)
-    is_recent = bool(RECENT_CUE_RE.search(q_stripped))
-    q_terms = extract_terms(q_stripped, drop_stop=True)
-    keys = [k for k in q_terms.keys() if len(k) >= cfg.MIN_TERM]
-    specific_keys = [k for k in keys if k not in WEAK_GENERIC_TERMS]
+    is_recent, keys, specific_keys = _query_terms(q_stripped, trace)
 
     prev_cache = {}
 
@@ -1020,6 +1039,8 @@ def _query_memory_fts5(
                     break
         if chosen is not None:
             try_add(chosen, '热', keys)
+            if trace is not None:
+                trace.recent_uid = chosen['turn_uid']
 
     if not keys or not specific_keys:
         return picks
@@ -1099,8 +1120,28 @@ def _query_memory_fts5(
         valid_rows, map(_document, valid_rows),
         q_stripped=q_stripped, current_window=current_window, keys=keys,
         specific_keys=specific_keys, avg_len=avg_len, idf=idf,
-        period_sizes=period_sizes, picks=picks, try_add=try_add, defer=max_chars is None,
+        period_sizes=period_sizes, picks=picks, try_add=try_add, defer=max_chars is None, trace=trace,
     )
+
+
+@dataclass
+class RecallTrace:
+    """Optional per-query diagnostics. Only final selections count against the budget."""
+    selected: list = field(default_factory=list)
+    scores: dict = field(default_factory=dict)
+    rejected: dict = field(default_factory=dict)
+    used_chars: int = 0
+    total: int = 0
+    recent_uid: str = ''
+    keys: list = field(default_factory=list)
+    specific_keys: list = field(default_factory=list)
+
+
+def explain_recall(q, raw_dir, current_session_id=''):
+    trace = RecallTrace()
+    # A desktop project may contain only an index. Never sync against missing raw files.
+    _query_memory(q, raw_dir, current_session_id, False, cfg.CONTEXT_LIMIT, None, trace)
+    return trace
 
 
 def query_memory(
@@ -1112,11 +1153,19 @@ def query_memory(
     *, dynamic=None,
 ) -> list:
     """Query SQLite turns with top-pinned decisions, FTS5 two-stage funnel, and Hot/Warm/Cold stratification."""
+    return _query_memory(q, raw_dir, current_session_id, include_non_normal, max_chars, dynamic)
+
+
+def _query_memory(q, raw_dir, current_session_id, include_non_normal, max_chars, dynamic, trace=None):
     q_stripped = (q or '').strip()
     if not q_stripped or is_opt_out(q_stripped) or is_internal_payload(q_stripped) or MARK in q_stripped:
         return []
 
-    sync_index(raw_dir)
+    if trace is None or raw_dir.is_dir():
+        sync_index(raw_dir)
+    if trace is not None:
+        with closing(connect(raw_dir)) as db:
+            trace.total = db.execute("SELECT COUNT(*) FROM turns WHERE category='normal'").fetchone()[0]
 
     import decisions
     pinned = decisions.relevant_decisions(raw_dir, q_stripped)
@@ -1128,7 +1177,7 @@ def query_memory(
     if defer and max_chars <= 0:
         return pinned
     hits = _lexical(q_stripped, raw_dir, current_session_id, include_non_normal,
-                    None if defer else max_chars)
+                    None if defer else max_chars, trace)
     if include_non_normal:
         return pinned + [entry for _, _, entry in hits]
     hits = [hit for hit in hits if not is_opt_out(hit[0]['prompt_raw'])]
@@ -1140,8 +1189,18 @@ def query_memory(
         if defer:
             import scheduler
             plan = scheduler.plan_context(conn, candidates, query, max_chars)
+            if trace is not None:
+                trace.used_chars = plan.used_chars
+                by_uid = {row['turn_uid']: (row, level) for row, level, _ in candidates}
+                trace.rejected.update(plan.reasons)
+                for entry in plan.entries:
+                    # Dynamic views end with the original turn locator.
+                    uid = entry[1][-1][1]
+                    row, level = by_uid[uid]
+                    size = len(json.dumps(entry, ensure_ascii=False)) + 2
+                    trace.selected.append((row, level, entry, size, trace.rejected.pop(uid)))
             return pinned + plan.entries
-        return pinned + _expand(conn, query, hits, max_chars, candidates)
+        return pinned + _expand(conn, query, hits, max_chars, candidates, trace)
     finally:
         conn.close()
 
@@ -1186,7 +1245,7 @@ def _collect_candidates(conn, query, hits):
     return [entries[uid] for uid in order]
 
 
-def _expand(conn, query, hits, budget, candidates):
+def _expand(conn, query, hits, budget, candidates, trace=None):
     result = []
     for row, level, entry in candidates:
         uid = row['turn_uid']
@@ -1199,7 +1258,10 @@ def _expand(conn, query, hits, budget, candidates):
             title, parts = entry
         size = len(title) + sum(len(a) + len(b) for a, b in parts)
         if size > budget and (result or not hits or uid != hits[0][0]['turn_uid']):
+            if trace is not None:
+                trace.rejected[uid] = '剩余字符预算不足'
             continue
+        before = budget
         budget -= size
         for path in associations.files(conn, uid)[:cfg.EDGE_LIMIT]:
             field = ['改动文件', redact(path)]
@@ -1207,10 +1269,13 @@ def _expand(conn, query, hits, budget, candidates):
                 parts.append(field)
                 budget -= sum(map(len, field))
         result.append((title, parts))
+        if trace is not None:
+            trace.used_chars += before - budget
+            trace.selected.append((row, level, (title, parts), before - budget, ''))
     return result
 
 
-def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_chars):
+def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_chars, trace=None):
     picks = []
     conn = connect(raw_dir)
     try:
@@ -1221,7 +1286,7 @@ def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_ch
                 raw_dir,
                 current_session_id=current_session_id,
                 max_chars=max_chars,
-                picks=picks,
+                picks=picks, trace=trace,
             )
 
         where = '' if include_non_normal else "WHERE category = 'normal'"
@@ -1247,10 +1312,7 @@ def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_ch
     if not valid_rows:
         return picks
 
-    is_recent = bool(RECENT_CUE_RE.search(q_stripped))
-    q_terms = extract_terms(q_stripped, drop_stop=True)
-    keys = [k for k in q_terms.keys() if len(k) >= cfg.MIN_TERM]
-    specific_keys = [k for k in keys if k not in WEAK_GENERIC_TERMS]
+    is_recent, keys, specific_keys = _query_terms(q_stripped, trace)
 
     def previous(row):
         return by_uid.get(row['prev_turn_uid']) if row['prev_turn_uid'] else None
@@ -1272,6 +1334,8 @@ def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_ch
                     break
         if chosen is not None:
             try_add(chosen, '热', keys)
+            if trace is not None:
+                trace.recent_uid = chosen['turn_uid']
 
     if not keys or not specific_keys:
         return picks
@@ -1290,7 +1354,7 @@ def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_ch
         valid_rows, documents,
         q_stripped=q_stripped, current_window=current_window, keys=keys,
         specific_keys=specific_keys, avg_len=avg_len, idf=idf,
-        period_sizes={}, picks=picks, try_add=try_add, defer=max_chars is None,
+        period_sizes={}, picks=picks, try_add=try_add, defer=max_chars is None, trace=trace,
     )
 
 

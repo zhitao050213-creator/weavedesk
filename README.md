@@ -24,13 +24,17 @@
 
 | 目录 | 职责说明 |
 |---|---|
-| `app/` | 类 NotebookLM 的三栏桌面/前端图形界面（资料栏、对话与切换栏、工作台栏） |
-| `harness/` | 多 Agent 与 Harness 适配调度层：把“派任务、切工具、收结果”翻译成各家 AI 客户端/模型的统一接口 |
-| `memory/` | 本地长期记忆与正式决定账本引擎（[V0.5 macOS 已验证预览版](memory/README.md)，含撤回与依赖提醒；Windows 待真机验证） |
+| `app/` | 三栏工作台，提供主子项目、全局规定、可编辑立项草稿、资料原地阅读、召回预览和真实执行。见 [工作台说明](app/README.md) |
+| `harness/` | 统一接入 Ollama、OpenAI 兼容 API 和本地 Agent CLI。见 [Harness 说明](harness/README.md) |
+| `memory/` | 本地长时记忆、动态召回实验和正式决定账本。见 [记忆模块及平台验收说明](memory/README.md) |
 | `tests/` | 自动化回归测试与验收门禁（验证跨端交接、防旧决定误用、防隐私泄露等） |
+
+## 启动与验证
+
+从仓库根目录运行 `python3 app/server.py`，打开 [本地工作台](http://127.0.0.1:8787)。用 `python3 -B -X utf8 -m unittest discover -s tests` 验证工作台 API 和 Harness，用 `python3 -B tests/test_memory.py` 验证记忆引擎。
 
 ## 分支约定
 
 - `main`：稳定主线，始终保持完整可运行的 WeaveDesk 结构。
 - `feat/memory`：记忆模块开发分支（V0.5 已完成 macOS 回归与双端真实 CLI 验证，已合入 `main`；后续记忆升级继续在此分支迭代）。
-- 后续界面（`feat/ui-*`）与多 Harness 调度（`feat/harness-*`）均从 `main` 拉取独立开发分支，测试通过后合回 `main`。
+- 界面（`feat/ui-*`）与多 Harness 调度（`feat/harness-*`）从 `main` 拉取独立开发分支，测试通过后合回 `main`。

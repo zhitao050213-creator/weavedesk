@@ -439,7 +439,7 @@ function closeTopModal() {
     closeModal(top.id, true);
     return true;
   }
-  const visible = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden), .drawer-backdrop:not(.hidden)'));
+  const visible = Array.from(document.querySelectorAll('.modal-backdrop:not(.hidden)'));
   if (visible.length) {
     visible[visible.length - 1].classList.add('hidden');
     return true;
@@ -639,12 +639,12 @@ function renderHome(data) {
   $('home-kpi-strip').innerHTML = `
     <div class="kpi-card">
       <div class="kpi-label">项目总览</div>
-      <div class="kpi-value">${ov.active_projects ?? 0} <span style="font-size:12px;font-weight:600;color:var(--text-muted);">主 · ${ov.total_subprojects ?? 0} 子</span></div>
+      <div class="kpi-value">${ov.active_projects ?? 0} <span class="kpi-value-unit">主 · ${ov.total_subprojects ?? 0} 子</span></div>
       <div class="kpi-sub">${ov.attention_projects ? `⚠️ ${ov.attention_projects} 项待裁定` : '主/子项目分工清晰'}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">长期记忆资产</div>
-      <div class="kpi-value">${fmtNum(ov.total_turns ?? 0)} <span style="font-size:12px;font-weight:600;color:var(--text-muted);">轮</span></div>
+      <div class="kpi-value">${fmtNum(ov.total_turns ?? 0)} <span class="kpi-value-unit">轮</span></div>
       <div class="kpi-sub">⭐ ${ov.total_decisions ?? 0} 决策 · 📦 ${ov.total_deliverables ?? 0} 交付</div>
     </div>
     <div class="kpi-card">
@@ -652,9 +652,9 @@ function renderHome(data) {
       <div class="kpi-value">${fmtNum(calTotal)}</div>
       <div class="kpi-sub">${data.calendar?.peak_day ? `峰值 ${data.calendar.peak_day.date.slice(5)} · ${fmtNum(data.calendar.peak_day.tokens)}` : '按日热力图实时聚合'}</div>
     </div>
-    <div class="kpi-card" style="cursor:pointer;" id="kpi-sync-card">
+    <div class="kpi-card kpi-card-clickable" id="kpi-sync-card">
       <div class="kpi-label">多 Agent 与跨端</div>
-      <div class="kpi-value">${readyAgentsCnt} <span style="font-size:12px;font-weight:600;color:var(--text-muted);">/ ${totalAgentsCnt} 在线</span></div>
+      <div class="kpi-value">${readyAgentsCnt} <span class="kpi-value-unit">/ ${totalAgentsCnt} 在线</span></div>
       <div class="kpi-sub">${escapeHtml(syncText)} · 详情</div>
     </div>
   `;
@@ -703,7 +703,7 @@ function renderHome(data) {
                   </button>`
                     )
                     .join('')
-                : `<span style="font-size:11px;color:var(--text-muted);">暂无子项目，点击右上「＋ 子项目」拆分模块</span>`
+                : `<span class="subprojects-empty">暂无子项目，点击右上「＋ 子项目」拆分模块</span>`
             }
           </div>
         </div>`;
@@ -983,7 +983,7 @@ function renderSettingsInfo(sys) {
           <span>${a.ready ? '✅ ' : '⚪ '}${escapeHtml(a.detail)}</span>
         </div>
         <div class="agent-models-row">
-          <span style="font-size:10.5px;color:var(--text-muted);">可选模型：</span>
+          <span class="model-select-caption">可选模型：</span>
           ${(a.models || []).map((m) => `<span class="model-tag">${escapeHtml(m)}</span>`).join('')}
           <button class="chip-btn btn-add-agent-model" data-agent="${escapeHtml(a.id)}">＋ 自定义</button>
         </div>
@@ -1444,7 +1444,7 @@ function renderRecallPanel(recall, opts = {}) {
     state.projectData.recall = recall;
     updateProjectCollapseHints(state.projectData);
   }
-  const b = recall.budget || { used_chars: 0, max_chars: 4500, used_tokens: 0 };
+  const b = recall.budget;
   const terms = (recall.extracted_terms?.specific_keys || []).slice(0, 6).join('、') || '无核心实义词';
   $('recall-meta-line').textContent = `预算 ${b.used_chars}/${b.max_chars} 字（约 ${fmtNum(b.used_tokens)} tok）· 提取词：${terms}`;
 
@@ -1618,8 +1618,8 @@ function renderRecallPanel(recall, opts = {}) {
       <span>❄️ 冷记忆归档（不自动注入，按需回读）</span>
       <span>本轮归档 ${cold.total_cold_count} 轮</span>
     </div>
-    <div class="recall-card tier-cold" style="cursor: default;">
-      <div class="reason-label" style="font-size:11.5px;">什么时候归档为冷记忆？（系统硬规则）</div>
+    <div class="recall-card tier-cold recall-rules-card">
+      <div class="reason-label recall-rules-label">什么时候归档为冷记忆？（系统硬规则）</div>
       <ul class="cold-rules-list">
         ${(cold.rules || []).map((r) => `<li>${escapeHtml(r)}</li>`).join('')}
       </ul>
@@ -2123,8 +2123,7 @@ function wireEvents() {
     });
   });
   document.querySelectorAll('[data-expand]').forEach((el) => {
-    el.addEventListener('click', (ev) => {
-      if (ev.target.closest('#rail-open-settings') || ev.target.closest('#rail-back-home')) return;
+    el.addEventListener('click', () => {
       const key = el.dataset.expand;
       if (isSplitMode() && key in SIDEBAR_KEYS) {
         const [viewKey, side] = SIDEBAR_KEYS[key];
@@ -2145,21 +2144,6 @@ function wireEvents() {
     }
     applyCollapseLayout();
   });
-
-  const railSettings = $('rail-open-settings');
-  if (railSettings) {
-    railSettings.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      openModal('modal-settings');
-    });
-  }
-  const railBack = $('rail-back-home');
-  if (railBack) {
-    railBack.addEventListener('click', (ev) => {
-      ev.stopPropagation();
-      backToHome();
-    });
-  }
 
   // Docked sidebar reader controls (Back, Wide & Fullscreen toggle + Esc exit / Modal Esc + Focus Return)
   document.querySelectorAll('[data-close-reader]').forEach((btn) => {
@@ -2197,7 +2181,7 @@ function wireEvents() {
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.dataset.close, true));
   });
-  document.querySelectorAll('.modal-backdrop, .drawer-backdrop').forEach((bg) => {
+  document.querySelectorAll('.modal-backdrop').forEach((bg) => {
     bg.addEventListener('click', (ev) => {
       if (ev.target === bg) closeModal(bg.id, true);
     });
@@ -2640,20 +2624,24 @@ function wireEvents() {
 
   // Recall rules explanation drawer
   $('btn-recall-rules').addEventListener('click', () => {
-    const r = state.homeData?.system?.memory_rules || {};
+    const r = state.homeData?.system?.memory_rules;
+    if (!r) {
+      openGenericDrawer('热 / 温 / 冷记忆分级、降级与归档机制', '记忆规则暂未加载。');
+      return;
+    }
     openGenericDrawer(
       '热 / 温 / 冷记忆分级、降级与归档机制',
       `<div class="detail-block"><strong>1. 🔴 什么时候评为热记忆（保留完整上下文）？</strong>
-• 得分 ≥ ${r.hot_min ?? 3.2}，或同一时期命中 ≥ ${r.hot_hits ?? 2} 个核心实义词，或触发「刚才/继续」时间续接。
-• 仅保留最相关的前 ${r.hot_periods ?? 2} 个活跃时期（首条 ≤ ${r.primary_answer_cap ?? 2500} 字，次条 ≤ ${r.hot_answer_cap ?? 950} 字）。
+• 得分 ≥ ${r.hot_min}，或同一时期命中 ≥ ${r.hot_hits} 个核心实义词，或触发「刚才/继续」时间续接。
+• 仅保留最相关的前 ${r.hot_periods} 个活跃时期（首条 ≤ ${r.primary_answer_cap} 字，次条 ≤ ${r.hot_answer_cap} 字）。
 
-<strong>2. 🟡 谁会被降级为温记忆（压缩为 ≤ ${r.warm_summary_cap ?? 240} 字摘要）？</strong>
-• <strong>相关性降级</strong>：得分介于 ${r.warm_min ?? 1.35} ~ ${r.hot_min ?? 3.2} 之间，只需轻量摘要提示。
-• <strong>名额挤出降级</strong>：虽达到热记忆分数，但排在前 ${r.hot_periods ?? 2} 个最热时期之后，为省 Token 自动降级为温摘要。
+<strong>2. 🟡 谁会被降级为温记忆（压缩为 ≤ ${r.warm_summary_cap} 字摘要）？</strong>
+• <strong>相关性降级</strong>：得分介于 ${r.warm_min} ~ ${r.hot_min} 之间，只需轻量摘要提示。
+• <strong>名额挤出降级</strong>：虽达到热记忆分数，但排在前 ${r.hot_periods} 个最热时期之后，为省 Token 自动降级为温摘要。
 
 <strong>3. ❄️ 什么时候归档至冷记忆（不自动注入）？</strong>
-• 得分低于 ${r.warm_min ?? 1.35} 或未命中当前核心实义词；
-• 超出本轮召回上限或超出 ${r.context_limit ?? 4500} 字上下文预算。
+• 得分低于 ${r.warm_min} 或未命中当前核心实义词；
+• 超出本轮召回上限或超出 ${r.context_limit} 字上下文预算。
 • <strong>安全保障</strong>：归档绝不删除原件，所有冷记忆永久留在 SQLite 索引中，随时可点击按需回读全文与前后时间线。</div>`
     );
   });
@@ -2731,7 +2719,7 @@ function wireEvents() {
     if (box.value === originalInput) box.value = '';
     const uid = `debug-${Date.now()}`;
     const injectedTok = recall.budget?.used_tokens || 0;
-    const qTok = Math.max(1, Math.round(q.length * 0.65));
+    const qTok = recall.query_tokens;
     const grCount = (recall.pinned_global_rules || []).length;
     const reply = `记忆召回预览 · 已加载 ${grCount} 条全局规定，命中 ${(recall.hot || []).length} 条热记忆、${(recall.warm || []).length} 条温记忆。\n本次上下文共 ${recall.budget?.used_chars ?? 0} 字，约 ${injectedTok} Token。可在右侧查看命中条目及召回依据。`;
     state.debugMessages.push({

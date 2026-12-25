@@ -11,7 +11,9 @@ import threading
 import unittest
 import urllib.parse
 import urllib.request
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / 'app'))
@@ -159,9 +161,45 @@ class AppV01Test(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertGreaterEqual(len(recall['hot']), 1)
+        self.assertEqual(recall['query_tokens'], 8)
+        self.assertGreater(recall['budget']['used_tokens'], 0)
         self.assertTrue(recall['hot'][0]['reason'])
         self.assertTrue(recall['hot'][0]['demote_rule'])
         self.assertGreaterEqual(len(recall['cold_archive']['rules']), 3)
+
+    def test_preview_matches_hook_turns(self):
+        session_id = 'agy-demo'
+        for query in ('实验方案B', '继续刚才', '实验方案 采样频率 200Hz', '不带记忆 实验'):
+            with self.subTest(query=query):
+                _, preview = _http_json(
+                    f'{self.base}/api/recall', method='POST',
+                    payload={'project_id': 'weavedesk', 'query': query, 'session_id': session_id},
+                )
+                picks = store.query_memory(query, self.raw_dir, current_session_id=session_id)
+                # Each fictional turn has a unique short prompt. V0.5 omits IDs in titles.
+                with closing(store.connect(self.raw_dir)) as conn:
+                    by_prompt = dict(conn.execute('SELECT prompt_clean, turn_uid FROM turns'))
+                expected = [
+                    by_prompt[value] for _, parts in picks
+                    for label, value in parts if label == '我的提问'
+                ]
+                actual = [item['turn_uid'] for item in preview['hot'] + preview['warm']]
+                self.assertEqual(actual, expected)
+
+        with patch.object(store.cfg, 'DYNAMIC_CONTEXT_ENABLED', True):
+            query = '实验方案 采样频率 200Hz'
+            _, preview = _http_json(
+                f'{self.base}/api/recall', method='POST',
+                payload={'project_id': 'weavedesk', 'query': query, 'session_id': session_id},
+            )
+            picks = store.query_memory(query, self.raw_dir, current_session_id=session_id)
+            entries = [(title, parts) for title, parts in picks if parts[-1][0].startswith('原件定位')]
+            self.assertTrue(entries)
+            self.assertCountEqual(
+                [item['turn_uid'] for item in preview['hot'] + preview['warm']],
+                [parts[-1][1] for _, parts in entries],
+            )
+            self.assertEqual(preview['budget']['used_chars'], len(json.dumps(entries, ensure_ascii=False)))
 
     def test_create_project_and_read_turn_detail(self):
         code, created = _http_json(

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=20" />
+  <link rel="stylesheet" href="/styles.css?v=22" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -184,7 +184,7 @@
       <aside id="home-col-right" class="col col-right home-right">
         <div id="home-right-main" class="col-pane-stack">
           <div class="right-top-bar">
-            <div class="right-search-box" style="flex:1;">
+            <div class="right-search-box right-search-box-grow">
               <input
                 id="home-search-input"
                 type="search"
@@ -341,7 +341,7 @@
 
       <!-- Center Column: DSH-style Top Bar (with left/right restore icons) + Blocker/Todo + Session + Chat + Input -->
       <main class="col col-center workspace-center">
-        <div class="ws-topbar">
+        <div class="pane-topbar ws-topbar">
           <div class="pane-topbar-left">
             <button id="btn-expand-proj-left" class="pane-restore-pill hidden" data-expand="projLeft" title="展开左侧栏（子项目 · Resources · Token）">
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
@@ -851,7 +851,7 @@
           <select name="project_id" id="dec-project-select"></select>
         </label>
         <label class="field">
-          <span>决策主题 * <small id="dec-topic-note" style="font-weight:400;color:var(--text-muted);"></small></span>
+          <span>决策主题 * <small id="dec-topic-note" class="dec-topic-note"></small></span>
           <input name="topic" id="dec-topic-input" type="text" required placeholder="例如：实验采样方案 / APP 技术栈" />
         </label>
         <label class="field">
@@ -873,23 +873,12 @@
     </div>
   </div>
 
-  <!-- Detail Drawer (for inspecting Full Sanitized Turn / Timeline / Decision Evidence) -->
-  <div id="drawer-detail" class="drawer-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="drawer-panel">
-      <div class="modal-head">
-        <h3 id="drawer-title">详情查看</h3>
-        <button class="modal-close" data-close="drawer-detail">×</button>
-      </div>
-      <div id="drawer-body" class="drawer-body"></div>
-    </div>
-  </div>
-
   <!-- Floating Calendar Tooltip -->
   <div id="calendar-tooltip" class="cal-tooltip hidden"></div>
 
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=19"></script>
+  <script src="/app.js?v=20"></script>
 </body>
 </html>
