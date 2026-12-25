@@ -127,6 +127,10 @@ def make_handler(ws: AppWorkspace):
                     self._send_json({'project': proj}, HTTPStatus.CREATED)
                     return
 
+                if path == '/api/projects/from-idea/draft':
+                    self._send_json({'draft': ws.draft_project_from_idea(body)})
+                    return
+
                 if path == '/api/projects/from-idea':
                     res = ws.create_project_from_idea(body)
                     self._send_json(res, HTTPStatus.CREATED)
@@ -140,6 +144,11 @@ def make_handler(ws: AppWorkspace):
                 if path == '/api/decisions':
                     dec = ws.create_user_decision(body)
                     self._send_json({'decision': dec}, HTTPStatus.CREATED)
+                    return
+
+                if path == '/api/global-rules':
+                    rule = ws.create_global_rule(body)
+                    self._send_json({'rule': rule}, HTTPStatus.CREATED)
                     return
 
                 if path == '/api/recall':
@@ -175,9 +184,30 @@ def make_handler(ws: AppWorkspace):
                     dec = ws.modify_user_decision(event_id, body)
                     self._send_json({'decision': dec})
                     return
+                if path.startswith('/api/global-rules/') and path.count('/') == 3:
+                    rule_id = urllib.parse.unquote(path.split('/')[3])
+                    body = self._read_json_body()
+                    rule = ws.update_global_rule(rule_id, body)
+                    self._send_json({'rule': rule})
+                    return
                 self._send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
             except ValueError as exc:
                 self._send_json({'error': str(exc)}, HTTPStatus.BAD_REQUEST)
+            except KeyError as exc:
+                self._send_json({'error': str(exc)}, HTTPStatus.NOT_FOUND)
+            except Exception as exc:
+                self._send_json({'error': str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+
+        def do_DELETE(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                if path.startswith('/api/global-rules/') and path.count('/') == 3:
+                    rule_id = urllib.parse.unquote(path.split('/')[3])
+                    res = ws.delete_global_rule(rule_id)
+                    self._send_json(res)
+                    return
+                self._send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
             except KeyError as exc:
                 self._send_json({'error': str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:

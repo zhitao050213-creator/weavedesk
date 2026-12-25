@@ -123,20 +123,11 @@ def distill_idea_summary(idea_text: str) -> dict:
     }
     blocker, next_todo = plan_by_tpl.get(template, plan_by_tpl['通用研究'])
 
-    reply = (
-        f"收到你的新想法！我已为你提炼项目概要并自动建好专属项目：\n\n"
-        f"• 项目名称：{title}\n"
-        f"• 识别方向：{template}\n"
-        f"• 初始卡点：{blocker}\n"
-        f"• 下一步待办：{next_todo}\n\n"
-        f"本轮想法已自动存入该项目的本地记忆库（后续可随时在左侧栏拆分 01/02/03 子项目，或把关键拍板记入「⭐ 重要决策」）。你可以直接继续往下聊，或进入完整三栏工作台！"
-    )
     return {
         'title': title,
         'template': template,
         'blocker': blocker,
         'next_todo': next_todo,
-        'reply': reply,
     }
 
 
@@ -247,6 +238,26 @@ VALID_EFFORTS = ('low', 'medium', 'high')
 EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高'}
 
 
+DEFAULT_GLOBAL_RULES = [
+    {
+        'id': 'GR-01',
+        'title': '隐私与安全底线',
+        'content': '所有项目均禁止将本地记忆库、私人日志、个人路径或真实密钥提交到公开仓库。',
+        'enabled': True,
+        'created_at': '2026-12-25T20:00:00',
+        'updated_at': '2026-12-25T20:00:00',
+    },
+    {
+        'id': 'GR-02',
+        'title': '事实核验优先于猜测',
+        'content': '所有对话中涉及精确参数、表格、代码实现或历史结论时，须先核对原件或代码，禁止编造与模糊猜测。',
+        'enabled': True,
+        'created_at': '2026-12-25T20:00:00',
+        'updated_at': '2026-12-25T20:00:00',
+    },
+]
+
+
 class AppWorkspace:
     """Manages WeaveDesk projects, live memory reads, explainable recall, and local state."""
 
@@ -340,20 +351,21 @@ class AppWorkspace:
         }
         subs = self._discover_window_subprojects(main_proj)
         initial = {
-            'version': 2,
+            'version': 3,
             'custom_models': {},
+            'global_rules': [dict(r) for r in DEFAULT_GLOBAL_RULES],
             'projects': [main_proj] + subs,
         }
         _write_json_atomic(self.state_file, initial)
 
     def _load_state(self) -> dict:
         self._ensure_state()
-        data = _safe_read_json(self.state_file, {'version': 2, 'projects': []})
+        data = _safe_read_json(self.state_file, {'version': 3, 'projects': [], 'global_rules': []})
         if not isinstance(data, dict) or not isinstance(data.get('projects'), list):
-            return {'version': 2, 'projects': []}
+            return {'version': 3, 'projects': [], 'global_rules': [dict(r) for r in DEFAULT_GLOBAL_RULES]}
+        dirty = False
         # Upgrade v1 -> v2 seamlessly: add parent_id/code fields & auto-discover 01~07 sub-projects once
         if int(data.get('version') or 1) < 2:
-            changed = False
             for p in data['projects']:
                 p.setdefault('parent_id', '')
                 p.setdefault('code', '00' if p.get('id') == 'weavedesk' else '')
@@ -366,11 +378,79 @@ class AppWorkspace:
                 for s in discovered:
                     if s['id'] not in existing_ids:
                         data['projects'].append(s)
-                        changed = True
             data['version'] = 2
-            if changed or True:
-                self._save_state(data)
+            dirty = True
+        if int(data.get('version') or 2) < 3 or 'global_rules' not in data:
+            if not isinstance(data.get('global_rules'), list):
+                data['global_rules'] = [dict(r) for r in DEFAULT_GLOBAL_RULES]
+            data['version'] = 3
+            dirty = True
+        if dirty:
+            self._save_state(data)
         return data
+
+    def _active_global_rules(self, state: dict | None = None) -> list[dict]:
+        st = state if state is not None else self._load_state()
+        rules = st.get('global_rules') if isinstance(st.get('global_rules'), list) else []
+        return [dict(r) for r in rules if r.get('enabled', True)]
+
+    def create_global_rule(self, payload: dict) -> dict:
+        title = (payload.get('title') or '').strip()
+        content = (payload.get('content') or '').strip()
+        if not title:
+            raise ValueError('规定标题不能为空')
+        if len(content) < 4:
+            raise ValueError('规定内容至少需要 4 个字符')
+        state = self._load_state()
+        rules = state.setdefault('global_rules', [])
+        existing = {r.get('id') for r in rules}
+        idx = 1
+        while f'GR-{idx:02d}' in existing:
+            idx += 1
+        now_iso = dt.datetime.now().isoformat(timespec='seconds')
+        rule = {
+            'id': f'GR-{idx:02d}',
+            'title': title,
+            'content': content,
+            'enabled': bool(payload.get('enabled', True)),
+            'created_at': now_iso,
+            'updated_at': now_iso,
+        }
+        rules.insert(0, rule)
+        self._save_state(state)
+        return rule
+
+    def update_global_rule(self, rule_id: str, payload: dict) -> dict:
+        state = self._load_state()
+        rules = state.setdefault('global_rules', [])
+        target = next((r for r in rules if r.get('id') == rule_id), None)
+        if target is None:
+            raise KeyError(f'找不到全局规定：{rule_id}')
+        if 'title' in payload:
+            t = str(payload['title'] or '').strip()
+            if not t:
+                raise ValueError('规定标题不能为空')
+            target['title'] = t
+        if 'content' in payload:
+            c = str(payload['content'] or '').strip()
+            if len(c) < 4:
+                raise ValueError('规定内容至少需要 4 个字符')
+            target['content'] = c
+        if 'enabled' in payload:
+            target['enabled'] = bool(payload['enabled'])
+        target['updated_at'] = dt.datetime.now().isoformat(timespec='seconds')
+        self._save_state(state)
+        return dict(target)
+
+    def delete_global_rule(self, rule_id: str) -> dict:
+        state = self._load_state()
+        rules = state.setdefault('global_rules', [])
+        before = len(rules)
+        state['global_rules'] = [r for r in rules if r.get('id') != rule_id]
+        if len(state['global_rules']) == before:
+            raise KeyError(f'找不到全局规定：{rule_id}')
+        self._save_state(state)
+        return {'deleted': rule_id}
 
     def _save_state(self, state: dict) -> None:
         _write_json_atomic(self.state_file, state)
@@ -1020,7 +1100,19 @@ class AppWorkspace:
         )
         recent_filtered = per_project_latest
 
-        # Decisions list (independent section in right column, searchable)
+        # Global rules list (applies to ALL projects & ALL conversations, searchable on Home)
+        all_global_rules = list(state.get('global_rules') or [])
+        if q_clean:
+            q_low = q_clean.lower()
+            global_rules_out = [
+                r
+                for r in all_global_rules
+                if q_low in (r.get('title', '') + ' ' + r.get('content', '') + ' ' + r.get('id', '')).lower()
+            ]
+        else:
+            global_rules_out = all_global_rules
+
+        # Decisions list (kept for project-level reference / backward compatibility)
         if q_clean:
             q_low = q_clean.lower()
             decisions_out = [
@@ -1069,6 +1161,7 @@ class AppWorkspace:
             'all_projects': all_cards_flat,
             'recent_conversations': recent_filtered[:12],
             'calendar': self._build_calendar(all_daily),
+            'global_rules': global_rules_out,
             'decisions': decisions_out,
             'memories': memories_out,
             'overview': {
@@ -1076,6 +1169,7 @@ class AppWorkspace:
                 'attention_projects': attention_projects_cnt,
                 'total_projects': len(project_cards),
                 'total_subprojects': total_subprojects_cnt,
+                'total_global_rules': sum(1 for r in all_global_rules if r.get('enabled', True)),
                 'total_turns': total_turns_all,
                 'total_decisions': total_decisions_all,
                 'total_deliverables': total_deliverables_all,
@@ -1097,9 +1191,10 @@ class AppWorkspace:
         use_memory: bool = True,
     ) -> dict:
         """Compute mathematically faithful Hot/Warm/Cold stratification with explicit reasons."""
-        _, project = self._find_project(project_id)
+        state, project = self._find_project(project_id)
         raw_dir, conn = self._open_memory(project)
         q_stripped = (query or '').strip()
+        active_global_rules = self._active_global_rules(state)
 
         base_rules = [
             f'得分低于温阈值（< {cfg.WARM_MIN}）或未命中任何实义关键词 → 自动归档至冷层，不注入上下文',
@@ -1113,6 +1208,7 @@ class AppWorkspace:
             'use_memory': use_memory,
             'extracted_terms': {'all_keys': [], 'specific_keys': [], 'is_recent': False},
             'budget': {'used_chars': 0, 'max_chars': cfg.CONTEXT_LIMIT, 'used_tokens': 0},
+            'pinned_global_rules': active_global_rules,
             'pinned_decisions': [],
             'hot': [],
             'warm': [],
@@ -1744,6 +1840,7 @@ class AppWorkspace:
                 'project_total_tokens': project_total_tokens,
                 'mode': '估算 Token',
             },
+            'global_rules': self._active_global_rules(state),
             'decisions': decs,
             'recall': recall,
             'deliverables': deliverables,
@@ -1833,14 +1930,32 @@ class AppWorkspace:
         self._save_state(state)
         return proj
 
-    def create_project_from_idea(self, payload: dict) -> dict:
-        """Create a new project from a conversational idea, auto-distilling a short title & archiving turn 1."""
+    def draft_project_from_idea(self, payload: dict) -> dict:
         idea = (payload.get('idea') or '').strip()
         if len(idea) < 2:
             raise ValueError('请多写几个字描述你的新想法')
+        return distill_idea_summary(idea)
 
-        distilled = distill_idea_summary(idea)
+    def create_project_from_idea(self, payload: dict) -> dict:
+        """Create an idea project and archive the confirmed plan with the original idea."""
+        distilled = self.draft_project_from_idea(payload)
+        idea = payload['idea'].strip()
         title = (payload.get('title') or distilled['title']).strip() or distilled['title']
+        template = (payload.get('template') or distilled['template']).strip() or distilled['template']
+        blocker = payload.get('blocker', distilled['blocker']).strip()
+        next_todo = payload.get('next_todo', distilled['next_todo']).strip()
+        distilled.update(
+            title=title,
+            template=template,
+            blocker=blocker,
+            next_todo=next_todo,
+            reply=(
+                f"已确认创建项目「{title}」。\n\n"
+                f"• 项目方向：{template}\n"
+                f"• 当前卡点：{blocker or '暂无'}\n"
+                f"• 下一步待办：{next_todo or '暂无'}"
+            ),
+        )
         agent = (payload.get('active_agent') or 'Antigravity').strip()
         if agent not in DEFAULT_AGENT_MODELS:
             agent = 'Antigravity'

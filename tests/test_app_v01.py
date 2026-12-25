@@ -340,6 +340,79 @@ class AppV01Test(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(found['stats']['turn_count'], 1)
 
+    def test_idea_draft_only_creates_project_after_confirmation(self):
+        endpoint = f'{self.base}/api/projects/from-idea'
+        idea = '我想整理本科论文的参考文献并写一份综述'
+        _, before = _http_json(f'{self.base}/api/home')
+        code, response = _http_json(f'{endpoint}/draft', method='POST', payload={'idea': idea})
+        self.assertEqual(code, 200)
+        draft = response['draft']
+        self.assertEqual(draft['template'], '毕业论文')
+        self.assertTrue(draft['title'])
+        self.assertTrue(draft['blocker'])
+        self.assertTrue(draft['next_todo'])
+        self.assertFalse((self.data_dir / 'projects').exists())
+        _, after = _http_json(f'{self.base}/api/home')
+        self.assertEqual([p['id'] for p in before['projects']], [p['id'] for p in after['projects']])
+
+        edits = {
+            'title': '文献证据台账',
+            'template': '深度调研',
+            'blocker': '',
+            'next_todo': '标注首批五篇参考文献',
+        }
+        code, result = _http_json(endpoint, method='POST', payload={'idea': idea, **edits})
+        self.assertEqual(code, 201)
+        project = result['project']
+        self.assertEqual(project['name'], edits['title'])
+        for field in ('template', 'blocker', 'next_todo'):
+            self.assertEqual(project[field], edits[field])
+        kickoff = Path(project['data_dir']) / 'raw' / 'agy-idea-kickoff.json'
+        turns = json.loads(kickoff.read_text(encoding='utf-8'))
+        self.assertEqual(turns['1'][2], idea)
+        self.assertIn(edits['title'], turns['2'][2])
+        self.assertIn(edits['next_todo'], turns['2'][2])
+
+    def test_global_rules_crud_and_cross_project_enforcement(self):
+        # Create a global rule
+        code, created = _http_json(
+            f'{self.base}/api/global-rules',
+            method='POST',
+            payload={'title': '结论先行', 'content': '所有项目的每次回复必须先给直接结论，再展开细节'},
+        )
+        self.assertEqual(code, 201)
+        rule_id = created['rule']['id']
+
+        # Edit the global rule
+        code, edited = _http_json(
+            f'{self.base}/api/global-rules/{rule_id}',
+            method='PATCH',
+            payload={'content': '所有项目与对话回复均须结论先行并标注出处'},
+        )
+        self.assertEqual(code, 200)
+        self.assertIn('标注出处', edited['rule']['content'])
+
+        # Create another separate project and verify the Global Rule is pinned in BOTH projects' recall!
+        _, other = _http_json(
+            f'{self.base}/api/projects',
+            method='POST',
+            payload={'name': '独立新项目'},
+        )
+        other_id = other['project']['id']
+        for pid in ('weavedesk', other_id):
+            code, recall = _http_json(
+                f'{self.base}/api/recall',
+                method='POST',
+                payload={'project_id': pid, 'query': '测试问题', 'use_memory': True},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(any(r['id'] == rule_id for r in recall['pinned_global_rules']))
+
+        # Delete the global rule
+        code, deleted = _http_json(f'{self.base}/api/global-rules/{rule_id}', method='DELETE')
+        self.assertEqual(code, 200)
+        self.assertEqual(deleted['deleted'], rule_id)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=11" />
+  <link rel="stylesheet" href="/styles.css?v=17" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -77,7 +77,7 @@
       </aside>
 
       <!-- Center Column: DSH-style top toggle bar + Overview KPIs + My Projects (pinned) + Starter Templates -->
-      <main class="col col-center home-center">
+      <main id="home-center-col" class="col col-center home-center">
         <div class="pane-topbar">
           <div class="pane-topbar-left">
             <button id="btn-expand-home-left" class="pane-restore-pill hidden" data-expand="homeLeft" title="展开左侧栏（最近对话 · Token 日历）">
@@ -92,8 +92,8 @@
           <div class="pane-topbar-right">
             <div id="home-system-chips" class="system-chips"></div>
             <button id="btn-toggle-home-kpi" class="chip-btn" data-collapse="homeKpi" title="收起/展开顶部总览">总览 ⌄</button>
-            <button id="btn-expand-home-right" class="pane-restore-pill hidden" data-expand="homeRight" title="展开右侧栏（重要决策 · 记忆库）">
-              <span id="pill-home-right-txt">决策 · 记忆</span>
+            <button id="btn-expand-home-right" class="pane-restore-pill hidden" data-expand="homeRight" title="展开右侧栏（全局规定 · 记忆库）">
+              <span id="pill-home-right-txt">全局规定 · 记忆</span>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
             </button>
           </div>
@@ -117,61 +117,58 @@
           <div id="home-project-grid" class="project-grid"></div>
         </div>
 
-        <!-- 3. Starter Templates (independently collapsible to compact hint line) -->
-        <div id="home-tpl-section" class="center-section">
-          <div class="center-section-head">
-            <button class="tree-fold-trigger" data-collapse="homeTpl" title="收起/展开快速起步模板">
-              <span class="fold-caret" id="caret-homeTpl">⌄</span>
-              <span class="section-title">⚡ 快速起步模板</span>
-            </button>
-            <span class="section-hint">不知道从哪开始？点选场景自动预填卡点、待办与工作流骨架</span>
+        <!-- 3. Zero-Friction "New Idea" Hub (with collapsible Starter Templates folded inside) -->
+        <section id="home-idea-hub" class="idea-hub-card">
+          <div class="idea-hub-head">
+            <div class="idea-hub-title-row">
+              <span class="idea-hub-title">✨ 你有什么新想法？</span>
+              <span id="home-idea-badge" class="idea-hub-badge">零门槛 · 说句大白话就能开始</span>
+            </div>
+            <button type="button" id="btn-new-idea" class="chip-btn chip-accent">打开立项页 →</button>
           </div>
-          <div id="home-tpl-body" class="template-grid">
-            <button class="template-card" data-tpl="软件开发" data-blocker="核心功能范围与目录分支待确认" data-todo="确定 V0.1 最小闭环并拉出独立开发分支">
-              <div class="tpl-head"><span class="tpl-title">💻 软件研发</span><span class="tpl-tag">研发</span></div>
-              <div class="tpl-desc">代码仓 + 分支门禁 + 架构决策防返工</div>
-            </button>
-            <button class="template-card" data-tpl="毕业论文" data-blocker="实验方案与参考文献初稿待锁定" data-todo="整理文献大纲并绑定方法章节决策依赖">
-              <div class="tpl-head"><span class="tpl-title">🎓 毕业论文 / 科研</span><span class="tpl-tag">学术</span></div>
-              <div class="tpl-desc">文献资料 + 方案演进 + 旧稿过期提醒</div>
-            </button>
-            <button class="template-card" data-tpl="深度调研" data-blocker="待整理核心资料与待验证假设" data-todo="导入竞品/参考文档并汇总首轮结论">
-              <div class="tpl-head"><span class="tpl-title">📚 深度调研 / 竞品</span><span class="tpl-tag">研究</span></div>
-              <div class="tpl-desc">多源资料对照 + 结论溯源与证据沉淀</div>
-            </button>
-            <button class="template-card" data-tpl="数据分析" data-blocker="原始数据清洗口径与核心指标待统一" data-todo="确认统计口径并记录首轮实验参数对照">
-              <div class="tpl-head"><span class="tpl-title">📊 数据分析 / 实验</span><span class="tpl-tag">数据</span></div>
-              <div class="tpl-desc">参数版本追踪 + 指标口径与结果复盘</div>
-            </button>
-            <button class="template-card" data-tpl="产品设计" data-blocker="用户核心痛点与 MVP 边界待拍板" data-todo="画出核心页面草图并登记关键产品决策">
-              <div class="tpl-head"><span class="tpl-title">🎯 产品方案 / PRD</span><span class="tpl-tag">产品</span></div>
-              <div class="tpl-desc">需求边界管理 + 拍板账本与变更联动</div>
-            </button>
-            <button class="template-card" data-tpl="长文创作" data-blocker="章节大纲与核心人设/口径尚未定稿" data-todo="锁定全篇大纲，防止后续章节前后矛盾">
-              <div class="tpl-head"><span class="tpl-title">✍️ 书籍 / 长文创作</span><span class="tpl-tag">创作</span></div>
-              <div class="tpl-desc">大纲与设定置顶 + 跨章节一致性校对</div>
-            </button>
-            <button class="template-card" data-tpl="学习备考" data-blocker="知识盲区清单与复习节奏尚未拆解" data-todo="梳理薄弱专题并建立高频错题记忆库">
-              <div class="tpl-head"><span class="tpl-title">🧠 个人学习 / 备考</span><span class="tpl-tag">学习</span></div>
-              <div class="tpl-desc">盲区定位 + 阶段复盘与热温冷复习</div>
-            </button>
-            <button class="template-card" data-tpl="会议跟进" data-blocker="多方共识与待办负责人待确认" data-todo="汇总决议清单并追踪历史承诺落地情况">
-              <div class="tpl-head"><span class="tpl-title">🗂️ 会议纪要 / 跟进</span><span class="tpl-tag">协作</span></div>
-              <div class="tpl-desc">决议自动归档 + 待办阻塞项持续跟踪</div>
-            </button>
-            <button class="template-card" data-tpl="通用研究" data-blocker="待明确项目目标与起步资料" data-todo="挂载参考文件并开启第一轮对话">
-              <div class="tpl-head"><span class="tpl-title">🧭 自由空白项目</span><span class="tpl-tag">通用</span></div>
-              <div class="tpl-desc">零预设约束，按需挂载目录与多 Agent</div>
-            </button>
-          </div>
-        </div>
-        <button id="home-tpl-pill" class="inline-hint-pill hidden" data-expand="homeTpl">⚡ 快速起步模板 · 9 套常用场景（软件/论文/调研/数据…） · 展开 ▾</button>
 
-        <div class="new-project-bar">
-          <button id="btn-new-idea" class="btn-primary-large">
-            <span>✨ 你有什么新想法？</span>
-          </button>
-        </div>
+          <div class="idea-steps-strip">
+            <span class="idea-step"><b>①</b> 随口说一句想法</span>
+            <span class="idea-step-arrow">→</span>
+            <span class="idea-step"><b>②</b> 生成可编辑草稿</span>
+            <span class="idea-step-arrow">→</span>
+            <span class="idea-step"><b>③</b> 确认创建项目</span>
+          </div>
+
+          <form id="home-idea-form" class="idea-hub-inputbar">
+            <input
+              id="home-idea-input"
+              type="text"
+              class="idea-hub-input"
+              placeholder="比如：“我想整理毕业论文文献并写综述” 或 “帮我做一个本地习惯复盘工具”…"
+              autocomplete="off"
+            />
+            <button type="submit" class="idea-hub-send">生成项目草稿 →</button>
+          </form>
+
+          <div class="idea-quick-row">
+            <span class="idea-quick-label">不知道怎么开口？点一句试试：</span>
+            <div class="idea-quick-chips" id="home-idea-quick-chips">
+              <button type="button" class="idea-chip" data-idea-prompt="我想整理毕业论文的参考文献，梳理研究问题并搭出论文实验章节大纲">🎓 整理毕业论文文献</button>
+              <button type="button" class="idea-chip" data-idea-prompt="我想开发一个轻量本地小工具，先帮我明确 MVP 最小闭环和开发步骤">💻 做一个本地效率工具</button>
+              <button type="button" class="idea-chip" data-idea-prompt="我想对几个竞品做一次深度调研，梳理对比维度并沉淀证据结论">📚 做一份竞品深度调研</button>
+              <button type="button" class="idea-chip" data-idea-prompt="我想写一篇长文/一本书，先锁定核心论点、章节大纲和统一口径">✍️ 规划长文/书籍大纲</button>
+            </div>
+          </div>
+
+          <!-- Collapsible Starter Templates grouped inside "New Idea" -->
+          <div id="home-tpl-section" class="idea-tpl-nested">
+            <div class="idea-tpl-bar">
+              <button type="button" class="tree-fold-trigger idea-tpl-trigger" data-collapse="homeTpl" title="收起/展开快速起步模板">
+                <span class="fold-caret" id="caret-homeTpl">⌄</span>
+                <span class="idea-tpl-title">⚡ 快速起步模板</span>
+                <span class="count-badge">9 套场景</span>
+                <span class="idea-tpl-hint">选一个场景描述想法，或直接填写建项表单</span>
+              </button>
+            </div>
+            <div id="home-tpl-body" class="template-grid idea-tpl-grid"></div>
+          </div>
+        </section>
       </main>
 
       <!-- Right Column: Search + Independently Collapsible Decisions & Memory Bank + Inline Reader -->
@@ -183,7 +180,7 @@
                 id="home-search-input"
                 type="search"
                 class="search-input"
-                placeholder="搜索重要决策与记忆库（支持关键词）…"
+                placeholder="搜索全局规定与记忆库…"
                 autocomplete="off"
               />
               <button id="home-search-clear" class="icon-clear hidden" title="清空搜索">×</button>
@@ -193,15 +190,16 @@
             </button>
           </div>
 
-          <!-- Section A: Key Decisions (independently collapsible) -->
+          <!-- Section A: Global Rules (enforced across ALL projects & ALL conversations) -->
           <div id="home-dec-block" class="split-block split-decisions">
             <div class="block-header">
-              <button class="tree-fold-trigger" data-collapse="homeDec" title="单独收起/展开重要决策">
+              <button class="tree-fold-trigger" data-collapse="homeDec" title="单独收起/展开全局规定">
                 <span class="fold-caret" id="caret-homeDec">⌄</span>
-                <span class="section-title">⭐ 重要决策</span>
+                <span class="section-title">⚖️ 全局规定</span>
+                <span class="global-scope-hint">全项目必遵守</span>
                 <span id="home-decisions-count" class="count-badge">0</span>
               </button>
-              <button id="btn-home-add-decision" class="chip-btn chip-accent" title="自主添加一条重要决策">＋ 添加</button>
+              <button id="btn-home-add-rule" class="chip-btn chip-accent" title="新增一条所有项目与对话必遵守的全局规定">＋ 添加</button>
             </div>
             <div id="home-decisions-list" class="scroll-list block-list"></div>
           </div>
@@ -223,7 +221,7 @@
         <!-- Inline Docked Reader inside Home Right Sidebar -->
         <div id="home-right-reader" class="sidebar-reader hidden">
           <div class="reader-head">
-            <button class="reader-back-btn" data-close-reader="homeRight">← 返回列表</button>
+            <button class="reader-back-btn" data-close-reader="homeRight" title="返回列表">← 返回</button>
             <div class="header-actions">
               <button class="chip-btn" data-widen-reader="homeRight" title="切换侧栏宽屏阅读">⤢ 宽屏</button>
               <button class="chip-btn" data-fullscreen-reader="homeRight" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
@@ -318,7 +316,7 @@
         <!-- Inline Docked Reader inside Project Left Sidebar (opens Resources right here!) -->
         <div id="proj-left-reader" class="sidebar-reader hidden">
           <div class="reader-head">
-            <button class="reader-back-btn" data-close-reader="projLeft">← 返回资料与子项</button>
+            <button class="reader-back-btn" data-close-reader="projLeft" title="返回资料与子项">← 返回</button>
             <div class="header-actions">
               <button class="chip-btn" data-widen-reader="projLeft" title="切换左侧栏宽屏阅读">⤢ 宽屏</button>
               <button class="chip-btn" data-fullscreen-reader="projLeft" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
@@ -354,16 +352,16 @@
           </div>
         </div>
 
-        <!-- Explicit Project Blocker & Next Todo Bar (independently collapsible to compact hint line) -->
+        <!-- Explicit Project Next-Step & Blocker Bar (Next-step first so returning users act immediately) -->
         <div id="proj-progress-banner" class="progress-banner">
           <div class="progress-grid">
-            <div class="progress-item blocker-item">
-              <span class="progress-tag tag-blocker">🚧 当前卡在哪</span>
-              <span id="proj-blocker-text" class="progress-text">暂无卡点</span>
-            </div>
-            <div class="progress-item todo-item">
+            <div class="progress-item todo-item todo-primary">
               <span class="progress-tag tag-todo">🎯 下一步待办</span>
               <span id="proj-todo-text" class="progress-text">待填写</span>
+            </div>
+            <div class="progress-item blocker-item">
+              <span class="progress-tag tag-blocker">🚧 当前卡点</span>
+              <span id="proj-blocker-text" class="progress-text">暂无卡点</span>
             </div>
           </div>
           <div id="proj-stale-alerts" class="stale-alert-row hidden"></div>
@@ -371,7 +369,7 @@
             <button id="btn-edit-progress" class="edit-progress-btn">编辑进度</button>
           </div>
         </div>
-        <button id="proj-progress-pill" class="inline-hint-pill hidden" data-expand="projProgress">🚧 卡点 & 🎯 待办 · 点击展开 ▾</button>
+        <button id="proj-progress-pill" class="inline-hint-pill hidden" data-expand="projProgress">🎯 下一步 & 🚧 卡点 · 点击展开 ▾</button>
 
         <!-- Session Switcher -->
         <div class="session-bar">
@@ -414,10 +412,12 @@
               type="text"
               class="composer-input"
               placeholder="输入问题，实时查看右侧热/温记忆分层与降级/归档理由…"
+              aria-label="要预览记忆召回的问题"
               autocomplete="off"
             />
-            <button type="submit" class="composer-send">发送调试</button>
+            <button type="submit" id="btn-preview-recall" class="composer-send">预览记忆召回</button>
           </form>
+          <p id="proj-recall-error" class="form-error" role="alert"></p>
         </div>
       </main>
 
@@ -444,11 +444,19 @@
             </div>
 
             <div id="proj-recall-body" class="tree-section-body grow-body">
+              <div id="recall-priority-alerts" class="priority-alerts-box hidden"></div>
+              <div id="recall-pinned-global-rules" class="pinned-global-strip hidden"></div>
               <div id="recall-pinned-decisions" class="pinned-strip hidden"></div>
-              <div id="recall-scroll" class="scroll-list recall-scroll">
-                <div id="recall-hot-group" class="tier-group"></div>
-                <div id="recall-warm-group" class="tier-group"></div>
-                <div id="recall-cold-group" class="tier-group"></div>
+              <div id="recall-details-fold" class="recall-details-fold">
+                <button type="button" id="recall-details-summary" class="recall-details-summary" aria-expanded="true">
+                  <span><span class="fold-caret" id="caret-recallDetails">⌄</span> 🔍 记忆分层与评分详情</span>
+                  <span id="recall-details-badges" class="recall-details-badges">0热 · 0温 · 0冷</span>
+                </button>
+                <div id="recall-scroll" class="scroll-list recall-scroll">
+                  <div id="recall-hot-group" class="tier-group"></div>
+                  <div id="recall-warm-group" class="tier-group"></div>
+                  <div id="recall-cold-group" class="tier-group"></div>
+                </div>
               </div>
             </div>
           </div>
@@ -471,7 +479,7 @@
         <!-- Inline Docked Reader inside Project Right Sidebar (opens Deliverables / Memories / Decisions right here!) -->
         <div id="proj-right-reader" class="sidebar-reader hidden">
           <div class="reader-head">
-            <button class="reader-back-btn" data-close-reader="projRight">← 返回记忆与交付</button>
+            <button class="reader-back-btn" data-close-reader="projRight" title="返回记忆与交付">← 返回</button>
             <div class="header-actions">
               <button class="chip-btn" data-widen-reader="projRight" title="切换右侧栏宽屏阅读">⤢ 宽屏</button>
               <button class="chip-btn" data-fullscreen-reader="projRight" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
@@ -492,15 +500,36 @@
         <div class="idea-topbar">
           <button id="btn-idea-back" class="back-btn">← 返回首页</button>
           <div class="idea-heading">✨ 你有什么新想法？</div>
-          <span class="idea-subhint">直接对话描述想法，聊完自动提炼简短项目名并生成专属项目</span>
+          <span class="idea-subhint">描述想法，编辑草稿，确认后创建项目</span>
+        </div>
+
+        <!-- Collapsible Starter Templates inside New Idea Dialog -->
+        <div id="idea-tpl-section" class="idea-tpl-drawer">
+          <div class="idea-tpl-bar">
+            <button type="button" class="tree-fold-trigger idea-tpl-trigger" data-collapse="ideaTpl" title="收起/展开快速起步模板">
+              <span class="fold-caret" id="caret-ideaTpl">⌄</span>
+              <span class="idea-tpl-title">⚡ 快速起步模板</span>
+              <span class="count-badge">9 套场景</span>
+              <span class="idea-tpl-hint">选一个场景描述想法，或直接填写建项表单</span>
+            </button>
+          </div>
+          <div id="idea-tpl-body" class="template-grid idea-tpl-grid"></div>
         </div>
 
         <div id="idea-created-banner" class="idea-created-banner hidden">
-          <span id="idea-created-text">🎉 已自动创建新项目</span>
+          <span id="idea-created-text" role="status"></span>
           <button id="btn-idea-enter-project" class="btn-primary">进入新项目工作台 →</button>
         </div>
 
-        <div id="idea-chat-stream" class="chat-stream idea-chat-stream"></div>
+        <div id="idea-starter-chips" class="idea-starter-bar">
+          <span class="idea-quick-label">点一句直接填入：</span>
+          <div class="idea-quick-chips">
+            <button type="button" class="idea-chip" data-idea-fill="我想整理毕业论文的参考文献，梳理研究问题并搭出论文实验章节大纲">🎓 整理毕业论文文献</button>
+            <button type="button" class="idea-chip" data-idea-fill="我想开发一个自动整理每周笔记和复盘待办的本地工具">💻 做本地复盘工具</button>
+            <button type="button" class="idea-chip" data-idea-fill="我想做一份竞品深度调研报告，对比 5 个同类产品的核心交互">📚 做竞品深度调研</button>
+            <button type="button" class="idea-chip" data-idea-fill="我想把最近几次会议的决议、负责人和阻塞项整理成长期跟进项目">🗂️ 整理会议跟进项目</button>
+          </div>
+        </div>
 
         <form id="idea-input-form" class="composer-wrap idea-composer">
           <div class="composer-form">
@@ -508,12 +537,38 @@
               id="idea-input-box"
               type="text"
               class="composer-input"
-              placeholder="说说你的新想法（例如：我想做一个自动整理科研文献并生成综述大纲的工具）…"
+              aria-label="描述项目想法"
+              placeholder="用大白话描述你的想法（例如：我想做一个自动整理科研文献并生成综述大纲的工具）…"
               autocomplete="off"
+              required
             />
-            <button type="submit" id="btn-idea-send" class="composer-send">发送并立项</button>
+            <button type="submit" id="btn-idea-send" class="composer-send">生成项目草稿</button>
           </div>
         </form>
+        <form id="idea-draft-form" class="idea-draft form-stack hidden" aria-labelledby="idea-draft-title">
+          <h2 id="idea-draft-title">项目草稿</h2>
+          <label class="field">
+            <span>项目名称</span>
+            <input name="title" required />
+          </label>
+          <label class="field">
+            <span>项目方向</span>
+            <input name="template" required />
+          </label>
+          <label class="field">
+            <span>当前卡点</span>
+            <textarea name="blocker" rows="2"></textarea>
+          </label>
+          <label class="field">
+            <span>下一步待办</span>
+            <textarea name="next_todo" rows="2"></textarea>
+          </label>
+          <div class="modal-actions">
+            <button type="button" id="btn-revise-idea" class="btn-secondary">修改想法</button>
+            <button type="submit" id="btn-confirm-idea" class="btn-primary">确认创建项目</button>
+          </div>
+        </form>
+        <p id="idea-error" class="form-error" role="alert"></p>
       </div>
     </section>
   </div>
@@ -649,6 +704,35 @@
     </div>
   </div>
 
+  <!-- Add / Edit Global Rule Modal -->
+  <div id="modal-global-rule" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-global-rule-title">⚖️ 添加全局规定</h3>
+        <button class="modal-close" data-close="modal-global-rule">×</button>
+      </div>
+      <form id="form-global-rule" class="modal-body form-stack">
+        <input type="hidden" name="rule_id" value="" />
+        <label class="field">
+          <span>规定标题 *</span>
+          <input name="title" id="rule-title-input" type="text" required placeholder="例如：结论先行 / 禁止编造数据 / 代码规范" />
+        </label>
+        <label class="field">
+          <span>规定内容（将在所有项目、所有对话中强制遵守）*</span>
+          <textarea name="content" id="rule-content-input" rows="3" required placeholder="至少 4 个字，写清楚所有 Agent 必须遵守的硬性要求…"></textarea>
+        </label>
+        <label class="memory-toggle">
+          <input name="enabled" id="rule-enabled-input" type="checkbox" checked />
+          <span>立即全局生效（所有项目与对话置顶注入）</span>
+        </label>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close="modal-global-rule">取消</button>
+          <button type="submit" id="btn-global-rule-submit" class="btn-primary">保存全局规定</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Add / Edit Decision Modal -->
   <div id="modal-decision" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
@@ -700,6 +784,9 @@
   <!-- Floating Calendar Tooltip -->
   <div id="calendar-tooltip" class="cal-tooltip hidden"></div>
 
-  <script src="/app.js?v=11"></script>
+  <!-- Split-screen Sidebar Drawer Scrim -->
+  <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
+
+  <script src="/app.js?v=17"></script>
 </body>
 </html>
