@@ -86,14 +86,23 @@ class TestSchedule(unittest.TestCase):
 
     def test_passage_model_only_when_rules_cannot_locate_evidence(self):
         padding = '日常巡检照常记录。' * 100
-        answer = padding + '来宾须套一次性足套。' + padding
+        answer = '入场前请登记。' + padding + '来宾须套一次性足套。' + padding + '晚上六点停止入场。'
         write(self.raw, 'lab', '胡桃实验室参观要求', answer)
-        with patch.object(semantic, 'passage_focus', return_value=len(padding) + 5) as locate:
-            picks = store.query_memory('胡桃实验室进去要换鞋吗', self.raw, max_chars=800)
+        query = '胡桃实验室进去要换鞋吗'
+        baseline = store.query_memory(query, self.raw, max_chars=800)
+        with patch.dict(os.environ, {cfg.PASSAGE_MODEL_ENV: 'fixture'}), patch.object(
+                semantic, 'passage_focus', return_value=len(padding) + 12) as locate:
+            picks = store.query_memory(query, self.raw, max_chars=800)
             self.assertIn('一次性足套', str(picks))
+            self.assertIn('晚上六点停止入场', str(baseline))
+            self.assertEqual([part for part in picks[0][1] if part[0] != '语义证据摘录'],
+                             baseline[0][1])
             self.assertLessEqual(len(json.dumps(picks, ensure_ascii=False)), 800)
             locate.assert_called_once()
             locate.reset_mock()
+            size = len(json.dumps(baseline, ensure_ascii=False))
+            self.assertEqual(store.query_memory(query, self.raw, max_chars=size), baseline)
+            locate.assert_not_called()
             store.query_memory('胡桃实验室一次性足套要求', self.raw)
             locate.assert_not_called()
 

@@ -84,16 +84,39 @@ def _answer_part(answer, focus, limit, keys, summary):
     return ['AI 回复摘录', detail]
 
 
-def build_views(row, origin, keys, target, files, previous, query, prefer_summary,
-                allow_semantic=False):
+def add_passage_evidence(entry, row, keys, query, remaining):
+    """Spend spare budget on model evidence while retaining the rule view verbatim."""
+    title, parts = entry
+    label = '语义证据摘录'
+    overhead = len(json.dumps([label, ''], ensure_ascii=False)) + 2
+    limit = min(cfg.PASSAGE_SUPPLEMENT_CHARS, remaining - overhead - 2)
+    answer = row['answer_clean']
+    if (limit < cfg.PASSAGE_SUPPLEMENT_MIN_CHARS or len(answer) <= cfg.PASSAGE_MIN_CHARS
+            or not any(name == '原件定位（已截取核心段）' for name, _ in parts)
+            or not any(name in ('AI 回复摘录', '派生摘要') for name, _ in parts)
+            or _focus(answer, row['prompt_clean'], keys) is not None
+            or _fallback_focus(answer, query) is not None):
+        return entry, 0
+    focus = semantic.passage_focus(answer, query)
+    if focus is None:
+        return entry, 0
+    excerpt = _excerpt(answer, focus, limit)
+    if any(excerpt.strip('…') in text for _, text in parts):
+        return entry, 0
+    field = [label, excerpt]
+    cost = len(json.dumps(field, ensure_ascii=False)) + 2
+    if cost > remaining:
+        return entry, 0
+    return (title, [*parts[:-1], field, parts[-1]]), cost
+
+
+def build_views(row, origin, keys, target, files, previous, query, prefer_summary):
     uid = row['turn_uid']
     prompt = row['prompt_clean']
     answer = row['answer_clean']
     focus = _focus(answer, prompt, keys)
     if focus is None and len(answer) > cfg.VIEW_LIMITS[1]:
         focus = _fallback_focus(answer, query)
-        if focus is None and allow_semantic:
-            focus = semantic.passage_focus(answer, query)
         if focus is not None:
             prefer_summary = False
     label = origin + '记忆' if origin in ('热', '温') else origin

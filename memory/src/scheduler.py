@@ -1,5 +1,6 @@
 """Plan a single injection without persisting user queries or derived views."""
 import re
+import os
 from dataclasses import dataclass, field
 
 import associations
@@ -68,8 +69,7 @@ def _choices(conn, candidates, query, plan):
         files = [store.redact(path) for path in associations.files(conn, uid)[:cfg.EDGE_LIMIT]]
         target = primary if not choices else supporting
         views = granularity.build_views(row, origin, keys, target, files, previous,
-                                        query, plan.task in ('概览', '通用'),
-                                        allow_semantic=not choices)
+                                        query, plan.task in ('概览', '通用'))
         # Fused rank includes recency, explicit labels and optional semantic hits.
         priority = 1 / (rank + 1)
         if score:
@@ -81,6 +81,7 @@ def _choices(conn, candidates, query, plan):
 def plan_context(conn, candidates, query, budget):
     plan = ContextPlan(task_type(query))
     pool = _choices(conn, candidates, query, plan)
+    primary = pool[0] if pool else None
     selected = []
     covered = set()
     # Prefer a short answer over a bare index, and diversify query coverage.
@@ -124,6 +125,13 @@ def plan_context(conn, candidates, query, budget):
         choice.selected += 1
         plan.used_chars += delta
     for choice in selected:
-        plan.entries.append(choice.current.entry)
+        entry = choice.current.entry
+        if choice is primary and os.getenv(cfg.PASSAGE_MODEL_ENV):
+            keys = list(store.extract_terms(query, drop_stop=True))
+            entry, cost = granularity.add_passage_evidence(
+                entry, candidates[0][0], keys, query, budget - plan.used_chars,
+            )
+            plan.used_chars += cost
         plan.reasons[choice.uid] = f'V{choice.current.level} · {choice.current.cost} 字'
+        plan.entries.append(entry)
     return plan
