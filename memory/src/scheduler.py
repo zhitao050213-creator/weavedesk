@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import associations
 import config as cfg
 import granularity
+import question_model
 import store
 
 
@@ -130,6 +131,11 @@ def plan_context(conn, candidates, query, budget):
             keys = list(store.extract_terms(query, drop_stop=True))
             entry, cost = granularity.add_passage_evidence(
                 entry, candidates[0][0], keys, query, budget - plan.used_chars,
+            )
+            plan.used_chars += cost
+        if choice is primary:
+            entry, cost = question_model.add_evidence(
+                entry, candidates[0][0]['answer_clean'], query, budget - plan.used_chars,
             )
             plan.used_chars += cost
         plan.reasons[choice.uid] = f'V{choice.current.level} · {choice.current.cost} 字'

@@ -10,6 +10,7 @@ import test_recall_v05 as baseline
 from test_recall_v05 import cfg, store, write
 import scheduler
 import semantic
+import question_model
 import decisions
 
 
@@ -129,6 +130,34 @@ class TestSchedule(unittest.TestCase):
         for expected in ('82.5 ms', '2,400 字', 'v2.3.1', 'values#t'):
             self.assertIn(expected, blob)
         self.assertLessEqual(len(blob), 4500)
+
+    def test_qwen_supplements_only_unresolved_evidence(self):
+        padding = '青泉检索说明与运行记录。' * 140
+        write(self.raw, 'qwen', '青泉检索测试记录',
+              padding + '\n| 平均耗时 | 36.18 ms |\n' + padding
+              + '\n| 测试样本 | 66 轮 |\n' + padding)
+
+        def choose(query, known, candidates):
+            return [i for i, (_, text) in enumerate(candidates) if '66 轮' in text]
+
+        query = '请核对青泉检索两处信息：耗时和测试规模'
+        baseline = store.query_memory(query, self.raw, max_chars=4500)
+        with patch.dict(os.environ, {cfg.QUESTION_MODEL_ENV: '1'}), patch.object(
+                question_model, '_request', side_effect=choose) as request:
+            picks = store.query_memory(query, self.raw, max_chars=4500)
+            request.assert_called_once()
+            parts = picks[0][1]
+            self.assertIn('66 轮', dict(parts)['拆题证据摘录'])
+            self.assertEqual([part for part in parts if part[0] != '拆题证据摘录'], baseline[0][1])
+            self.assertLessEqual(len(json.dumps(picks, ensure_ascii=False)), 4500)
+            request.reset_mock()
+            store.query_memory('请核实青泉检索的平均耗时', self.raw)
+            request.assert_not_called()
+        explicit = '请核对青泉检索两处信息：| 平均耗时 |；| 测试样本 |'
+        with patch.dict(os.environ, {cfg.QUESTION_MODEL_ENV: '1'}), patch.object(
+                question_model, '_request', return_value=[]):
+            picks = store.query_memory(explicit, self.raw, max_chars=4500)
+            self.assertIn('66 轮', dict(picks[0][1])['拆题证据摘录'])
 
     def test_pinned(self):
         quote = '确认采用石竹接头'
