@@ -9,6 +9,7 @@ from unittest.mock import patch
 import test_recall_v05 as baseline
 from test_recall_v05 import cfg, store, write
 import scheduler
+import semantic
 import decisions
 
 
@@ -82,6 +83,19 @@ class TestSchedule(unittest.TestCase):
         self.assertIn('十二人', str(picks))
         self.assertIn('gallery#t', str(picks))
         self.assertLessEqual(len(json.dumps(picks, ensure_ascii=False)), 800)
+
+    def test_passage_model_only_when_rules_cannot_locate_evidence(self):
+        padding = '日常巡检照常记录。' * 100
+        answer = padding + '来宾须套一次性足套。' + padding
+        write(self.raw, 'lab', '胡桃实验室参观要求', answer)
+        with patch.object(semantic, 'passage_focus', return_value=len(padding) + 5) as locate:
+            picks = store.query_memory('胡桃实验室进去要换鞋吗', self.raw, max_chars=800)
+            self.assertIn('一次性足套', str(picks))
+            self.assertLessEqual(len(json.dumps(picks, ensure_ascii=False)), 800)
+            locate.assert_called_once()
+            locate.reset_mock()
+            store.query_memory('胡桃实验室一次性足套要求', self.raw)
+            locate.assert_not_called()
 
     def test_pinned(self):
         quote = '确认采用石竹接头'

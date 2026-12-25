@@ -40,6 +40,8 @@
 
 V0.6.3.1 在词法定位缺乏有效锚点时扫描完整脱敏回答，用数量、原因和位置等答案线索定位中段原文。多个同等线索仍保留渐进式回读。使用 `python3 -B -X utf8 memory/tests/benchmark_context.py --compare-evidence` 对比 V0.6.3 与该增强版本。
 
+段落语义回退可选启用。动态调度开启后，将 `MEMORY_PASSAGE_MODEL` 设置为已安装在本机 Ollama 的嵌入模型（实测用 `bge-m3`）。服务地址固定为回环地址，`MEMORY_PASSAGE_PORT` 默认 11434。每次查询最多对首条长回答调用一次，条件是词法与答案线索均未定位到证据。重复片段去重，最多提交 24 个片段，低分、分差不足、超时或模型不可用时沿用规则摘录。输出仍为脱敏原文摘录和轮次定位。运行 `python3 -B -X utf8 memory/tests/benchmark_context.py --compare-model` 比较开启前后的表现。
+
 ## 目录结构
 
 ```text

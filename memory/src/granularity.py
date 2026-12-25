@@ -5,6 +5,7 @@ from bisect import bisect_left
 from dataclasses import dataclass
 
 import config as cfg
+import semantic
 import store
 
 
@@ -83,13 +84,16 @@ def _answer_part(answer, focus, limit, keys, summary):
     return ['AI 回复摘录', detail]
 
 
-def build_views(row, origin, keys, target, files, previous, query, prefer_summary):
+def build_views(row, origin, keys, target, files, previous, query, prefer_summary,
+                allow_semantic=False):
     uid = row['turn_uid']
     prompt = row['prompt_clean']
     answer = row['answer_clean']
     focus = _focus(answer, prompt, keys)
     if focus is None and len(answer) > cfg.VIEW_LIMITS[1]:
         focus = _fallback_focus(answer, query)
+        if focus is None and allow_semantic:
+            focus = semantic.passage_focus(answer, query)
         if focus is not None:
             prefer_summary = False
     label = origin + '记忆' if origin in ('热', '温') else origin

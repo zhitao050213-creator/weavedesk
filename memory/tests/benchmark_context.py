@@ -59,10 +59,23 @@ def fixture(raw):
     ]
 
 
-def benchmark(compare_evidence=False):
+def benchmark(compare_evidence=False, compare_model=False):
+    model = os.getenv(cfg.PASSAGE_MODEL_ENV, '')
+    if compare_model and not model:
+        raise SystemExit(f'Set {cfg.PASSAGE_MODEL_ENV} to a local Ollama embedding model')
     with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {cfg.BGE_DIR_ENV: ''}):
         raw = Path(temp) / 'raw'
         cases = fixture(raw)
+        if compare_model:
+            padding = '巡检日志存放于值班室。' * 85
+            for uid, title, question, evidence in (
+                ('gallery', '紫藤展馆访客须知', '紫藤展馆对宠物友好吗', '未系牵引绳的犬只谢绝入内'),
+                ('lab', '胡桃实验室参观要求', '胡桃实验室进去要换鞋吗', '来宾须套一次性足套'),
+                ('garden', '山杏花园访客安排', '山杏花园能带便当吗', '自备餐食可在草坪享用'),
+            ):
+                write(raw, uid, title, padding + evidence + '。' + padding)
+                cases.append((question, [evidence]))
+            store.sync_index(raw)
         print('turns', len(list(raw.glob('*.json'))), 'questions', len(cases))
         for budget in (4500, 800):
             times = {False: [], True: []}
@@ -71,7 +84,10 @@ def benchmark(compare_evidence=False):
                 for query, expected in cases:
                     for dynamic in ([False, True] if repeat % 2 == 0 else [True, False]):
                         start = time.perf_counter()
-                        if compare_evidence and not dynamic:
+                        if compare_model:
+                            with patch.dict(os.environ, {cfg.PASSAGE_MODEL_ENV: model if dynamic else ''}):
+                                picks = store.query_memory(query, raw, max_chars=budget, dynamic=True)
+                        elif compare_evidence and not dynamic:
                             # V0.6.3 used only the lexical anchor and head/tail fallback.
                             with patch.object(granularity, '_fallback_focus', return_value=None):
                                 picks = store.query_memory(query, raw, max_chars=budget, dynamic=True)
@@ -90,7 +106,10 @@ def benchmark(compare_evidence=False):
             for dynamic, rows in results.items():
                 costs, full, hits, total = zip(*rows)
                 samples = sorted(times[dynamic])
-                version = 'V0.6.3.1' if dynamic else 'V0.6.3' if compare_evidence else 'V0.5'
+                if compare_model:
+                    version = 'V0.6.3.1 + model' if dynamic else 'V0.6.3.1 rules'
+                else:
+                    version = 'V0.6.3.1' if dynamic else 'V0.6.3' if compare_evidence else 'V0.5'
                 print(budget, version, 'chars', statistics.mean(costs),
                       'injected', statistics.mean(full), 'hits', sum(hits), '/', sum(total),
                       'complete', sum(h == t for h, t in zip(hits, total)),
@@ -101,5 +120,8 @@ def benchmark(compare_evidence=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--compare-evidence', action='store_true')
-    benchmark(parser.parse_args().compare_evidence)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--compare-evidence', action='store_true')
+    mode.add_argument('--compare-model', action='store_true')
+    options = parser.parse_args()
+    benchmark(options.compare_evidence, options.compare_model)

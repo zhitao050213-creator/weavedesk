@@ -1,6 +1,9 @@
 """Optional CPU-only BGE-zh ONNX reader. Never downloads models or stores vectors."""
 import os
 import re
+import json
+import math
+import http.client
 from functools import lru_cache
 from pathlib import Path
 
@@ -53,6 +56,60 @@ def rank(query, candidates):
         return []
     return [uid for score, uid in scores
             if score >= max(cfg.BGE_MIN_COSINE, best - cfg.BGE_MAX_GAP)][:cfg.RANKED_LIMIT]
+
+
+def passage_focus(answer, query):
+    model = os.getenv(cfg.PASSAGE_MODEL_ENV)
+    if not model or len(answer) <= cfg.PASSAGE_MIN_CHARS:
+        return None
+    passages = {}
+    for sentence in re.finditer(r'[^。！？；\n]+', answer):
+        body = sentence.group()
+        step = cfg.PASSAGE_CHARS // 2
+        for offset in range(0, len(body), step):
+            piece = body[offset:offset + cfg.PASSAGE_CHARS]
+            if piece.strip():
+                passages.setdefault(piece.strip(), sentence.start() + offset)
+            if offset + cfg.PASSAGE_CHARS >= len(body):
+                break
+    items = list(passages.items())
+    if len(items) < 2:
+        return None
+    if len(items) > cfg.PASSAGE_LIMIT:
+        last = len(items) - 1
+        items = [items[i * last // (cfg.PASSAGE_LIMIT - 1)] for i in range(cfg.PASSAGE_LIMIT)]
+    try:
+        port = int(os.getenv(cfg.PASSAGE_PORT_ENV, '11434'))
+        connection = http.client.HTTPConnection('127.0.0.1', port, timeout=cfg.PASSAGE_TIMEOUT)
+        try:
+            payload = {'model': model, 'input': [query] + [body for body, _ in items]}
+            connection.request('POST', '/api/embed', json.dumps(payload),
+                               {'Content-Type': 'application/json'})
+            response = connection.getresponse()
+            if response.status != 200:
+                return None
+            vectors = json.loads(response.read())['embeddings']
+        finally:
+            connection.close()
+        if len(vectors) != len(items) + 1:
+            return None
+        needle = vectors[0]
+        scores = []
+        for vector, (body, offset) in zip(vectors[1:], items):
+            if len(vector) != len(needle):
+                return None
+            dot = sum(a * b for a, b in zip(needle, vector))
+            score = dot / (math.hypot(*needle) * math.hypot(*vector))
+            if not math.isfinite(score):
+                return None
+            scores.append((score, offset + len(body) // 2))
+        scores.sort(reverse=True)
+        best, offset = scores[0]
+        if best >= cfg.PASSAGE_MIN_COSINE and best - scores[1][0] >= cfg.PASSAGE_MIN_MARGIN:
+            return offset
+    except (OSError, ValueError, TypeError, KeyError, ZeroDivisionError, http.client.HTTPException):
+        return None
+    return None
 
 
 def fuse(*rankings):

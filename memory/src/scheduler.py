@@ -68,7 +68,8 @@ def _choices(conn, candidates, query, plan):
         files = [store.redact(path) for path in associations.files(conn, uid)[:cfg.EDGE_LIMIT]]
         target = primary if not choices else supporting
         views = granularity.build_views(row, origin, keys, target, files, previous,
-                                        query, plan.task in ('概览', '通用'))
+                                        query, plan.task in ('概览', '通用'),
+                                        allow_semantic=not choices)
         # Fused rank includes recency, explicit labels and optional semantic hits.
         priority = 1 / (rank + 1)
         if score:
