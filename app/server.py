@@ -96,11 +96,22 @@ def make_handler(ws: AppWorkspace):
                     self._send_json(ws.get_turn_detail(project_id, turn_uid))
                     return
 
+                if path == '/api/file':
+                    project_id = (qs.get('project_id') or ['weavedesk'])[0]
+                    rel_path = (qs.get('path') or [''])[0]
+                    if not rel_path:
+                        self._send_json({'error': 'missing path'}, HTTPStatus.BAD_REQUEST)
+                        return
+                    self._send_json(ws.read_project_file(project_id, rel_path))
+                    return
+
                 if path == '/api/health':
                     self._send_json({'ok': True})
                     return
 
                 self._send_static(path)
+            except ValueError as exc:
+                self._send_json({'error': str(exc)}, HTTPStatus.BAD_REQUEST)
             except KeyError as exc:
                 self._send_json({'error': str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:
@@ -116,9 +127,19 @@ def make_handler(ws: AppWorkspace):
                     self._send_json({'project': proj}, HTTPStatus.CREATED)
                     return
 
+                if path == '/api/projects/from-idea':
+                    res = ws.create_project_from_idea(body)
+                    self._send_json(res, HTTPStatus.CREATED)
+                    return
+
                 if path == '/api/models':
                     catalog = ws.add_custom_model(body.get('agent') or '', body.get('model') or '')
                     self._send_json({'agent_catalog': catalog}, HTTPStatus.CREATED)
+                    return
+
+                if path == '/api/decisions':
+                    dec = ws.create_user_decision(body)
+                    self._send_json({'decision': dec}, HTTPStatus.CREATED)
                     return
 
                 if path == '/api/recall':
@@ -148,7 +169,15 @@ def make_handler(ws: AppWorkspace):
                     proj = ws.update_project(project_id, body)
                     self._send_json({'project': proj})
                     return
+                if path.startswith('/api/decisions/') and path.count('/') == 3:
+                    event_id = urllib.parse.unquote(path.split('/')[3])
+                    body = self._read_json_body()
+                    dec = ws.modify_user_decision(event_id, body)
+                    self._send_json({'decision': dec})
+                    return
                 self._send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
+            except ValueError as exc:
+                self._send_json({'error': str(exc)}, HTTPStatus.BAD_REQUEST)
             except KeyError as exc:
                 self._send_json({'error': str(exc)}, HTTPStatus.NOT_FOUND)
             except Exception as exc:

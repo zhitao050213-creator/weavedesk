@@ -4,47 +4,65 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=3" />
+  <link rel="stylesheet" href="/styles.css?v=11" />
 </head>
 <body>
   <div id="app" class="app-shell">
     <!-- ==================== VIEW 1: HOME ==================== -->
     <section id="view-home" class="view-grid view-home">
       <!-- Left Column: Brand + Recent Conversations + Token Heatmap Calendar + Settings -->
-      <aside class="col col-left">
+      <aside id="home-col-left" class="col col-left">
         <div class="window-brand">
-          <div class="traffic-dots" aria-hidden="true">
-            <span class="dot dot-red"></span>
-            <span class="dot dot-yellow"></span>
-            <span class="dot dot-green"></span>
+          <div class="brand-left">
+            <div class="traffic-dots" aria-hidden="true">
+              <span class="dot dot-red"></span>
+              <span class="dot dot-yellow"></span>
+              <span class="dot dot-green"></span>
+            </div>
+            <span class="brand-name">weavedesk</span>
           </div>
-          <span class="brand-name">weavedesk</span>
+          <button class="icon-pane-btn" data-collapse="homeLeft" title="收起左侧栏">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+          </button>
         </div>
 
-        <div class="panel-header-row">
-          <h2 class="section-title">最近的对话</h2>
-          <button id="btn-clear-date" class="chip-btn hidden" title="清除日期筛选">清除筛选 ×</button>
+        <div id="home-recent-section" class="tree-section tree-section-grow">
+          <div class="tree-section-head">
+            <button class="tree-fold-trigger" data-collapse="homeRecent" title="收起/展开最近的对话">
+              <span class="fold-caret" id="caret-homeRecent">⌄</span>
+              <span class="section-title">最近的对话</span>
+              <span class="left-mode-hint">每主项目最新</span>
+              <span id="hint-homeRecent" class="folded-summary hidden"></span>
+            </button>
+            <button id="btn-clear-date" class="chip-btn hidden" title="清除日期筛选">清除筛选 ×</button>
+          </div>
+          <div id="home-recent-body" class="tree-section-body grow-body">
+            <div id="home-recent-list" class="scroll-list recent-list"></div>
+          </div>
         </div>
-
-        <div id="home-recent-list" class="scroll-list recent-list"></div>
 
         <!-- Token Heatmap Calendar -->
-        <div class="calendar-card">
-          <div class="calendar-head">
-            <span class="calendar-title">日历 · Token 显色深</span>
-            <span id="calendar-total" class="calendar-meta">—</span>
+        <div id="home-cal-section" class="tree-section">
+          <div class="tree-section-head">
+            <button class="tree-fold-trigger" data-collapse="homeCal" title="收起/展开 Token 日历">
+              <span class="fold-caret" id="caret-homeCal">⌄</span>
+              <span class="section-title">日历 · Token 显色深</span>
+              <span id="calendar-total" class="calendar-meta">—</span>
+            </button>
           </div>
-          <div id="calendar-grid" class="calendar-grid" role="grid" aria-label="Token 消耗热力图日历"></div>
-          <div class="calendar-foot">
-            <span id="calendar-hint" class="calendar-hint">悬停看消耗，点击按日筛选</span>
-            <div class="legend">
-              <span>少</span>
-              <span class="heat-cell lvl-0"></span>
-              <span class="heat-cell lvl-1"></span>
-              <span class="heat-cell lvl-2"></span>
-              <span class="heat-cell lvl-3"></span>
-              <span class="heat-cell lvl-4"></span>
-              <span>多</span>
+          <div id="home-cal-body" class="calendar-card">
+            <div id="calendar-grid" class="calendar-grid" role="grid" aria-label="Token 消耗热力图日历"></div>
+            <div class="calendar-foot">
+              <span id="calendar-hint" class="calendar-hint">悬停看消耗，点击按日筛选</span>
+              <div class="legend">
+                <span>少</span>
+                <span class="heat-cell lvl-0"></span>
+                <span class="heat-cell lvl-1"></span>
+                <span class="heat-cell lvl-2"></span>
+                <span class="heat-cell lvl-3"></span>
+                <span class="heat-cell lvl-4"></span>
+                <span>多</span>
+              </div>
             </div>
           </div>
         </div>
@@ -58,21 +76,35 @@
         </div>
       </aside>
 
-      <!-- Center Column: Overview KPIs + Projects + Agent Cockpit + Starter Templates -->
+      <!-- Center Column: DSH-style top toggle bar + Overview KPIs + My Projects (pinned) + Starter Templates -->
       <main class="col col-center home-center">
-        <div class="center-top">
-          <div>
-            <h1 class="page-heading">开始一个项目</h1>
-            <p class="page-sub">以项目为中心，自动串通多 Agent 对话、粒计算记忆、重要决策与交付物</p>
+        <div class="pane-topbar">
+          <div class="pane-topbar-left">
+            <button id="btn-expand-home-left" class="pane-restore-pill hidden" data-expand="homeLeft" title="展开左侧栏（最近对话 · Token 日历）">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+              <span id="pill-home-left-txt">对话 · 日历</span>
+            </button>
+            <div>
+              <h1 class="page-heading">开始一个项目</h1>
+              <p class="page-sub">以项目为中心，自动串通多 Agent 对话、粒计算记忆、重要决策与交付物</p>
+            </div>
           </div>
-          <div id="home-system-chips" class="system-chips"></div>
+          <div class="pane-topbar-right">
+            <div id="home-system-chips" class="system-chips"></div>
+            <button id="btn-toggle-home-kpi" class="chip-btn" data-collapse="homeKpi" title="收起/展开顶部总览">总览 ⌄</button>
+            <button id="btn-expand-home-right" class="pane-restore-pill hidden" data-expand="homeRight" title="展开右侧栏（重要决策 · 记忆库）">
+              <span id="pill-home-right-txt">决策 · 记忆</span>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
+            </button>
+          </div>
         </div>
 
-        <!-- 1. Live Workspace KPI Strip -->
+        <!-- 1. Live Workspace KPI Strip (independently collapsible to compact hint line) -->
         <div id="home-kpi-strip" class="kpi-strip"></div>
+        <button id="home-kpi-pill" class="inline-hint-pill hidden" data-expand="homeKpi">📊 工作台总览 · 点击展开 ▾</button>
 
-        <!-- 2. Projects Section with Status Filter -->
-        <div class="center-section">
+        <!-- 2. Projects Section (ALWAYS VISIBLE, never collapsed) -->
+        <div class="center-section projects-pinned-section">
           <div class="center-section-head">
             <h2 class="section-title">📂 我的项目</h2>
             <div id="home-status-filters" class="filter-pills">
@@ -85,13 +117,16 @@
           <div id="home-project-grid" class="project-grid"></div>
         </div>
 
-        <!-- 3. Starter Templates (9 Curated Everyday & Pro Workflows) + Primary New Project Action -->
-        <div class="center-section">
+        <!-- 3. Starter Templates (independently collapsible to compact hint line) -->
+        <div id="home-tpl-section" class="center-section">
           <div class="center-section-head">
-            <h2 class="section-title">⚡ 快速起步模板</h2>
+            <button class="tree-fold-trigger" data-collapse="homeTpl" title="收起/展开快速起步模板">
+              <span class="fold-caret" id="caret-homeTpl">⌄</span>
+              <span class="section-title">⚡ 快速起步模板</span>
+            </button>
             <span class="section-hint">不知道从哪开始？点选场景自动预填卡点、待办与工作流骨架</span>
           </div>
-          <div class="template-grid">
+          <div id="home-tpl-body" class="template-grid">
             <button class="template-card" data-tpl="软件开发" data-blocker="核心功能范围与目录分支待确认" data-todo="确定 V0.1 最小闭环并拉出独立开发分支">
               <div class="tpl-head"><span class="tpl-title">💻 软件研发</span><span class="tpl-tag">研发</span></div>
               <div class="tpl-desc">代码仓 + 分支门禁 + 架构决策防返工</div>
@@ -130,90 +165,197 @@
             </button>
           </div>
         </div>
+        <button id="home-tpl-pill" class="inline-hint-pill hidden" data-expand="homeTpl">⚡ 快速起步模板 · 9 套常用场景（软件/论文/调研/数据…） · 展开 ▾</button>
 
         <div class="new-project-bar">
-          <button id="btn-new-project" class="btn-primary-large">
-            <span>＋ 构建一个新项目</span>
+          <button id="btn-new-idea" class="btn-primary-large">
+            <span>✨ 你有什么新想法？</span>
           </button>
         </div>
       </main>
 
-      <!-- Right Column: Search + Separated Decisions & Memory Bank -->
-      <aside class="col col-right home-right">
-        <div class="right-search-box">
-          <input
-            id="home-search-input"
-            type="search"
-            class="search-input"
-            placeholder="搜索重要决策与记忆库（支持关键词）…"
-            autocomplete="off"
-          />
-          <button id="home-search-clear" class="icon-clear hidden" title="清空搜索">×</button>
+      <!-- Right Column: Search + Independently Collapsible Decisions & Memory Bank + Inline Reader -->
+      <aside id="home-col-right" class="col col-right home-right">
+        <div id="home-right-main" class="col-pane-stack">
+          <div class="right-top-bar">
+            <div class="right-search-box" style="flex:1;">
+              <input
+                id="home-search-input"
+                type="search"
+                class="search-input"
+                placeholder="搜索重要决策与记忆库（支持关键词）…"
+                autocomplete="off"
+              />
+              <button id="home-search-clear" class="icon-clear hidden" title="清空搜索">×</button>
+            </div>
+            <button class="icon-pane-btn" data-collapse="homeRight" title="收起右侧栏">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
+            </button>
+          </div>
+
+          <!-- Section A: Key Decisions (independently collapsible) -->
+          <div id="home-dec-block" class="split-block split-decisions">
+            <div class="block-header">
+              <button class="tree-fold-trigger" data-collapse="homeDec" title="单独收起/展开重要决策">
+                <span class="fold-caret" id="caret-homeDec">⌄</span>
+                <span class="section-title">⭐ 重要决策</span>
+                <span id="home-decisions-count" class="count-badge">0</span>
+              </button>
+              <button id="btn-home-add-decision" class="chip-btn chip-accent" title="自主添加一条重要决策">＋ 添加</button>
+            </div>
+            <div id="home-decisions-list" class="scroll-list block-list"></div>
+          </div>
+
+          <!-- Section B: Memory Bank (independently collapsible) -->
+          <div id="home-mem-block" class="split-block split-memories">
+            <div class="block-header">
+              <button class="tree-fold-trigger" data-collapse="homeMem" title="单独收起/展开记忆库">
+                <span class="fold-caret" id="caret-homeMem">⌄</span>
+                <span class="section-title">🧠 记忆库</span>
+                <span class="mem-mode-hint">优先最近热记忆</span>
+              </button>
+              <span id="home-memories-count" class="count-badge">0</span>
+            </div>
+            <div id="home-memories-list" class="scroll-list block-list"></div>
+          </div>
         </div>
 
-        <!-- Section A: Key Decisions (strictly separated) -->
-        <div class="split-block split-decisions">
-          <div class="block-header">
-            <h2 class="section-title">⭐ 重要决策</h2>
-            <span id="home-decisions-count" class="count-badge">0</span>
+        <!-- Inline Docked Reader inside Home Right Sidebar -->
+        <div id="home-right-reader" class="sidebar-reader hidden">
+          <div class="reader-head">
+            <button class="reader-back-btn" data-close-reader="homeRight">← 返回列表</button>
+            <div class="header-actions">
+              <button class="chip-btn" data-widen-reader="homeRight" title="切换侧栏宽屏阅读">⤢ 宽屏</button>
+              <button class="chip-btn" data-fullscreen-reader="homeRight" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
+              <button class="icon-pane-btn" data-collapse="homeRight" title="收起右侧栏">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
+              </button>
+            </div>
           </div>
-          <div id="home-decisions-list" class="scroll-list block-list"></div>
-        </div>
-
-        <!-- Section B: Memory Bank (strictly separated) -->
-        <div class="split-block split-memories">
-          <div class="block-header">
-            <h2 class="section-title">🧠 记忆库</h2>
-            <span id="home-memories-count" class="count-badge">0</span>
-          </div>
-          <div id="home-memories-list" class="scroll-list block-list"></div>
+          <div id="home-right-reader-title" class="reader-title">详情</div>
+          <div id="home-right-reader-body" class="reader-body"></div>
         </div>
       </aside>
     </section>
 
     <!-- ==================== VIEW 2: PROJECT WORKSPACE ==================== -->
     <section id="view-project" class="view-grid view-project hidden">
-      <!-- Left Column: Back + Project Name + Status + Resources + Turn Token Counter -->
-      <aside class="col col-left">
-        <div class="window-brand workspace-brand">
-          <button id="btn-back-home" class="back-btn" title="返回首页">← weavedesk</button>
+      <!-- Left Column (DSH Workspace Style): Back + Main/Sub-project Tree + Resources + Token + Inline File Reader -->
+      <aside id="proj-col-left" class="col col-left">
+        <div id="proj-left-main" class="col-pane-stack">
+          <div class="window-brand workspace-brand">
+            <button id="btn-back-home" class="back-btn" title="返回首页">← weavedesk</button>
+            <button class="icon-pane-btn" data-collapse="projLeft" title="收起左侧栏，拉宽对话区">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+            </button>
+          </div>
+
+          <div class="project-identity">
+            <div class="project-title-row">
+              <div class="proj-title-stack">
+                <span id="proj-level-badge" class="level-badge">主项目</span>
+                <h1 id="proj-title" class="proj-name">项目一</h1>
+              </div>
+              <button id="btn-toggle-proj-status" class="status-pill status-active" title="点击切换进行中/已暂停">进行中</button>
+            </div>
+            <div id="proj-engine-badge" class="engine-confirm-card" title="在下方输入区可随时自由切换 Agent 与模型">
+              <div class="engine-confirm-label">当前执行 Agent · 模型</div>
+              <div id="proj-engine-text" class="engine-confirm-value">—</div>
+            </div>
+          </div>
+
+          <div class="divider"></div>
+
+          <!-- PRIMARY LEFT SIDEBAR LIST: Main Project & 01~07 Sub-projects Tree -->
+          <div id="proj-subs-section" class="tree-section tree-section-primary">
+            <div class="tree-section-head">
+              <button class="tree-fold-trigger" data-collapse="projSubs" title="收起/展开项目与子项目树">
+                <span class="fold-caret" id="caret-projSubs">⌄</span>
+                <span class="section-title">项目与子项</span>
+                <span id="proj-subs-count" class="count-badge">0</span>
+              </button>
+              <button id="btn-sidebar-add-sub" class="chip-btn" title="新建分工子项目">＋ 子项</button>
+            </div>
+            <div id="proj-subs-body" class="tree-section-body grow-body">
+              <div id="proj-sidebar-tree" class="scroll-list sidebar-tree"></div>
+            </div>
+          </div>
+
+          <!-- SECONDARY LEFT SIDEBAR LIST: Resources (click filename to open inline in Left Sidebar!) -->
+          <div id="proj-res-section" class="tree-section tree-section-secondary">
+            <div class="tree-section-head">
+              <button class="tree-fold-trigger" data-collapse="projRes" title="单独收起/展开 Resources">
+                <span class="fold-caret" id="caret-projRes">⌄</span>
+                <span class="section-title">Resources</span>
+                <span id="proj-res-count" class="count-badge">0</span>
+              </button>
+              <button id="btn-add-resource" class="chip-btn">＋ 添加</button>
+            </div>
+            <div id="proj-res-body" class="tree-section-body grow-body">
+              <div id="proj-resources-list" class="scroll-list resources-list"></div>
+            </div>
+          </div>
+
+          <!-- Bottom-Left: Turn Token Counter (independently collapsible) -->
+          <div id="proj-tok-section" class="token-counter-card">
+            <div class="panel-header-row">
+              <button class="tree-fold-trigger" data-collapse="projTok" title="单独收起/展开 Token 计数">
+                <span class="fold-caret" id="caret-projTok">⌄</span>
+                <span class="token-label">token 计数 · 本轮对话</span>
+              </button>
+              <span id="proj-tok-mini" class="calendar-meta hidden">0 tok</span>
+            </div>
+            <div id="proj-tok-body">
+              <div class="token-main">
+                <span id="proj-turn-tokens" class="token-number">0</span>
+                <span class="token-unit">tok（估算）</span>
+              </div>
+              <div id="proj-token-breakdown" class="token-breakdown">注入记忆 0 · 会话累计 0</div>
+            </div>
+          </div>
         </div>
 
-        <div class="project-identity">
-          <div class="project-title-row">
-            <h1 id="proj-title" class="proj-name">项目一</h1>
-            <button id="btn-toggle-proj-status" class="status-pill status-active" title="点击切换进行中/已暂停">进行中</button>
+        <!-- Inline Docked Reader inside Project Left Sidebar (opens Resources right here!) -->
+        <div id="proj-left-reader" class="sidebar-reader hidden">
+          <div class="reader-head">
+            <button class="reader-back-btn" data-close-reader="projLeft">← 返回资料与子项</button>
+            <div class="header-actions">
+              <button class="chip-btn" data-widen-reader="projLeft" title="切换左侧栏宽屏阅读">⤢ 宽屏</button>
+              <button class="chip-btn" data-fullscreen-reader="projLeft" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
+              <button class="icon-pane-btn" data-collapse="projLeft" title="收起左侧栏">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+              </button>
+            </div>
           </div>
-          <div id="proj-root-path" class="proj-path">—</div>
-          <div id="proj-engine-badge" class="engine-confirm-card" title="在下方输入区可随时自由切换 Agent 与模型">
-            <div class="engine-confirm-label">当前执行 Agent · 模型</div>
-            <div id="proj-engine-text" class="engine-confirm-value">—</div>
-          </div>
-        </div>
-
-        <div class="divider"></div>
-
-        <div class="panel-header-row">
-          <h2 class="section-title">Resources</h2>
-          <button id="btn-add-resource" class="chip-btn">＋ 添加</button>
-        </div>
-        <div id="proj-resources-list" class="scroll-list resources-list"></div>
-
-        <!-- Bottom-Left: Turn Token Counter -->
-        <div class="token-counter-card">
-          <div class="token-label">token 计数 · 本轮对话</div>
-          <div class="token-main">
-            <span id="proj-turn-tokens" class="token-number">0</span>
-            <span class="token-unit">tok（估算）</span>
-          </div>
-          <div id="proj-token-breakdown" class="token-breakdown">注入记忆 0 · 会话累计 0</div>
+          <div id="proj-left-reader-title" class="reader-title">资料预览</div>
+          <div id="proj-left-reader-body" class="reader-body"></div>
         </div>
       </aside>
 
-      <!-- Center Column: Blocker/Next-Todo Banner + Session Switcher + Chat Stream + Input -->
+      <!-- Center Column: DSH-style Top Bar (with left/right restore icons) + Blocker/Todo + Session + Chat + Input -->
       <main class="col col-center workspace-center">
-        <!-- Explicit Project Blocker & Next Todo Bar -->
-        <div class="progress-banner">
+        <div class="ws-topbar">
+          <div class="pane-topbar-left">
+            <button id="btn-expand-proj-left" class="pane-restore-pill hidden" data-expand="projLeft" title="展开左侧栏（子项目 · Resources · Token）">
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
+              <span id="pill-proj-left-txt">子项 · 资料</span>
+            </button>
+            <div class="ws-breadcrumb">
+              <span id="ws-crumb-title" class="ws-crumb-title">WeaveDesk 织台</span>
+              <span id="proj-root-path" class="ws-crumb-path">—</span>
+            </div>
+          </div>
+          <div class="pane-topbar-right">
+            <button id="btn-toggle-proj-progress" class="chip-btn" data-collapse="projProgress" title="收起/展开卡点与待办">卡点/待办 ⌄</button>
+            <button id="btn-expand-proj-right" class="pane-restore-pill hidden" data-expand="projRight" title="展开右侧栏（白盒记忆 · 已交付文件）">
+              <span id="pill-proj-right-txt">记忆 · 交付</span>
+              <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- Explicit Project Blocker & Next Todo Bar (independently collapsible to compact hint line) -->
+        <div id="proj-progress-banner" class="progress-banner">
           <div class="progress-grid">
             <div class="progress-item blocker-item">
               <span class="progress-tag tag-blocker">🚧 当前卡在哪</span>
@@ -225,8 +367,11 @@
             </div>
           </div>
           <div id="proj-stale-alerts" class="stale-alert-row hidden"></div>
-          <button id="btn-edit-progress" class="edit-progress-btn">编辑进度</button>
+          <div class="progress-actions">
+            <button id="btn-edit-progress" class="edit-progress-btn">编辑进度</button>
+          </div>
         </div>
+        <button id="proj-progress-pill" class="inline-hint-pill hidden" data-expand="projProgress">🚧 卡点 & 🎯 待办 · 点击展开 ▾</button>
 
         <!-- Session Switcher -->
         <div class="session-bar">
@@ -276,36 +421,100 @@
         </div>
       </main>
 
-      <!-- Right Column: Upper (Explainable Hot/Warm/Cold Memory + Decisions) / Lower (Deliverables) -->
-      <aside class="col col-right workspace-right">
-        <!-- Upper Half: Explainable Memory Stratification -->
-        <div class="right-upper">
-          <div class="recall-head">
-            <div>
-              <h2 class="section-title">白盒记忆召回与分级依据</h2>
-              <div id="recall-meta-line" class="recall-meta-line">预算 0 / 4500 字</div>
+      <!-- Right Column: Independently Collapsible White-box Memory Recall & Delivered Files + Inline Reader -->
+      <aside id="proj-col-right" class="col col-right workspace-right">
+        <div id="proj-right-main" class="col-pane-stack">
+          <!-- Upper Half: Explainable Memory Stratification (independently collapsible) -->
+          <div id="proj-recall-block" class="right-upper">
+            <div class="recall-head">
+              <button class="tree-fold-trigger" data-collapse="projRecall" title="单独收起/展开白盒记忆召回">
+                <span class="fold-caret" id="caret-projRecall">⌄</span>
+                <div>
+                  <div class="section-title">白盒记忆召回</div>
+                  <div id="recall-meta-line" class="recall-meta-line">预算 0 / 4500 字</div>
+                </div>
+              </button>
+              <div class="header-actions">
+                <button id="btn-proj-add-decision" class="chip-btn chip-accent" title="为当前项目登记一条重要决策">＋ 记决策</button>
+                <button id="btn-recall-rules" class="chip-btn" title="查看降级与归档规则">规则</button>
+                <button class="icon-pane-btn" data-collapse="projRight" title="收起右侧栏，拉宽对话区">
+                  <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
+                </button>
+              </div>
             </div>
-            <button id="btn-recall-rules" class="chip-btn" title="查看降级与归档规则">规则说明</button>
+
+            <div id="proj-recall-body" class="tree-section-body grow-body">
+              <div id="recall-pinned-decisions" class="pinned-strip hidden"></div>
+              <div id="recall-scroll" class="scroll-list recall-scroll">
+                <div id="recall-hot-group" class="tier-group"></div>
+                <div id="recall-warm-group" class="tier-group"></div>
+                <div id="recall-cold-group" class="tier-group"></div>
+              </div>
+            </div>
           </div>
 
-          <div id="recall-pinned-decisions" class="pinned-strip hidden"></div>
-
-          <div id="recall-scroll" class="scroll-list recall-scroll">
-            <div id="recall-hot-group" class="tier-group"></div>
-            <div id="recall-warm-group" class="tier-group"></div>
-            <div id="recall-cold-group" class="tier-group"></div>
+          <!-- Lower Half: Delivered Files (independently collapsible, opens inline in Right Sidebar!) -->
+          <div id="proj-deliv-block" class="right-lower">
+            <div class="block-header">
+              <button class="tree-fold-trigger" data-collapse="projDeliv" title="单独收起/展开已交付文件">
+                <span class="fold-caret" id="caret-projDeliv">⌄</span>
+                <span class="section-title">📦 已交付文件</span>
+                <span id="proj-deliverables-count" class="count-badge">0</span>
+              </button>
+            </div>
+            <div id="proj-deliv-body" class="tree-section-body grow-body">
+              <div id="proj-deliverables-list" class="scroll-list deliverables-list"></div>
+            </div>
           </div>
         </div>
 
-        <!-- Lower Half: Delivered Files -->
-        <div class="right-lower">
-          <div class="block-header">
-            <h2 class="section-title">📦 已交付文件</h2>
-            <span id="proj-deliverables-count" class="count-badge">0</span>
+        <!-- Inline Docked Reader inside Project Right Sidebar (opens Deliverables / Memories / Decisions right here!) -->
+        <div id="proj-right-reader" class="sidebar-reader hidden">
+          <div class="reader-head">
+            <button class="reader-back-btn" data-close-reader="projRight">← 返回记忆与交付</button>
+            <div class="header-actions">
+              <button class="chip-btn" data-widen-reader="projRight" title="切换右侧栏宽屏阅读">⤢ 宽屏</button>
+              <button class="chip-btn" data-fullscreen-reader="projRight" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
+              <button class="icon-pane-btn" data-collapse="projRight" title="收起右侧栏">
+                <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
+              </button>
+            </div>
           </div>
-          <div id="proj-deliverables-list" class="scroll-list deliverables-list"></div>
+          <div id="proj-right-reader-title" class="reader-title">内容预览</div>
+          <div id="proj-right-reader-body" class="reader-body"></div>
         </div>
       </aside>
+    </section>
+
+    <!-- ==================== VIEW 3: NEW IDEA DIALOG (AUTO-CREATES PROJECT) ==================== -->
+    <section id="view-idea" class="idea-view hidden">
+      <div class="idea-shell">
+        <div class="idea-topbar">
+          <button id="btn-idea-back" class="back-btn">← 返回首页</button>
+          <div class="idea-heading">✨ 你有什么新想法？</div>
+          <span class="idea-subhint">直接对话描述想法，聊完自动提炼简短项目名并生成专属项目</span>
+        </div>
+
+        <div id="idea-created-banner" class="idea-created-banner hidden">
+          <span id="idea-created-text">🎉 已自动创建新项目</span>
+          <button id="btn-idea-enter-project" class="btn-primary">进入新项目工作台 →</button>
+        </div>
+
+        <div id="idea-chat-stream" class="chat-stream idea-chat-stream"></div>
+
+        <form id="idea-input-form" class="composer-wrap idea-composer">
+          <div class="composer-form">
+            <input
+              id="idea-input-box"
+              type="text"
+              class="composer-input"
+              placeholder="说说你的新想法（例如：我想做一个自动整理科研文献并生成综述大纲的工具）…"
+              autocomplete="off"
+            />
+            <button type="submit" id="btn-idea-send" class="composer-send">发送并立项</button>
+          </div>
+        </form>
+      </div>
     </section>
   </div>
 
@@ -342,17 +551,29 @@
     </div>
   </div>
 
-  <!-- New Project Modal -->
+  <!-- New Project / Sub-project Modal -->
   <div id="modal-new-project" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>＋ 构建一个新项目</h3>
+        <h3 id="modal-new-project-title">＋ 构建一个新项目</h3>
         <button class="modal-close" data-close="modal-new-project">×</button>
       </div>
       <form id="form-new-project" class="modal-body form-stack">
+        <div class="field-row">
+          <label class="field">
+            <span>项目层级</span>
+            <select name="parent_id" id="new-proj-parent-select">
+              <option value="">主项目（独立大项目）</option>
+            </select>
+          </label>
+          <label class="field" id="new-proj-code-field">
+            <span>子项目编号（选填，如 08）</span>
+            <input name="code" type="text" placeholder="留空自动按 01/02… 顺编" />
+          </label>
+        </div>
         <label class="field">
           <span>项目名称 *</span>
-          <input name="name" type="text" required placeholder="例如：毕业论文 / WeaveDesk UI" />
+          <input name="name" type="text" required placeholder="主项目如：毕业论文；子项目如：前端开发 / 文献综述" />
         </label>
         <div class="field-row">
           <label class="field">
@@ -377,8 +598,8 @@
             </select>
           </label>
         </div>
-        <label class="field">
-          <span>本地目录路径（留空则自动指向同级目录）</span>
+        <label class="field" id="new-proj-root-field">
+          <span>本地目录路径（子项目默认共享主项目目录与记忆库）</span>
           <input name="root" type="text" placeholder="例如：D:/projects/my-thesis" />
         </label>
         <label class="field">
@@ -391,7 +612,7 @@
         </label>
         <div class="modal-actions">
           <button type="button" class="btn-secondary" data-close="modal-new-project">取消</button>
-          <button type="submit" class="btn-primary">创建项目</button>
+          <button type="submit" class="btn-primary">创建</button>
         </div>
       </form>
     </div>
@@ -428,6 +649,43 @@
     </div>
   </div>
 
+  <!-- Add / Edit Decision Modal -->
+  <div id="modal-decision" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3 id="modal-decision-title">⭐ 添加重要决策</h3>
+        <button class="modal-close" data-close="modal-decision">×</button>
+      </div>
+      <form id="form-decision" class="modal-body form-stack">
+        <input type="hidden" name="mode" value="create" />
+        <input type="hidden" name="event_id" value="" />
+        <label class="field">
+          <span>所属项目</span>
+          <select name="project_id" id="dec-project-select"></select>
+        </label>
+        <label class="field">
+          <span>决策主题 * <small id="dec-topic-note" style="font-weight:400;color:var(--text-muted);"></small></span>
+          <input name="topic" id="dec-topic-input" type="text" required placeholder="例如：实验采样方案 / APP 技术栈" />
+        </label>
+        <label class="field">
+          <span>决策内容（将作为你的原话证据记入本地账本）*</span>
+          <textarea name="summary" id="dec-summary-input" rows="3" required placeholder="至少 4 个字，例如：采用 Python 标准库后端 + 轻量 Web 前端做 V0.1 MVP…"></textarea>
+        </label>
+        <label class="field">
+          <span>绑定受影响稿件路径（选填，逗号分隔）</span>
+          <input name="dep_refs" id="dec-deps-input" type="text" placeholder="例如：docs/method.md, README.md（后续改决策时自动亮 stale 预警）" />
+        </label>
+        <div id="dec-audit-hint" class="setting-desc">
+          提交后将自动写入本地原话证据并通过 V0.5 硬核验，所有 Agent（Antigravity / Codex / DSH）下次对话自动置顶遵守。
+        </div>
+        <div class="modal-actions">
+          <button type="button" class="btn-secondary" data-close="modal-decision">取消</button>
+          <button type="submit" id="btn-decision-submit" class="btn-primary">保存并生效</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Detail Drawer (for inspecting Full Sanitized Turn / Timeline / Decision Evidence) -->
   <div id="drawer-detail" class="drawer-backdrop hidden" role="dialog" aria-modal="true">
     <div class="drawer-panel">
@@ -442,6 +700,6 @@
   <!-- Floating Calendar Tooltip -->
   <div id="calendar-tooltip" class="cal-tooltip hidden"></div>
 
-  <script src="/app.js?v=3"></script>
+  <script src="/app.js?v=11"></script>
 </body>
 </html>

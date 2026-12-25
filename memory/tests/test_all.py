@@ -121,7 +121,7 @@ def test_store_v04_recall():
         assert not store.query_memory('SMOKE999 虚构跨端', raw_dir)
 
         # Voice typo normalization + primary hot 2500-char allowance
-        picks = store.query_memory('热机和温季在 Antiquity 怎么分层', raw_dir)
+        picks = store.query_memory('热机和温季在 Antiquity 怎么分层', raw_dir, dynamic=False)
         assert picks and '热记忆 ·' in picks[0][0]
         assert len(json.dumps(picks[0], ensure_ascii=False)) > 1500
 
@@ -134,6 +134,11 @@ def test_store_v04_recall():
             '接着上次继续做', raw_dir, current_session_id='33333333-3333-3333-3333-333333333333'
         )
         assert p_cont and '03记忆' in p_cont[0][0]
+        dynamic_cont = store.query_memory(
+            '接着上次继续做', raw_dir, current_session_id='33333333-3333-3333-3333-333333333333',
+            dynamic=True,
+        )
+        assert dynamic_cont and '03记忆' in dynamic_cont[0][0]
 
 
 def test_decisions_abc_guards_and_conflicts():

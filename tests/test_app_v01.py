@@ -118,9 +118,11 @@ class AppV01Test(unittest.TestCase):
         self.assertEqual(proj['effective_status'], 'attention')
         self.assertEqual(proj['status_label'], '待裁定')
         self.assertTrue(proj['recent_activity']['summary'])
-        # Decisions and memories are strictly separated
+        # Decisions and memories are strictly separated; memories expose hot/warm tier & reason
         self.assertGreaterEqual(len(home['decisions']), 2)
         self.assertGreaterEqual(len(home['memories']), 3)
+        self.assertIn(home['memories'][0]['memory_tier'], ('hot', 'warm'))
+        self.assertTrue(home['memories'][0].get('hot_reason'))
         # Calendar heatmap has 8+ week columns
         self.assertGreaterEqual(len(home['calendar']['weeks']), 8)
 
@@ -170,6 +172,16 @@ class AppV01Test(unittest.TestCase):
         self.assertEqual(code, 201)
         self.assertEqual(created['project']['name'], '毕业论文项目')
 
+        # Left sidebar recent_conversations shows exactly 1 latest entry per project (no duplicates)
+        code, home = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        recent_proj_ids = [r['project_id'] for r in home['recent_conversations']]
+        self.assertEqual(len(recent_proj_ids), len(set(recent_proj_ids)))
+        self.assertEqual(len(recent_proj_ids), 2)
+        self.assertEqual(home['recent_conversations'][0]['project_id'], 'weavedesk')
+        self.assertTrue(home['recent_conversations'][0]['has_conversation'])
+        self.assertFalse(home['recent_conversations'][1]['has_conversation'])
+
         _, detail = _http_json(f'{self.base}/api/projects/weavedesk')
         first_uid = detail['messages'][0]['turn_uid']
         code, turn = _http_json(
@@ -204,6 +216,129 @@ class AppV01Test(unittest.TestCase):
         self.assertEqual(detail['project']['active_agent'], 'Codex')
         self.assertEqual(detail['project']['active_model'], 'my-custom-codex-model')
         self.assertTrue(any(a['id'] == 'Ollama' for a in detail['agent_catalog']))
+
+    def test_user_decision_create_edit_and_retract_with_hard_audit(self):
+        # 1. Create a brand-new user decision with bound draft
+        code, created = _http_json(
+            f'{self.base}/api/decisions',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'topic': '界面视觉规范',
+                'summary': '默认采用明亮浅色纸张风格，设置内支持切深色',
+                'dep_refs': 'README.md',
+            },
+        )
+        self.assertEqual(code, 201)
+        dec1 = created['decision']
+        self.assertEqual(dec1['status'], 'active')
+        self.assertEqual(dec1['kind'], 'confirmed')
+        self.assertEqual(decisions.validate_ledger(self.raw_dir), [])
+
+        # 2. Modify the active decision -> creates superseding version, marks old draft stale
+        code, edited = _http_json(
+            f"{self.base}/api/decisions/{dec1['event_id']}",
+            method='PATCH',
+            payload={
+                'project_id': 'weavedesk',
+                'action': 'edit',
+                'summary': '默认明亮浅色纸张风格，并支持首页项目卡显示状态与待办',
+            },
+        )
+        self.assertEqual(code, 200)
+        dec2 = edited['decision']
+        self.assertEqual(dec2['status'], 'active')
+        self.assertEqual(dec2['replaces'], dec1['event_id'])
+        self.assertEqual(decisions.validate_ledger(self.raw_dir), [])
+
+        # 3. Retract the revised active decision
+        code, retracted = _http_json(
+            f"{self.base}/api/decisions/{dec2['event_id']}",
+            method='PATCH',
+            payload={
+                'project_id': 'weavedesk',
+                'action': 'retract',
+                'summary': '暂撤回旧版视觉约定，待下轮定稿',
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(retracted['decision']['kind'], 'retracted')
+        self.assertEqual(decisions.validate_ledger(self.raw_dir), [])
+
+        # 4. UI decision evidence file must NOT pollute left-column recent conversations
+        _, home = _http_json(f'{self.base}/api/home')
+        self.assertTrue(all(r['session_id'] != 'ui-user-decisions' for r in home['recent_conversations']))
+
+    def test_main_and_subproject_hierarchy_and_no_double_counting(self):
+        _, home_before = _http_json(f'{self.base}/api/home')
+        turns_before = home_before['overview']['total_turns']
+
+        # Create a sub-project under main project 'weavedesk'
+        code, created = _http_json(
+            f'{self.base}/api/projects',
+            method='POST',
+            payload={
+                'parent_id': 'weavedesk',
+                'code': '01',
+                'name': '产品研究',
+                'blocker': '竞品矩阵待定',
+                'next_todo': '整理首轮结论',
+            },
+        )
+        self.assertEqual(code, 201)
+        sub = created['project']
+        self.assertEqual(sub['parent_id'], 'weavedesk')
+        self.assertEqual(sub['code'], '01')
+        self.assertEqual(sub['name'], '01 产品研究')
+
+        # Home nests sub-project under main project & does NOT double count turns
+        code, home_after = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        self.assertEqual(len(home_after['projects']), 1)
+        self.assertEqual(len(home_after['projects'][0]['subprojects']), 1)
+        self.assertEqual(home_after['projects'][0]['subprojects'][0]['id'], sub['id'])
+        self.assertEqual(home_after['overview']['total_turns'], turns_before)
+        self.assertEqual(home_after['overview']['total_subprojects'], 1)
+
+        # Opening sub-project returns full hierarchy & shares main project decisions
+        code, detail = _http_json(f"{self.base}/api/projects/{sub['id']}")
+        self.assertEqual(code, 200)
+        self.assertTrue(detail['hierarchy']['is_subproject'])
+        self.assertEqual(detail['hierarchy']['main_project']['id'], 'weavedesk')
+        self.assertGreaterEqual(len(detail['decisions']), 2)
+
+    def test_inline_file_preview_api_and_path_safety(self):
+        code, file_data = _http_json(
+            f"{self.base}/api/file?project_id=weavedesk&path={urllib.parse.quote('docs/method.md', safe='')}"
+        )
+        self.assertEqual(code, 200)
+        self.assertIn('# Method Draft', file_data['content'])
+        self.assertFalse(file_data['binary'])
+
+        # Path traversal must be rejected (HTTP 400)
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            _http_json(f"{self.base}/api/file?project_id=weavedesk&path=../secret.txt")
+        self.assertEqual(ctx.exception.code, 400)
+
+    def test_create_project_from_conversational_idea(self):
+        code, res = _http_json(
+            f'{self.base}/api/projects/from-idea',
+            method='POST',
+            payload={'idea': '我想做一个自动整理每周科研文献并生成综述大纲的本地工具'},
+        )
+        self.assertEqual(code, 201)
+        proj = res['project']
+        self.assertTrue(2 <= len(proj['name']) <= 14)
+        self.assertNotIn('我想做一个', proj['name'])
+        self.assertIn(proj['template'], ('毕业论文', '软件开发'))
+        self.assertTrue(res['distilled']['reply'])
+
+        # Newly auto-created project immediately appears on Home with its first conversation turn
+        code, home = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        found = next((p for p in home['projects'] if p['id'] == proj['id']), None)
+        self.assertIsNotNone(found)
+        self.assertEqual(found['stats']['turn_count'], 1)
 
 
 if __name__ == '__main__':

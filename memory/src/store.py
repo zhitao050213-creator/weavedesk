@@ -802,6 +802,17 @@ def _detect_current_window(conn: sqlite3.Connection, current_session_id: str) ->
 def _make_add_turn(picks, q_stripped, max_chars, previous):
     """Share deduplication and budget across recent and ranked hits per query."""
     seen_uids = set()
+    if max_chars is None:
+        # Defer rendering and character accounting until after candidate fusion.
+        def collect(row, level, active_keys, score=None):
+            uid = row['turn_uid']
+            if uid in seen_uids or is_opt_out(row['prompt_raw']):
+                return False
+            seen_uids.add(uid)
+            picks.append((row, level, score))
+            return True
+        return collect
+
     used_chars = 0
     hot_turn_count = 0
 
@@ -842,7 +853,7 @@ def _document(row):
 
 def _score_and_stratify(
     valid_rows, documents, *, q_stripped, current_window, keys, specific_keys,
-    avg_len, idf, period_sizes, picks, try_add,
+    avg_len, idf, period_sizes, picks, try_add, defer=False,
 ):
     """FTS uses corpus statistics and full period sizes, fallback uses eligible rows."""
     norm_q = normalize_text(q_stripped)
@@ -915,6 +926,16 @@ def _score_and_stratify(
 
     hot_periods.sort(reverse=True)
     warm_periods.sort(reverse=True)
+
+    if defer:
+        for level, periods in [('热', hot_periods), ('温', warm_periods)]:
+            for _, _, _, indices in periods:
+                for i in sorted(indices, key=lambda i: (-turn_scores[i], valid_rows[i]['turn_uid'])):
+                    if len(picks) >= cfg.SCHEDULER_CANDIDATES:
+                        return picks
+                    if turn_scores[i] >= cfg.WARM_MIN:
+                        try_add(valid_rows[i], level, keys, turn_scores[i])
+        return picks
 
     base_count = len(picks)
     hot_added = 0
@@ -1078,7 +1099,7 @@ def _query_memory_fts5(
         valid_rows, map(_document, valid_rows),
         q_stripped=q_stripped, current_window=current_window, keys=keys,
         specific_keys=specific_keys, avg_len=avg_len, idf=idf,
-        period_sizes=period_sizes, picks=picks, try_add=try_add,
+        period_sizes=period_sizes, picks=picks, try_add=try_add, defer=max_chars is None,
     )
 
 
@@ -1088,6 +1109,7 @@ def query_memory(
     current_session_id: str = '',
     include_non_normal: bool = False,
     max_chars: int = cfg.CONTEXT_LIMIT,
+    *, dynamic=None,
 ) -> list:
     """Query SQLite turns with top-pinned decisions, FTS5 two-stage funnel, and Hot/Warm/Cold stratification."""
     q_stripped = (q or '').strip()
@@ -1100,21 +1122,33 @@ def query_memory(
     pinned = decisions.relevant_decisions(raw_dir, q_stripped)
     if associations.GENERIC.fullmatch(q_stripped):
         return pinned
-    hits = _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_chars)
+    if dynamic is None:
+        dynamic = cfg.DYNAMIC_CONTEXT_ENABLED
+    defer = dynamic and not include_non_normal
+    if defer and max_chars <= 0:
+        return pinned
+    hits = _lexical(q_stripped, raw_dir, current_session_id, include_non_normal,
+                    None if defer else max_chars)
     if include_non_normal:
         return pinned + [entry for _, _, entry in hits]
     hits = [hit for hit in hits if not is_opt_out(hit[0]['prompt_raw'])]
 
     conn = connect(raw_dir)
     try:
-        return pinned + _expand(conn, redact(q_stripped), hits, max_chars)
+        query = redact(q_stripped)
+        candidates = _collect_candidates(conn, query, hits)
+        if defer:
+            import scheduler
+            plan = scheduler.plan_context(conn, candidates, query, max_chars)
+            return pinned + plan.entries
+        return pinned + _expand(conn, query, hits, max_chars, candidates)
     finally:
         conn.close()
 
 
-def _expand(conn, query, hits, budget):
+def _collect_candidates(conn, query, hits):
     """Only weak matches can trigger BGE. Explicit entities take precedence."""
-    entries = {row['turn_uid']: entry for row, _, entry in hits}
+    entries = {hit[0]['turn_uid']: hit for hit in hits}
     order = list(entries)
     labels = set(associations.labels(query))
     if labels:
@@ -1128,8 +1162,7 @@ def _expand(conn, query, hits, budget):
             if is_opt_out(row['prompt_raw']) or MARK in row['prompt_raw'] or MARK in row['answer_raw']:
                 continue
             if uid not in order:
-                entry = _format_turn_context(row, '温', list(labels), query)
-                entries[uid] = ('一跳关联 · ' + entry[0], entry[1] + [['证据', uid]])
+                entries[uid] = (row, '一跳关联', None)
                 order.append(uid)
     elif (os.getenv(cfg.BGE_DIR_ENV) and not RECENT_CUE_RE.search(query)
           and not any(level == '热' for _, level, _ in hits)
@@ -1149,12 +1182,21 @@ def _expand(conn, query, hits, budget):
             order = semantic.fuse(ranked, order)
             for uid in ranked:
                 if uid not in entries:
-                    title, parts = _format_turn_context(candidates[uid], '温', [], query)
-                    entries[uid] = ('语义候选 · ' + title, parts + [['证据', uid]])
+                    entries[uid] = (candidates[uid], '语义候选', None)
+    return [entries[uid] for uid in order]
 
+
+def _expand(conn, query, hits, budget, candidates):
     result = []
-    for uid in order:
-        title, parts = entries[uid]
+    for row, level, entry in candidates:
+        uid = row['turn_uid']
+        if entry is None:
+            keys = list(set(associations.labels(query))) if level == '一跳关联' else []
+            title, parts = _format_turn_context(row, '温', keys, query)
+            title = level + ' · ' + title
+            parts.append(['证据', uid])
+        else:
+            title, parts = entry
         size = len(title) + sum(len(a) + len(b) for a, b in parts)
         if size > budget and (result or not hits or uid != hits[0][0]['turn_uid']):
             continue
@@ -1248,7 +1290,7 @@ def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_ch
         valid_rows, documents,
         q_stripped=q_stripped, current_window=current_window, keys=keys,
         specific_keys=specific_keys, avg_len=avg_len, idf=idf,
-        period_sizes={}, picks=picks, try_add=try_add,
+        period_sizes={}, picks=picks, try_add=try_add, defer=max_chars is None,
     )
 
 

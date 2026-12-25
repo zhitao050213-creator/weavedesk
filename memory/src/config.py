@@ -56,6 +56,16 @@ RANKED_LIMIT = 3
 
 # Context and compact previews
 CONTEXT_LIMIT = 4500
+DYNAMIC_CONTEXT_ENABLED = False
+SCHEDULER_CANDIDATES = 16
+SCHEDULER_MAX_ITEMS = 8
+VIEW_LIMITS = (60, 150, 400, 1500)
+# Target view for the strongest hit and supporting turns.
+TASK_VIEWS = {
+    '概览': (2, 1), '设计': (3, 2), '开发': (3, 2),
+    '调试': (3, 3), '追溯': (3, 3), '核验': (3, 2),
+    '接续': (3, 1), '通用': (2, 1),
+}
 PRIMARY_PROMPT = 800
 PRIMARY_ANSWER = 2500
 HOT_PROMPT = 500

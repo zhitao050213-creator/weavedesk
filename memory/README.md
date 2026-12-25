@@ -28,6 +28,16 @@
 
 ---
 
+## V0.6.1～V0.6.3 动态调度实验
+
+在 `src/config.py` 将 `DYNAMIC_CONTEXT_ENABLED` 设为 `True`，下一次启动钩子时生效。默认值 `False` 使用 V0.5。Python 调用可用 `store.query_memory(q, raw_dir, dynamic=True, max_chars=800)` 单次覆盖。诊断选项 `include_non_normal=True` 走旧路径。桌面分块搜索、整轮搜索及桌面端的旧召回模拟各自独立。
+
+- V0.6.1 复用 FTS5 和全表精排、同窗接续、实体过滤与可选语义补充，推迟字符筛选，候选上限 16。
+- V0.6.2 在脱敏轮次上即时生成 V0 索引、V1 短摘录、V2 摘要或摘录和 V3 证据。V1 是原文片段。V4 用 `python3 memory/src/store.py get "<turn_uid>"` 回读。涉及精确参数、表格或结论时，先按“原件定位”回读完整原件。无须迁移本地库。
+- V0.6.3 根据任务类型限制主次视图，按合并排名、归一化词法分数和新增查询词分配预算。同内容问答及后续反馈去重，最多 8 条。普通历史按 `json.dumps(picks, ensure_ascii=False)` 的字符数计费，含标签、定位和转义。置顶决定和固定注入提示另计。跨任务状态与项目知识节点属于后续阶段。
+
+在仓库根目录运行 `python3 -B tests/test_memory.py` 做回归，运行 `python3 -B -X utf8 memory/tests/benchmark_context.py` 做配对回放。后者创建临时虚构项目，禁用可选语义模型，每个预算各预热一遍再交替计时五遍。输出依次包含普通历史字符数、含提示的总字符数、命中证据数和预期证据数。命中按注入文字包含指定答案片段统计，未调用主模型。若问题与答案措辞不同且关键内容在长文中间，首尾摘录可能漏掉答案。
+
 ## 目录结构
 
 ```text
