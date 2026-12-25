@@ -117,6 +117,19 @@ class TestSchedule(unittest.TestCase):
             self.assertIn('file:///D:/tools/logs/rotate.py:12', str(picks))
             self.assertLessEqual(len(json.dumps(picks, ensure_ascii=False)), budget)
 
+    def test_value_evidence_keeps_units_and_version(self):
+        padding = '银杏任务的归档日志每天按时保存。' * 110
+        body = (padding + '\n检索 P95 耗时为 82.5 ms。\n' + padding
+                + '\n普通历史预算为 2,400 字。\n' + padding
+                + '\n当前发布版本为 v2.3.1。\n' + padding)
+        write(self.raw, 'values', '银杏任务运行记录', body)
+        query = '核实银杏任务记录的耗时、预算和版本'
+        picks = store.query_memory(query, self.raw, max_chars=4500)
+        blob = json.dumps(picks, ensure_ascii=False)
+        for expected in ('82.5 ms', '2,400 字', 'v2.3.1', 'values#t'):
+            self.assertIn(expected, blob)
+        self.assertLessEqual(len(blob), 4500)
+
     def test_pinned(self):
         quote = '确认采用石竹接头'
         write(self.raw, 'choice', quote, '已记录')
