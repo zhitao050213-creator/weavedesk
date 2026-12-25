@@ -106,6 +106,17 @@ class TestSchedule(unittest.TestCase):
             store.query_memory('胡桃实验室一次性足套要求', self.raw)
             locate.assert_not_called()
 
+    def test_path_evidence_keeps_full_path_under_budget(self):
+        padding = '例行巡查的记录按日归档。' * 160
+        answer = ('星桥日志设有两个处理步骤。' + padding
+                  + '\n轮转脚本路径为 [轮转脚本](file:///D:/tools/logs/rotate.py:12)。\n' + padding
+                  + '\n巡查配置见 config/checks/status.json。')
+        write(self.raw, 'paths', '星桥日志轮转规则', answer)
+        for budget in (4500, 800):
+            picks = store.query_memory('星桥日志轮转脚本的文件路径', self.raw, max_chars=budget)
+            self.assertIn('file:///D:/tools/logs/rotate.py:12', str(picks))
+            self.assertLessEqual(len(json.dumps(picks, ensure_ascii=False)), budget)
+
     def test_pinned(self):
         quote = '确认采用石竹接头'
         write(self.raw, 'choice', quote, '已记录')

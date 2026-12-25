@@ -8,6 +8,14 @@ import config as cfg
 import semantic
 import store
 
+_PATH_QUERY = re.compile(r'文件|源码|脚本|路径|目录|\.[a-zA-Z][a-zA-Z0-9]{0,7}\b')
+_VERIFY_QUERY = re.compile(r'核对|核实|核验')
+_FILE_PATH = re.compile(
+    r'(?<![\w./\\:-])(?:file:///[A-Za-z]:[/\\]|/?[A-Za-z]:[/\\]|[/\\])?'
+    r'(?:[\w.@+~-]+[/\\])+[\w.@+~-]+\.[A-Za-z][A-Za-z0-9]{0,9}\b'
+    r'(?::\d+(?::\d+)?|#L\d+(?:-L\d+)?)?'
+)
+
 
 @dataclass
 class View:
@@ -84,6 +92,52 @@ def _answer_part(answer, focus, limit, keys, summary):
     return ['AI 回复摘录', detail]
 
 
+def _file_evidence(answer, query):
+    """Rank verbatim paths using path terms and nearby context in the same line."""
+    explicit = bool(_PATH_QUERY.search(query))
+    if not explicit and not _VERIFY_QUERY.search(query):
+        return []
+    normalized_query = store.normalize_text(query)
+    query_terms = set(store.extract_terms(query, drop_stop=True))
+    scores = {}
+    for match in _FILE_PATH.finditer(answer):
+        path = match.group()
+        if len(path) > cfg.VIEW_LIMITS[1]:
+            continue
+        before = answer[max(0, match.start() - 48):match.start()].rsplit('\n', 1)[-1]
+        after = answer[match.end():match.end() + 24].split('\n', 1)[0]
+        path_terms = set(store.extract_terms(path, drop_stop=True))
+        nearby = set(store.extract_terms(before + ' ' + after, drop_stop=True))
+        score = (3 * len(query_terms & path_terms) + len(query_terms & nearby)
+                 + 6 * (store.normalize_text(re.split(r'[/\\]', path)[-1]) in normalized_query))
+        scores[path] = max(score, scores.get(path, 0))
+    if len(scores) > 1 or not explicit:
+        scores = {path: score for path, score in scores.items()
+                  if score >= (1 if explicit else 4)}
+    return sorted(scores, key=scores.get, reverse=True)[:cfg.PATH_EVIDENCE_LIMIT]
+
+
+def _answer_parts(answer, focus, limit, keys, summary, paths):
+    original = _answer_part(answer, focus, limit, keys, summary)
+    if len(answer) <= limit or not paths or all(path in original[1] for path in paths):
+        return [original]
+
+    # Keep the prose excerpt and spend up to half of its allowance on whole paths.
+    picked = []
+    allowance = limit // 2
+    for path in paths:
+        if len(path) + bool(picked) <= allowance:
+            picked.append(path)
+            allowance -= len(path) + (len(picked) > 1)
+    if not picked:
+        return [original]
+    evidence = '\n'.join(picked)
+    detail = _answer_part(answer, focus, limit - len(evidence), keys, summary)
+    if all(path in detail[1] for path in picked):
+        return [original]
+    return [detail, ['文件路径摘录', evidence]]
+
+
 def add_passage_evidence(entry, row, keys, query, remaining):
     """Spend spare budget on model evidence while retaining the rule view verbatim."""
     title, parts = entry
@@ -114,6 +168,7 @@ def build_views(row, origin, keys, target, files, previous, query, prefer_summar
     uid = row['turn_uid']
     prompt = row['prompt_clean']
     answer = row['answer_clean']
+    paths = _file_evidence(answer, query) if len(answer) > cfg.VIEW_LIMITS[0] else []
     focus = _focus(answer, prompt, keys)
     if focus is None and len(answer) > cfg.VIEW_LIMITS[1]:
         focus = _fallback_focus(answer, query)
@@ -132,7 +187,7 @@ def build_views(row, origin, keys, target, files, previous, query, prefer_summar
                 parts.append(['我的提问', store._best_excerpt(prompt, keys, prompt_cap)])
             if answer:
                 summary = row['summary'] if prefer_summary and level == 2 else ''
-                parts.append(_answer_part(answer, focus, limit - prompt_cap, keys, summary))
+                parts.extend(_answer_parts(answer, focus, limit - prompt_cap, keys, summary, paths))
             if level >= 2:
                 if previous and previous['prompt_clean'] != query:
                     parts.append(['上一轮提问', previous['prompt_clean'][:cfg.ADJACENT_PROMPT]])
