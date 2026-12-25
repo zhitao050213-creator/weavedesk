@@ -547,6 +547,8 @@ def sync_index(raw_dir: Path) -> dict:
                 source = 'DSH档案'
             elif sid.startswith('dsh-'):
                 source = 'DSH'
+            elif sid.startswith('wd-'):
+                source = 'WeaveDesk'
             else:
                 source = 'Codex'
             window_tag = infer_window_tag(rows)

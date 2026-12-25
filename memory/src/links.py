@@ -25,16 +25,21 @@ def location(path: Path) -> Path:
 
 def build(path: Path, rows: dict, ids: dict = None) -> list:
     turns = {}
-    ag = path.stem.startswith('agy-')
+    paired = path.stem.startswith(('agy-', 'wd-'))
+    sort_key = (
+        (lambda k: (0, int(k)) if str(k).isdigit() else (1, rows[k][0], 0 if rows[k][1] == '用户' else 1, str(k)))
+        if paired
+        else (lambda k: rows[k][0])
+    )
     active = None
-    for key in sorted(rows, key=(int if ag else lambda k: rows[k][0])):
+    for key in sorted(rows, key=sort_key):
         date, role, _ = rows[key]
         if role == '进度':
             continue
-        if ag:
+        if paired:
             if role == '用户' or active is None:
                 active = key
-            tid = active
+            tid = (ids or {}).get(key) or active
         else:
             tid = (ids or {}).get(key) or key
         t = turns.setdefault(tid, dict(turn=tid, prompts=[], answers=[], next_user=[]))

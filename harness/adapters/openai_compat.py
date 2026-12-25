@@ -92,12 +92,16 @@ class OpenAICompatAdapter(BaseAdapter):
                 'detail': f'API 连通成功（检测到 {len(names)} 个模型）' if names else 'API 连通成功',
             }
         except urllib.error.HTTPError as exc:
-            if exc.code in (401, 403):
-                detail = f'鉴权失败（HTTP {exc.code}），请检查 API Key 是否有效'
-            elif exc.code == 404:
+            try:
+                code = exc.code
+            finally:
+                exc.close()
+            if code in (401, 403):
+                detail = f'鉴权失败（HTTP {code}），请检查 API Key 是否有效'
+            elif code == 404:
                 detail = '服务端未开放 /models 列表接口，但若端点支持 /chat/completions 仍可直接发送对话'
             else:
-                detail = f'服务端返回 HTTP {exc.code}'
+                detail = f'服务端返回 HTTP {code}'
             return {
                 'ok': False,
                 'provider': self.provider_id,
@@ -155,6 +159,8 @@ class OpenAICompatAdapter(BaseAdapter):
                     err_msg = err_raw.strip()[:260]
             except Exception:
                 err_msg = str(exc.reason or '')
+            finally:
+                exc.close()
             # Ensure api_key is never echoed back in error messages
             if self.api_key:
                 err_msg = err_msg.replace(self.api_key, '[REDACTED]')

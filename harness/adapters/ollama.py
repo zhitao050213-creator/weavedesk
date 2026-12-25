@@ -101,6 +101,8 @@ class OllamaAdapter(BaseAdapter):
                 err_body = exc.read().decode('utf-8', errors='ignore').strip()[:300]
             except Exception:
                 pass
+            finally:
+                exc.close()
             if exc.code == 404:
                 raise HarnessError(
                     f'Ollama 找不到模型「{model}」或接口（请先运行 ollama pull {model}）',

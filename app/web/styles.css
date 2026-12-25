@@ -127,6 +127,8 @@ html[data-theme="dark"] {
   --priority-conflict-fg: #fca5a5;
   --priority-stale-bg: #422b08;
   --priority-stale-fg: #fcd34d;
+  --connection-ok: #4ade80;
+  --connection-error: #fb7185;
 }
 
 * {

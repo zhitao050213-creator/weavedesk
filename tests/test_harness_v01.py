@@ -326,7 +326,12 @@ class HarnessV01Test(unittest.TestCase):
         )
         self.assertEqual(p_code, 200)
         self.assertEqual(len(p_res['messages']), 1)
+        self.assertEqual(p_res['messages'][0]['prompt'], '虚构方案采样组数是多少？')
+        self.assertEqual(p_res['messages'][0]['source'], 'WeaveDesk')
         self.assertIn('本地模拟回复', p_res['messages'][0]['answer'])
+        # Recalled hot memory excerpt from seeded agy-ext-session must reach the model system prompt
+        last_sys = self.mock.recorded_requests[-1]['body']['messages'][0]['content']
+        self.assertIn('64 组', last_sys)
 
     def test_openai_compat_execution_auth_error_and_cli_fallback_isolation(self):
         # Attach notes/plan.md as a checked project resource

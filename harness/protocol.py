@@ -140,7 +140,15 @@ def build_messages(req: RunRequest) -> list[dict[str, str]]:
             source = str(m.get('source') or '').strip()
             created = str(m.get('created_at') or '')[:16]
             q_prev = str(m.get('prompt_preview') or m.get('prompt') or '').strip()
-            a_prev = str(m.get('answer_preview') or m.get('answer') or m.get('summary') or '').strip()
+            a_prev = str(
+                m.get('answer_excerpt')
+                or m.get('answer_preview')
+                or m.get('context_preview')
+                or m.get('summary_preview')
+                or m.get('answer')
+                or m.get('summary')
+                or ''
+            ).strip()
             head = f'[{tier} · {created} · {source}]'.strip()
             block = f'{head}\n问：{q_prev}\n答：{a_prev}'
             mem_lines.append(block)

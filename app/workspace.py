@@ -1345,12 +1345,14 @@ class AppWorkspace:
             if hot:
                 cap = cfg.PRIMARY_ANSWER if not index else cfg.HOT_ANSWER
                 item.update(
+                    answer_excerpt=excerpt,
                     context_preview=excerpt[:360],
                     char_budget=view or f'≤ {cap} 字上下文',
                     demote_rule=f'未进入前 {cfg.HOT_PERIODS} 个热时期时，可能以温记忆补位',
                 )
             else:
                 item.update(
+                    answer_excerpt=excerpt,
                     summary_preview=excerpt,
                     char_budget=view or f'≤ {cfg.WARM_SUMMARY} 字精简摘要',
                     demote_type=origin if origin != '温' else '温记忆摘要',
@@ -2134,16 +2136,14 @@ class AppWorkspace:
             rows = _safe_read_json(raw_file, {})
             if not isinstance(rows, dict):
                 rows = {}
-            base_idx = len(rows) + 1
-            stamp = dt.datetime.now().strftime('%Y%m%d%H%M%S')
-            u_key = f'u_{stamp}_{base_idx}'
-            while u_key in rows:
-                base_idx += 1
-                u_key = f'u_{stamp}_{base_idx}'
-            a_key = f'a_{stamp}_{base_idx + 1}'
-            while a_key in rows:
-                base_idx += 1
-                a_key = f'a_{stamp}_{base_idx + 1}'
+            next_idx = max((int(k) for k in rows if str(k).isdigit()), default=len(rows) - 1) + 1
+            while str(next_idx) in rows:
+                next_idx += 1
+            u_key = str(next_idx)
+            next_idx += 1
+            while str(next_idx) in rows:
+                next_idx += 1
+            a_key = str(next_idx)
 
             rows[u_key] = [now_utc, '用户', stored_prompt]
             rows[a_key] = [now_utc, '助手', safe_answer]

@@ -357,6 +357,7 @@ class AppV01Test(unittest.TestCase):
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             _http_json(f"{self.base}/api/file?project_id=weavedesk&path=../secret.txt")
         self.assertEqual(ctx.exception.code, 400)
+        ctx.exception.close()
 
     def test_create_project_from_conversational_idea(self):
         code, res = _http_json(
