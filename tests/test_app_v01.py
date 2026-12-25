@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from contextlib import closing
@@ -451,6 +452,62 @@ class AppV01Test(unittest.TestCase):
         code, deleted = _http_json(f'{self.base}/api/global-rules/{rule_id}', method='DELETE')
         self.assertEqual(code, 200)
         self.assertEqual(deleted['deleted'], rule_id)
+
+    def test_file_list_import_and_one_click_install_hooks(self):
+        # 1. List project files with query filter
+        code, listed = _http_json(f'{self.base}/api/files/list?project_id=weavedesk&q=method')
+        self.assertEqual(code, 200)
+        paths = [f['path'] for f in listed['files']]
+        self.assertIn('docs/method.md', paths)
+
+        # 2. Import a valid text file into resources/ and auto-mount it
+        code, imported = _http_json(
+            f'{self.base}/api/files/import',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'filename': 'notes.md',
+                'content': '# Fictional Notes\nSampling target is 200Hz.\n',
+                'auto_mount': True,
+            },
+        )
+        self.assertEqual(code, 201)
+        self.assertEqual(imported['path'], 'resources/notes.md')
+        self.assertTrue(any(r['path'] == 'resources/notes.md' and r['checked'] for r in imported['resources']))
+        self.assertTrue((self.root / 'resources' / 'notes.md').exists())
+
+        # 3. Reject path traversal and unsafe binary extensions with HTTP 400
+        for bad_name in ('../escape.md', 'malware.exe'):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                _http_json(
+                    f'{self.base}/api/files/import',
+                    method='POST',
+                    payload={'project_id': 'weavedesk', 'filename': bad_name, 'content': 'bad'},
+                )
+            self.assertEqual(ctx.exception.code, 400)
+            ctx.exception.close()
+
+        # 4. One-click project memory hooks installer (dry_run then real write)
+        code, dry = _http_json(
+            f'{self.base}/api/projects/weavedesk/install-hooks',
+            method='POST',
+            payload={'dry_run': True},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(dry['ok'])
+        self.assertTrue(dry['dry_run'])
+        self.assertFalse((self.root / '.agents' / 'hooks.json').exists())
+
+        code, installed = _http_json(
+            f'{self.base}/api/projects/weavedesk/install-hooks',
+            method='POST',
+            payload={'dry_run': False},
+        )
+        self.assertEqual(code, 200)
+        self.assertTrue(installed['ok'])
+        self.assertFalse(installed['dry_run'])
+        self.assertTrue((self.root / '.agents' / 'hooks.json').exists())
+        self.assertTrue((self.root / '.codex' / 'hooks.json').exists())
 
 
 if __name__ == '__main__':

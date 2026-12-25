@@ -1,7 +1,9 @@
 """Adapter routing and lifecycle management for WeaveDesk Harness."""
 from __future__ import annotations
 
+from collections.abc import Iterator
 from pathlib import Path
+import threading
 from typing import Any
 
 from .adapters.cli import AntigravityCLIAdapter, CodexCLIAdapter, DSHCLIAdapter
@@ -100,5 +102,30 @@ class HarnessManager:
             return self._build_cli('dsh', cfg).run(req)
         if agent == 'Antigravity':
             return self._build_cli('antigravity', cfg).run(req)
+
+        raise HarnessError(f'未知的 Agent：{agent}', code='unsupported_agent')
+
+    def run_stream(
+        self,
+        req: RunRequest,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        prompt = (req.prompt or '').strip()
+        if not prompt:
+            raise HarnessError('提问内容不能为空', code='empty_prompt')
+
+        agent = (req.agent or '').strip()
+        cfg = self.config_store.load()
+
+        if agent == 'Ollama':
+            return self._build_ollama(cfg).run_stream(req, cancel_event=cancel_event)
+        if agent == 'OpenAI-API':
+            return self._build_openai_compat(cfg).run_stream(req, cancel_event=cancel_event)
+        if agent == 'Codex':
+            return self._build_cli('codex', cfg).run_stream(req, cancel_event=cancel_event)
+        if agent == 'DSH':
+            return self._build_cli('dsh', cfg).run_stream(req, cancel_event=cancel_event)
+        if agent == 'Antigravity':
+            return self._build_cli('antigravity', cfg).run_stream(req, cancel_event=cancel_event)
 
         raise HarnessError(f'未知的 Agent：{agent}', code='unsupported_agent')
