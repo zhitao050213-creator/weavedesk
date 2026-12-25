@@ -465,9 +465,11 @@ function applyCollapseLayout() {
   $('btn-expand-home-right').classList.toggle('hidden', !homeRightHidden);
 
   // Home independent module folds (📂 我的项目 stays permanently open!)
-  togglePair('home-kpi-strip', 'home-kpi-pill', Boolean(c.homeKpi));
+  togglePair('home-kpi-section', 'home-kpi-pill', Boolean(c.homeKpi));
   const kpiBtn = $('btn-toggle-home-kpi');
-  if (kpiBtn) kpiBtn.textContent = c.homeKpi ? '总览 ▸' : '总览 ⌄';
+  if (kpiBtn) kpiBtn.textContent = c.homeKpi ? '展开总览 ⌄' : '收起总览 ⌃';
+  const kpiCaret = $('caret-homeKpi');
+  if (kpiCaret) kpiCaret.classList.toggle('is-closed', Boolean(c.homeKpi));
   setSectionFold('home-tpl-section', 'home-tpl-body', 'caret-homeTpl', Boolean(c.homeTpl));
   setSectionFold('idea-tpl-section', 'idea-tpl-body', 'caret-ideaTpl', Boolean(c.ideaTpl));
 
@@ -501,7 +503,7 @@ function applyCollapseLayout() {
   // Project independent module folds (Center chat + input stays permanently open!)
   togglePair('proj-progress-banner', 'proj-progress-pill', Boolean(c.projProgress));
   const progBtn = $('btn-toggle-proj-progress');
-  if (progBtn) progBtn.textContent = c.projProgress ? '下一步/卡点 ▸' : '下一步/卡点 ⌄';
+  if (progBtn) progBtn.textContent = c.projProgress ? '展开 ⌄' : '收起 ⌃';
 
   setSectionFold('proj-subs-section', 'proj-subs-body', 'caret-projSubs', Boolean(c.projSubs));
   setSectionFold('proj-res-section', 'proj-res-body', 'caret-projRes', Boolean(c.projRes));
@@ -532,7 +534,7 @@ function updateHomeCollapseHints(data) {
   $('btn-expand-home-right').classList.toggle('pill-alert', hasConflict);
 
   $('hint-homeRecent').textContent = `${recents.length} 项`;
-  $('home-kpi-pill').textContent = `📊 总览 · ${ov.active_projects ?? 0} 主 ${ov.total_subprojects ?? 0} 子 · ${fmtNum(ov.total_turns ?? 0)} 轮 · ${activeRulesCnt} 规定 · ${fmtNum(calTok)} tok · 展开 ▾`;
+  $('home-kpi-pill').textContent = `▸ 📊 工作台总览（已收起）· ${ov.active_projects ?? 0} 主 ${ov.total_subprojects ?? 0} 子 · ${fmtNum(ov.total_turns ?? 0)} 轮 · ${activeRulesCnt} 规定 · ${fmtNum(calTok)} tok · 点击展开`;
 }
 
 function updateProjectCollapseHints(data) {
@@ -923,6 +925,11 @@ function renderHarnessSettings(harnessCfg) {
   if (oaUrl) oaUrl.value = oa.base_url || 'https://api.deepseek.com/v1';
   if (oaModel) oaModel.value = oa.default_model || 'deepseek-chat';
   if (oaKey) oaKey.value = '';
+  const cli = harnessCfg.cli || {};
+  if ($('harness-cli-codex')) $('harness-cli-codex').value = cli.codex?.command || '';
+  if ($('harness-cli-agy')) $('harness-cli-agy').value = cli.antigravity?.command || '';
+  if ($('harness-cli-dsh')) $('harness-cli-dsh').value = cli.dsh?.command || '';
+  if ($('harness-cli-dsh-profile')) $('harness-cli-dsh-profile').value = cli.dsh?.profile || 'desktop';
   if (keyStatus) {
     if (oa.has_api_key) {
       const srcLabel = oa.api_key_source === 'config' ? '本地配置' : `环境变量 ${oa.api_key_source.replace(/^env:/, '')}`;
@@ -2236,6 +2243,14 @@ function wireEvents() {
           api_key: ($('harness-openai-key')?.value || '').trim(),
           ...extraOpenAi,
         },
+        cli: {
+          codex: { command: ($('harness-cli-codex')?.value || '').trim() },
+          antigravity: { command: ($('harness-cli-agy')?.value || '').trim() },
+          dsh: {
+            command: ($('harness-cli-dsh')?.value || '').trim(),
+            profile: ($('harness-cli-dsh-profile')?.value || '').trim(),
+          },
+        },
       };
       const res = await apiSend('POST', '/api/harness/config', payload);
       if (res.harness) renderHarnessSettings(res.harness);
@@ -2319,6 +2334,44 @@ function wireEvents() {
   };
   wireHarnessTest('btn-test-ollama', 'ollama', 'harness-ollama-test-msg');
   wireHarnessTest('btn-test-openai', 'openai_compat', 'harness-openai-test-msg');
+  const testCliBtn = $('btn-test-cli');
+  if (testCliBtn) {
+    testCliBtn.addEventListener('click', async () => {
+      const msgEl = $('harness-cli-test-msg');
+      testCliBtn.disabled = true;
+      if (msgEl) {
+        msgEl.textContent = '正在保存并探测 Codex / DSH / Antigravity CLI…';
+        msgEl.className = 'harness-test-msg';
+      }
+      const saved = await saveHarnessFromForm();
+      if (!saved) {
+        testCliBtn.disabled = false;
+        return;
+      }
+      try {
+        const results = await Promise.all([
+          apiSend('POST', '/api/harness/test', { provider: 'codex' }),
+          apiSend('POST', '/api/harness/test', { provider: 'dsh' }),
+          apiSend('POST', '/api/harness/test', { provider: 'antigravity' }),
+        ]);
+        const summary = results
+          .map((r) => `${r.ok ? '✅' : '⚪'} ${r.detail}`)
+          .join(' ｜ ');
+        const anyOk = results.some((r) => r.ok);
+        if (msgEl) {
+          msgEl.textContent = summary;
+          msgEl.className = `harness-test-msg ${anyOk ? 'is-ok' : ''}`;
+        }
+      } catch (err) {
+        if (msgEl) {
+          msgEl.textContent = `❌ 探测失败：${err.message}`;
+          msgEl.className = 'harness-test-msg is-err';
+        }
+      } finally {
+        testCliBtn.disabled = false;
+      }
+    });
+  }
   $('btn-new-idea').addEventListener('click', () => openIdeaDialog());
   const homeIdeaForm = $('home-idea-form');
   if (homeIdeaForm) {
@@ -2715,6 +2768,7 @@ function wireEvents() {
       const sessionId = state.activeSessionId;
       const agent = $('proj-agent-select').value;
       const model = $('proj-model-select').value;
+      const effort = $('proj-effort-select')?.value || '';
       const useMemory = $('proj-use-memory').checked;
 
       error.textContent = '';
@@ -2731,6 +2785,7 @@ function wireEvents() {
           prompt: q,
           agent,
           model,
+          reasoning_effort: effort,
           use_memory: useMemory,
           persist: true,
         });

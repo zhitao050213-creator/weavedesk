@@ -61,6 +61,27 @@ DEFAULT_CONFIG: dict[str, Any] = {
         'default_model': 'deepseek-chat',
         'timeout': 90,
     },
+    'cli': {
+        'codex': {
+            'command': '',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+        },
+        'dsh': {
+            'command': '',
+            'profile': 'desktop',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+        },
+        'antigravity': {
+            'command': '',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+        },
+    },
 }
 
 
@@ -114,10 +135,26 @@ class HarnessConfigStore:
 
         ol_in = raw.get('ollama') if isinstance(raw.get('ollama'), dict) else {}
         oa_in = raw.get('openai_compat') if isinstance(raw.get('openai_compat'), dict) else {}
+        cli_in = raw.get('cli') if isinstance(raw.get('cli'), dict) else {}
 
         preset = str(oa_in.get('preset') or DEFAULT_CONFIG['openai_compat']['preset']).strip().lower()
         if preset not in OPENAI_PRESETS:
             preset = 'custom'
+
+        cli_out: dict[str, Any] = {}
+        for cli_key, defaults in DEFAULT_CONFIG['cli'].items():
+            entry_in = cli_in.get(cli_key) if isinstance(cli_in.get(cli_key), dict) else {}
+            raw_args = entry_in.get('args')
+            clean_args = [str(x) for x in raw_args if str(x)] if isinstance(raw_args, list) else []
+            item = {
+                'command': str(entry_in.get('command') or defaults['command']).strip(),
+                'args': clean_args,
+                'timeout': self._parse_timeout(entry_in.get('timeout'), defaults['timeout']),
+                'pass_prompt_via_stdin': bool(entry_in.get('pass_prompt_via_stdin', defaults['pass_prompt_via_stdin'])),
+            }
+            if 'profile' in defaults:
+                item['profile'] = str(entry_in.get('profile') if entry_in.get('profile') is not None else defaults['profile']).strip()
+            cli_out[cli_key] = item
 
         return {
             'version': 1,
@@ -133,6 +170,7 @@ class HarnessConfigStore:
                 'default_model': str(oa_in.get('default_model') or OPENAI_PRESETS[preset]['default_model']).strip(),
                 'timeout': self._parse_timeout(oa_in.get('timeout'), DEFAULT_CONFIG['openai_compat']['timeout']),
             },
+            'cli': cli_out,
         }
 
     @staticmethod
@@ -181,6 +219,7 @@ class HarnessConfigStore:
                 'api_key_source': source,
                 'api_key_preview': mask_api_key(key),
             },
+            'cli': {k: dict(v) for k, v in cur['cli'].items()},
             'presets': {
                 k: {
                     'label': v['label'],
@@ -227,6 +266,30 @@ class HarnessConfigStore:
                 cur['openai_compat']['api_key'] = ''
             elif 'api_key' in oa_p and str(oa_p['api_key']).strip():
                 cur['openai_compat']['api_key'] = str(oa_p['api_key']).strip()
+
+        if isinstance(patch.get('cli'), dict):
+            cli_p = patch['cli']
+            for cli_key in ('codex', 'dsh', 'antigravity'):
+                if not isinstance(cli_p.get(cli_key), dict):
+                    continue
+                ep = cli_p[cli_key]
+                target = cur['cli'][cli_key]
+                if 'command' in ep:
+                    cmd_str = str(ep['command'] or '').strip()
+                    if any(ord(c) < 32 for c in cmd_str):
+                        raise HarnessError(f'{cli_key} 命令路径包含非法控制字符', code='invalid_config')
+                    target['command'] = cmd_str
+                if 'args' in ep:
+                    if isinstance(ep['args'], list):
+                        target['args'] = [str(x) for x in ep['args'] if str(x)]
+                    elif isinstance(ep['args'], str):
+                        target['args'] = [x for x in ep['args'].split() if x]
+                if 'timeout' in ep:
+                    target['timeout'] = self._parse_timeout(ep['timeout'], target['timeout'])
+                if 'pass_prompt_via_stdin' in ep:
+                    target['pass_prompt_via_stdin'] = bool(ep['pass_prompt_via_stdin'])
+                if 'profile' in target and 'profile' in ep:
+                    target['profile'] = str(ep['profile'] or '').strip()
 
         _write_json_atomic(self.config_file, cur)
         return self.public_view(cur)

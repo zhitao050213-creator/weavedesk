@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=18" />
+  <link rel="stylesheet" href="/styles.css?v=20" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -91,7 +91,6 @@
           </div>
           <div class="pane-topbar-right">
             <div id="home-system-chips" class="system-chips"></div>
-            <button id="btn-toggle-home-kpi" class="chip-btn" data-collapse="homeKpi" title="收起/展开顶部总览">总览 ⌄</button>
             <button id="btn-expand-home-right" class="pane-restore-pill hidden" data-expand="homeRight" title="展开右侧栏（全局规定 · 记忆库）">
               <span id="pill-home-right-txt">全局规定 · 记忆</span>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
@@ -99,9 +98,19 @@
           </div>
         </div>
 
-        <!-- 1. Live Workspace KPI Strip (independently collapsible to compact hint line) -->
-        <div id="home-kpi-strip" class="kpi-strip"></div>
-        <button id="home-kpi-pill" class="inline-hint-pill hidden" data-expand="homeKpi">📊 工作台总览 · 点击展开 ▾</button>
+        <!-- 1. Live Workspace Overview KPI Section (self-contained header clearly points to the 4 KPI cards below) -->
+        <section id="home-kpi-section" class="kpi-section">
+          <div class="kpi-section-head">
+            <button type="button" class="tree-fold-trigger kpi-fold-trigger" data-collapse="homeKpi" aria-controls="home-kpi-strip" aria-expanded="true" title="点击收起或展开下方 4 张数据总览卡片">
+              <span class="fold-caret" id="caret-homeKpi">⌄</span>
+              <span class="section-title">📊 工作台总览</span>
+              <span class="kpi-scope-hint">项目 · 记忆 · Token · 同步</span>
+            </button>
+            <button type="button" id="btn-toggle-home-kpi" class="chip-btn kpi-collapse-btn" data-collapse="homeKpi" aria-controls="home-kpi-strip" title="收起下方 4 张总览卡片">收起总览 ⌃</button>
+          </div>
+          <div id="home-kpi-strip" class="kpi-strip"></div>
+        </section>
+        <button id="home-kpi-pill" class="inline-hint-pill hidden" data-expand="homeKpi" aria-controls="home-kpi-section" title="点击展开工作台总览（4 张统计卡片）">▸ 📊 工作台总览 · 点击展开</button>
 
         <!-- 2. Projects Section (ALWAYS VISIBLE, never collapsed) -->
         <div class="center-section projects-pinned-section">
@@ -344,7 +353,6 @@
             </div>
           </div>
           <div class="pane-topbar-right">
-            <button id="btn-toggle-proj-progress" class="chip-btn" data-collapse="projProgress" title="收起/展开卡点与待办">卡点/待办 ⌄</button>
             <button id="btn-expand-proj-right" class="pane-restore-pill hidden" data-expand="projRight" title="展开右侧栏（白盒记忆 · 已交付文件）">
               <span id="pill-proj-right-txt">记忆 · 交付</span>
               <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
@@ -367,9 +375,10 @@
           <div id="proj-stale-alerts" class="stale-alert-row hidden"></div>
           <div class="progress-actions">
             <button id="btn-edit-progress" class="edit-progress-btn">编辑进度</button>
+            <button type="button" id="btn-toggle-proj-progress" class="chip-btn" data-collapse="projProgress" title="收起此进度条">收起 ⌃</button>
           </div>
         </div>
-        <button id="proj-progress-pill" class="inline-hint-pill hidden" data-expand="projProgress">🎯 下一步 & 🚧 卡点 · 点击展开 ▾</button>
+        <button id="proj-progress-pill" class="inline-hint-pill hidden" data-expand="projProgress">▸ 🎯 下一步 & 🚧 卡点 · 点击展开</button>
 
         <!-- Session Switcher -->
         <div class="session-bar">
@@ -651,6 +660,34 @@
               <div id="harness-openai-test-msg" class="harness-test-msg"></div>
             </div>
 
+            <div class="harness-subcard">
+              <div class="harness-subhead">
+                <strong>🖥️ 本地 CLI Agent 接入（Codex / DSH / Antigravity）</strong>
+                <button type="button" id="btn-test-cli" class="chip-btn">探测本机 CLI</button>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Codex 命令路径（留空自动探测）</span>
+                  <input id="harness-cli-codex" name="cli_codex_cmd" type="text" placeholder="自动探测 codex" />
+                </label>
+                <label class="field">
+                  <span>Antigravity 命令路径（留空自动探测）</span>
+                  <input id="harness-cli-agy" name="cli_agy_cmd" type="text" placeholder="自动探测 agy / antigravity" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>DSH 命令路径（留空自动探测）</span>
+                  <input id="harness-cli-dsh" name="cli_dsh_cmd" type="text" placeholder="自动探测 dsh" />
+                </label>
+                <label class="field">
+                  <span>DSH Profile</span>
+                  <input id="harness-cli-dsh-profile" name="cli_dsh_profile" type="text" placeholder="desktop" />
+                </label>
+              </div>
+              <div id="harness-cli-test-msg" class="harness-test-msg"></div>
+            </div>
+
             <div class="harness-actions-row">
               <span class="setting-desc">保存路径：<code>.local-memory/harness_config.json</code>（已被 Git 忽略）</span>
               <button type="submit" id="btn-save-harness" class="btn-primary">保存接入配置</button>
@@ -853,6 +890,6 @@
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=18"></script>
+  <script src="/app.js?v=19"></script>
 </body>
 </html>

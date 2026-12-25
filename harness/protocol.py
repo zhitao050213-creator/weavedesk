@@ -57,6 +57,8 @@ class RunRequest:
     model: str = ''
     project_id: str = 'weavedesk'
     session_id: str = ''
+    workspace_root: str = ''
+    reasoning_effort: str = ''
     system_prompt: str = ''
     history: list[dict[str, str]] = field(default_factory=list)
     global_rules: list[dict[str, Any]] = field(default_factory=list)
@@ -78,6 +80,7 @@ class RunResult:
     latency_ms: int = 0
     finish_reason: str = 'stop'
     reasoning: str = ''
+    changed_files: list[str] = field(default_factory=list)
     raw_meta: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -90,6 +93,7 @@ class RunResult:
             'latency_ms': int(self.latency_ms),
             'finish_reason': self.finish_reason,
             'reasoning': self.reasoning,
+            'changed_files': list(self.changed_files),
             'raw_meta': self.raw_meta,
         }
 
@@ -166,3 +170,20 @@ def build_messages(req: RunRequest) -> list[dict[str, str]]:
 
     messages.append({'role': 'user', 'content': req.prompt.strip()})
     return messages
+
+
+def build_cli_prompt(req: RunRequest) -> str:
+    """Render a unified plain-text task brief suitable for local CLI Agents."""
+    msgs = build_messages(req)
+    parts: list[str] = []
+    if msgs and msgs[0]['role'] == 'system':
+        parts.append(msgs[0]['content'])
+    hist = msgs[1:-1]
+    if hist:
+        hist_lines = []
+        for m in hist:
+            tag = '用户' if m['role'] == 'user' else '助手'
+            hist_lines.append(f'{tag}：{m["content"]}')
+        parts.append('## 近期会话上下文\n' + '\n\n'.join(hist_lines))
+    parts.append('## 当前任务\n' + req.prompt.strip())
+    return '\n\n---\n\n'.join(parts)

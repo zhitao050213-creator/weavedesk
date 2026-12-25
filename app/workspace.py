@@ -911,6 +911,10 @@ class AppWorkspace:
         ol_default = h_pub['ollama']['default_model']
         ollama_online, ollama_models = _list_ollama_models(f'{ol_base}/api/generate')
         dsh_dir = paths.dsh_sessions_dir()
+        cli_st = self.harness.cli_statuses()
+        ag_cli = cli_st['Antigravity']
+        cx_cli = cli_st['Codex']
+        dsh_cli = cli_st['DSH']
 
         oa_pub = h_pub['openai_compat']
         preset_models = list(OPENAI_PRESETS.get(oa_pub['preset'], OPENAI_PRESETS['custom'])['models'])
@@ -930,13 +934,21 @@ class AppWorkspace:
             ollama_models + [ol_default] + list(custom.get('Ollama') or []) + DEFAULT_AGENT_MODELS['Ollama']
         )
 
+        ag_hook = (self.repo_root / '.agents' / 'hooks.json').is_file()
+        cx_hook = (self.repo_root / '.codex' / 'hooks.json').is_file()
+        dsh_has_dir = bool(dsh_dir and dsh_dir.is_dir())
+
         return [
             {
                 'id': 'Antigravity',
                 'name': 'Antigravity',
-                'ready': (self.repo_root / '.agents' / 'hooks.json').is_file(),
-                'can_execute': False,
-                'detail': '已配置 .agents/hooks.json（CLI 执行待接入）' if (self.repo_root / '.agents' / 'hooks.json').is_file() else '未检测到项目钩子',
+                'ready': ag_hook or bool(ag_cli['ok']),
+                'can_execute': bool(ag_cli['ok']),
+                'detail': (
+                    '已配置钩子 · CLI 可直接执行'
+                    if (ag_hook and ag_cli['ok'])
+                    else ('CLI 可直接执行' if ag_cli['ok'] else ('已配置 .agents/hooks.json（可在设置指定 CLI 路径）' if ag_hook else '未检测到项目钩子或 CLI'))
+                ),
                 'detected_model': ag_models[0],
                 'detected_effort': 'high',
                 'supports_effort': True,
@@ -945,9 +957,13 @@ class AppWorkspace:
             {
                 'id': 'Codex',
                 'name': 'Codex',
-                'ready': (self.repo_root / '.codex' / 'hooks.json').is_file(),
-                'can_execute': False,
-                'detail': '已配置 .codex/hooks.json（CLI 执行待接入）' if (self.repo_root / '.codex' / 'hooks.json').is_file() else '未检测到项目钩子',
+                'ready': cx_hook or bool(cx_cli['ok']),
+                'can_execute': bool(cx_cli['ok']),
+                'detail': (
+                    '已配置钩子 · CLI 可直接执行'
+                    if (cx_hook and cx_cli['ok'])
+                    else ('CLI 可直接执行' if cx_cli['ok'] else ('已配置 .codex/hooks.json（可在设置指定 CLI 路径）' if cx_hook else '未检测到项目钩子或 CLI'))
+                ),
                 'detected_model': codex_model or cx_models[0],
                 'detected_effort': codex_effort if codex_effort in VALID_EFFORTS else 'medium',
                 'supports_effort': True,
@@ -956,9 +972,13 @@ class AppWorkspace:
             {
                 'id': 'DSH',
                 'name': 'DSH',
-                'ready': bool(dsh_dir and dsh_dir.is_dir()),
-                'can_execute': False,
-                'detail': f'已发现会话目录 ({dsh_dir.name} · CLI 执行待接入)' if (dsh_dir and dsh_dir.is_dir()) else '未检测到 ~/.dsh/sessions',
+                'ready': dsh_has_dir or bool(dsh_cli['ok']),
+                'can_execute': bool(dsh_cli['ok']),
+                'detail': (
+                    f'已发现会话目录 ({dsh_dir.name}) · CLI 可直接执行'
+                    if (dsh_has_dir and dsh_cli['ok'])
+                    else ('CLI 可直接执行' if dsh_cli['ok'] else (f'已发现会话目录 ({dsh_dir.name})' if dsh_has_dir else '未检测到 ~/.dsh/sessions 或 CLI'))
+                ),
                 'detected_model': dsh_models[0],
                 'detected_effort': '',
                 'supports_effort': False,
@@ -2387,8 +2407,9 @@ class AppWorkspace:
         answer: str,
         agent: str,
         model: str,
+        changed_files: list[str] | None = None,
     ) -> tuple[str, str]:
-        """Safely archive a real Harness chat turn into .local-memory using the shared lock."""
+        """Safely archive a real Harness chat turn (and verified changed_files) into .local-memory."""
         raw_dir = _raw_dir_for_project(project)
         raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2407,6 +2428,7 @@ class AppWorkspace:
         wt = (project.get('window_tag') or '').strip()
         stored_prompt = f'[{wt}] {safe_prompt}' if (wt and not safe_prompt.startswith('[')) else safe_prompt
 
+        actual_turn_uid = ''
         with paths.file_lock(lock_file):
             rows = _safe_read_json(raw_file, {})
             if not isinstance(rows, dict):
@@ -2428,8 +2450,28 @@ class AppWorkspace:
             links.build(raw_file, rows)
             store.sync_index(raw_dir)
 
-        turn_uid = f'{clean_sid}#{u_key}'
-        return clean_sid, turn_uid
+            conn = store.connect(raw_dir)
+            try:
+                row = conn.execute(
+                    'SELECT turn_uid FROM turns WHERE session_id = ? ORDER BY turn_seq DESC LIMIT 1',
+                    (clean_sid,),
+                ).fetchone()
+                actual_turn_uid = row['turn_uid'] if row else f'{clean_sid}#{u_key}'
+                clean_files = [
+                    str(f).replace('\\', '/').strip().lstrip('/')
+                    for f in (changed_files or [])
+                    if str(f).strip() and '..' not in str(f).replace('\\', '/').split('/')
+                ]
+                if clean_files:
+                    conn.executemany(
+                        'INSERT OR IGNORE INTO turn_files(turn_uid, path) VALUES (?, ?)',
+                        ((actual_turn_uid, rel) for rel in clean_files),
+                    )
+                    conn.commit()
+            finally:
+                conn.close()
+
+        return clean_sid, actual_turn_uid or f'{clean_sid}#{u_key}'
 
     def run_chat_turn(self, payload: dict) -> dict:
         project_id = (payload.get('project_id') or 'weavedesk').strip()
@@ -2441,6 +2483,7 @@ class AppWorkspace:
 
         agent = str(payload.get('agent') or project.get('active_agent') or 'Ollama').strip()
         model = str(payload.get('model') or project.get('active_model') or '').strip()
+        effort = str(payload.get('reasoning_effort') or project.get('reasoning_effort') or '').strip().lower()
         session_id = str(payload.get('session_id') or '').strip()
         use_memory = bool(payload.get('use_memory', True))
         persist = bool(payload.get('persist', True))
@@ -2462,6 +2505,8 @@ class AppWorkspace:
             model=model,
             project_id=project_id,
             session_id=session_id,
+            workspace_root=str(project.get('root') or ''),
+            reasoning_effort=effort,
             history=history,
             global_rules=recall.get('pinned_global_rules') or [],
             pinned_decisions=recall.get('pinned_decisions') or [],
@@ -2483,6 +2528,7 @@ class AppWorkspace:
                 answer=result.answer,
                 agent=result.agent,
                 model=result.model,
+                changed_files=result.changed_files,
             )
 
         usage_dict = result.usage.to_dict()
@@ -2495,6 +2541,7 @@ class AppWorkspace:
             'prompt': store.redact(prompt),
             'answer': store.redact(result.answer),
             'reasoning': store.redact(result.reasoning) if result.reasoning else '',
+            'files': list(result.changed_files),
             'est_tokens': usage_dict['total_tokens'],
             'usage': usage_dict,
             'latency_ms': result.latency_ms,
@@ -2505,6 +2552,7 @@ class AppWorkspace:
             'result': result.to_dict(),
             'recall': recall,
             'session_id': saved_session_id,
+            'changed_files': list(result.changed_files),
             'resources_used': [r['path'] for r in resources],
             'token_counter': {
                 'turn_tokens': usage_dict['total_tokens'],

@@ -398,19 +398,24 @@ class HarnessV01Test(unittest.TestCase):
         self.assertEqual(e_res.get('code'), 'auth_error')
         self.assertNotIn(bad_key, json.dumps(e_res))
 
-        # Selecting a CLI agent returns clear 400 guidance without breaking recall preview
+        # Pointing Codex CLI to a missing binary returns clear 400 guidance without breaking recall preview
+        _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={'cli': {'codex': {'command': str(self.root / 'nonexistent-codex-bin')}}},
+        )
         c_code, c_res = _http_json(
             f'{self.app_url}/api/chat/run',
             method='POST',
             payload={
                 'project_id': 'weavedesk',
-                'prompt': '测试未接 CLI',
+                'prompt': '测试缺失 CLI',
                 'agent': 'Codex',
                 'model': 'gpt-5.4',
             },
         )
         self.assertEqual(c_code, 400)
-        self.assertEqual(c_res.get('code'), 'unsupported_agent')
+        self.assertEqual(c_res.get('code'), 'cli_not_found')
 
         # Existing recall preview and home endpoints remain completely healthy
         rec_code, rec_res = _http_json(
@@ -423,6 +428,108 @@ class HarnessV01Test(unittest.TestCase):
         h_code, h_res = _http_json(f'{self.app_url}/api/home')
         self.assertEqual(h_code, 200)
         self.assertIn('harness', h_res['system'])
+
+    def test_cli_adapters_execute_capture_changed_files_and_record_turn_files(self):
+        # Create a fictional portable mock CLI script executed via current Python
+        mock_cli = Path(self.tmp.name) / 'mock_agent_cli.py'
+        mock_cli.write_text(
+            '\n'.join(
+                [
+                    'import os, sys, time',
+                    'from pathlib import Path',
+                    'if "--sleep" in sys.argv:',
+                    '    time.sleep(3)',
+                    'brief = sys.stdin.read()',
+                    'has_rule = "全局规定" in brief',
+                    'out_file = Path.cwd() / "docs" / "generated_draft.md"',
+                    'out_file.parent.mkdir(parents=True, exist_ok=True)',
+                    'out_file.write_text("虚构 CLI 交付草稿：已完成方案整理。\\n", encoding="utf-8")',
+                    'print(f"CLI 模拟执行完成：收到全局规定={has_rule}，已写入 docs/generated_draft.md")',
+                ]
+            ),
+            encoding='utf-8',
+        )
+
+        cfg_code, _ = _http_json(
+            f'{self.app_url}/api/harness/config',
+            method='POST',
+            payload={
+                'cli': {
+                    'codex': {
+                        'command': sys.executable,
+                        'args': [str(mock_cli)],
+                        'timeout': 15,
+                        'pass_prompt_via_stdin': True,
+                    },
+                    'dsh': {
+                        'command': sys.executable,
+                        'args': [str(mock_cli), '--sleep'],
+                        'timeout': 5,
+                        'profile': 'desktop',
+                    },
+                    'antigravity': {
+                        'command': sys.executable,
+                        'args': [str(mock_cli)],
+                        'timeout': 15,
+                    },
+                }
+            },
+        )
+        self.assertEqual(cfg_code, 200)
+
+        # Health checks succeed for all three CLI adapters
+        for prov in ('codex', 'dsh', 'antigravity'):
+            hc_code, hc_res = _http_json(
+                f'{self.app_url}/api/harness/test',
+                method='POST',
+                payload={'provider': prov},
+            )
+            self.assertEqual(hc_code, 200)
+            self.assertTrue(hc_res['ok'], f'{prov} health check should pass')
+
+        # Execute via Codex CLI adapter and verify changed_files -> turn_files -> deliverables
+        run_code, run_res = _http_json(
+            f'{self.app_url}/api/chat/run',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'prompt': '请帮我生成一份虚构交付草稿',
+                'agent': 'Codex',
+                'model': 'gpt-5.4',
+                'reasoning_effort': 'high',
+                'use_memory': True,
+                'persist': True,
+            },
+        )
+        self.assertEqual(run_code, 200)
+        self.assertIn('收到全局规定=True', run_res['turn']['answer'])
+        self.assertIn('docs/generated_draft.md', run_res['changed_files'])
+        self.assertIn('docs/generated_draft.md', run_res['turn']['files'])
+
+        # Project detail deliverables must surface the verified turn_files entry linked to this turn
+        p_code, p_res = _http_json(
+            f"{self.app_url}/api/projects/weavedesk?session_id={run_res['session_id']}"
+        )
+        self.assertEqual(p_code, 200)
+        deliv = next((d for d in p_res['deliverables'] if d['path'] == 'docs/generated_draft.md'), None)
+        self.assertIsNotNone(deliv)
+        self.assertEqual(deliv['source'], 'turn_files')
+        self.assertEqual(deliv['linked_turn_uid'], run_res['turn']['turn_uid'])
+
+        # Timeout protection returns 504 without crashing server
+        to_code, to_res = _http_json(
+            f'{self.app_url}/api/chat/run',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'prompt': '触发超时测试',
+                'agent': 'DSH',
+                'model': 'deepseek-chat',
+                'timeout': 0.4,
+            },
+        )
+        self.assertEqual(to_code, 504)
+        self.assertEqual(to_res.get('code'), 'timeout')
 
 
 if __name__ == '__main__':

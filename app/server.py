@@ -24,7 +24,7 @@ from workspace import AppWorkspace, HarnessError, REPO_ROOT  # noqa: E402
 
 def _harness_error_status(exc: HarnessError) -> HTTPStatus:
     code = getattr(exc, 'code', '')
-    if code in ('config_missing', 'invalid_config', 'empty_prompt', 'unsupported_agent', 'invalid_provider'):
+    if code in ('config_missing', 'invalid_config', 'empty_prompt', 'unsupported_agent', 'invalid_provider', 'cli_not_found'):
         return HTTPStatus.BAD_REQUEST
     if code == 'auth_error':
         return HTTPStatus.UNAUTHORIZED

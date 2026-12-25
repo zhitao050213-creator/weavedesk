@@ -13,6 +13,7 @@ from .protocol import (
     RunRequest,
     RunResult,
     UsageStats,
+    build_cli_prompt,
     build_messages,
     estimate_tokens,
 )
@@ -26,6 +27,7 @@ __all__ = [
     'RunRequest',
     'RunResult',
     'UsageStats',
+    'build_cli_prompt',
     'build_messages',
     'estimate_tokens',
     'mask_api_key',

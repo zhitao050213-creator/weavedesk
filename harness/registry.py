@@ -4,13 +4,13 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from .adapters.cli import AntigravityCLIAdapter, CodexCLIAdapter, DSHCLIAdapter
 from .adapters.ollama import OllamaAdapter
 from .adapters.openai_compat import OpenAICompatAdapter
 from .config import HarnessConfigStore
 from .protocol import HarnessError, RunRequest, RunResult
 
-EXECUTABLE_AGENTS = {'Ollama', 'OpenAI-API'}
-CLI_AGENTS = {'Antigravity', 'Codex', 'DSH'}
+EXECUTABLE_AGENTS = {'Ollama', 'OpenAI-API', 'Codex', 'DSH', 'Antigravity'}
 
 
 class HarnessManager:
@@ -43,6 +43,30 @@ class HarnessManager:
             timeout=oa['timeout'],
         )
 
+    def _build_cli(self, cli_key: str, cfg: dict[str, Any]):
+        entry = cfg['cli'][cli_key]
+        cls_map = {
+            'codex': CodexCLIAdapter,
+            'dsh': DSHCLIAdapter,
+            'antigravity': AntigravityCLIAdapter,
+        }
+        cls = cls_map[cli_key]
+        return cls(
+            command=entry.get('command', ''),
+            args=entry.get('args') or [],
+            timeout=entry.get('timeout', 180),
+            pass_prompt_via_stdin=entry.get('pass_prompt_via_stdin', True),
+            profile=entry.get('profile', ''),
+        )
+
+    def cli_statuses(self) -> dict[str, dict[str, Any]]:
+        cfg = self.config_store.load()
+        return {
+            'Codex': self._build_cli('codex', cfg).health_check(),
+            'DSH': self._build_cli('dsh', cfg).health_check(),
+            'Antigravity': self._build_cli('antigravity', cfg).health_check(),
+        }
+
     def test_connection(self, provider: str) -> dict[str, Any]:
         cfg = self.config_store.load()
         key = (provider or '').strip().lower()
@@ -50,6 +74,12 @@ class HarnessManager:
             return self._build_ollama(cfg).health_check()
         if key in ('openai_compat', 'openai-api', 'openai', 'api'):
             return self._build_openai_compat(cfg).health_check()
+        if key in ('codex', 'codex_cli'):
+            return self._build_cli('codex', cfg).health_check()
+        if key in ('dsh', 'dsh_cli'):
+            return self._build_cli('dsh', cfg).health_check()
+        if key in ('antigravity', 'antigravity_cli', 'agy'):
+            return self._build_cli('antigravity', cfg).health_check()
         raise HarnessError(f'未知的适配器探测目标：{provider}', code='invalid_provider')
 
     def run(self, req: RunRequest) -> RunResult:
@@ -62,15 +92,13 @@ class HarnessManager:
 
         if agent == 'Ollama':
             return self._build_ollama(cfg).run(req)
-
         if agent == 'OpenAI-API':
             return self._build_openai_compat(cfg).run(req)
-
-        if agent in CLI_AGENTS:
-            raise HarnessError(
-                f'「{agent}」CLI 执行适配器尚未接入（属于第 3 步）。'
-                '当前请在下方切换为「Ollama 本地」或「OpenAI 兼容 API」直接对话，或点击「预览记忆召回」。',
-                code='unsupported_agent',
-            )
+        if agent == 'Codex':
+            return self._build_cli('codex', cfg).run(req)
+        if agent == 'DSH':
+            return self._build_cli('dsh', cfg).run(req)
+        if agent == 'Antigravity':
+            return self._build_cli('antigravity', cfg).run(req)
 
         raise HarnessError(f'未知的 Agent：{agent}', code='unsupported_agent')
