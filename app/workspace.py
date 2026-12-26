@@ -224,14 +224,18 @@ def _dedupe_keep_order(items: list[str]) -> list[str]:
 
 
 DEFAULT_AGENT_MODELS = {
-    'Antigravity': ['Gemini 3 Pro (High)', 'Gemini 3 Pro (Medium)', 'Gemini 3 Flash', 'Claude Sonnet 4.5'],
-    'Codex': ['gpt-6.2-sol', 'gpt-5.4', 'o3', 'o4-mini'],
-    'DSH': ['deepseek-chat', 'deepseek-reasoner'],
+    # Values are the CLI-accepted ids / families verified against the installed CLIs.
+    # Antigravity: model families; --effort resolves to "<family>-<effort>" variants.
+    'Antigravity': ['claude-sonnet-5-5', 'claude-opus-5-5', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-helium', 'gemini-4-hydrogen'],
+    # Codex: visible (visibility=list) slugs from `codex debug models`.
+    'Codex': ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-luna'],
+    # DSH: headless default is deepseek-flash; also includes verified legacy ids.
+    'DSH': ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
     'Ollama': [cfg.OLLAMA_MODEL],
     'OpenAI-API': ['deepseek-chat', 'deepseek-reasoner', 'gpt-4o-mini', 'gemini-2.5-flash'],
 }
-VALID_EFFORTS = ('low', 'medium', 'high')
-EFFORT_LABELS = {'low': '低', 'medium': '中', 'high': '高'}
+VALID_EFFORTS = ('off', 'low', 'medium', 'high', 'xhigh', 'max')
+EFFORT_LABELS = {'off': '关', 'low': '低', 'medium': '中', 'high': '高', 'xhigh': '超高', 'max': '最大'}
 
 
 DEFAULT_GLOBAL_RULES = [
@@ -952,6 +956,7 @@ class AppWorkspace:
                 'detected_model': ag_models[0],
                 'detected_effort': 'high',
                 'supports_effort': True,
+                'efforts': ['low', 'medium', 'high'],
                 'models': ag_models,
             },
             {
@@ -967,6 +972,7 @@ class AppWorkspace:
                 'detected_model': codex_model or cx_models[0],
                 'detected_effort': codex_effort if codex_effort in VALID_EFFORTS else 'medium',
                 'supports_effort': True,
+                'efforts': ['low', 'medium', 'high'],
                 'models': cx_models,
             },
             {
@@ -980,26 +986,28 @@ class AppWorkspace:
                     else ('CLI 可直接执行' if dsh_cli['ok'] else (f'已发现会话目录 ({dsh_dir.name})' if dsh_has_dir else '未检测到 ~/.dsh/sessions 或 CLI'))
                 ),
                 'detected_model': dsh_models[0],
-                'detected_effort': '',
-                'supports_effort': False,
+                'detected_effort': 'high',
+                'supports_effort': True,
+                'efforts': ['off', 'low', 'high', 'max'],
                 'models': dsh_models,
             },
             {
                 'id': 'Ollama',
                 'name': 'Ollama 本地',
                 'ready': ollama_online,
-                'can_execute': True,
+                'can_execute': bool(ollama_online),
                 'detail': f'本机在线 · 可直接对话（{len(ollama_models)} 个模型）' if ollama_online else '未启动（可在设置修改地址并测试）',
                 'detected_model': ol_models[0],
                 'detected_effort': '',
                 'supports_effort': False,
+                'efforts': [],
                 'models': ol_models,
             },
             {
                 'id': 'OpenAI-API',
                 'name': 'OpenAI 兼容 API',
                 'ready': bool(oa_pub['has_api_key']),
-                'can_execute': True,
+                'can_execute': bool(oa_pub['has_api_key']),
                 'detail': (
                     f"已配置 Key ({oa_pub['api_key_preview']}) · 可直接对话"
                     if oa_pub['has_api_key']
@@ -1008,6 +1016,7 @@ class AppWorkspace:
                 'detected_model': oa_models[0],
                 'detected_effort': '',
                 'supports_effort': False,
+                'efforts': [],
                 'models': oa_models,
             },
         ]
@@ -2062,8 +2071,16 @@ class AppWorkspace:
             'agent_catalog': self._build_agent_catalog(),
         }
 
-    def test_harness_connection(self, provider: str) -> dict:
-        return self.harness.test_connection(provider)
+    def test_harness_connection(self, provider: str, payload: dict | None = None) -> dict:
+        body = payload if isinstance(payload, dict) else {}
+        return self.harness.test_connection(
+            provider,
+            live=bool(body.get('live')),
+            model=str(body.get('model') or ''),
+            reasoning_effort=str(body.get('reasoning_effort') or ''),
+            workspace_root=str(body.get('workspace_root') or ''),
+            timeout=body.get('timeout'),
+        )
 
     def _collect_checked_resources(self, project_id: str, project: dict, max_per_file: int = 2000, max_total: int = 6000) -> list[dict]:
         collected = []
@@ -2135,7 +2152,8 @@ class AppWorkspace:
         agent: str,
         model: str,
         changed_files: list[str] | None = None,
-    ) -> tuple[str, str]:
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[str, str] | None:
         """Safely archive a real Harness chat turn (and verified changed_files) into .local-memory."""
         raw_dir = _raw_dir_for_project(project)
         raw_dir.mkdir(parents=True, exist_ok=True)
@@ -2171,6 +2189,10 @@ class AppWorkspace:
 
             rows[u_key] = [now_utc, '用户', stored_prompt]
             rows[a_key] = [now_utc, '助手', safe_answer]
+            # Cancellation may arrive while waiting for the lock. Once writing
+            # begins, finish the index, file links and usage for the same turn.
+            if cancel_event is not None and cancel_event.is_set():
+                return None
             _write_json_atomic(raw_file, rows)
             links.build(raw_file, rows)
             store.sync_index(raw_dir)
@@ -2338,6 +2360,9 @@ class AppWorkspace:
 
     def run_chat_turn_stream(self, payload: dict, cancel_event: threading.Event | None = None):
         """Yield structured SSE events (meta -> delta/reasoning/status -> done/cancelled)."""
+        if cancel_event is not None and cancel_event.is_set():
+            yield {'type': 'cancelled', 'partial': ''}
+            return
         project_id = (payload.get('project_id') or 'weavedesk').strip()
         _, project = self._find_project(project_id)
 
@@ -2389,9 +2414,18 @@ class AppWorkspace:
             timeout=payload.get('timeout'),
         )
 
+        if cancel_event is not None and cancel_event.is_set():
+            yield {'type': 'cancelled', 'partial': ''}
+            return
         for ev in self.harness.run_stream(req, cancel_event=cancel_event):
             ev_type = ev.get('type')
-            if ev_type in ('delta', 'reasoning', 'status', 'cancelled'):
+            if ev_type == 'cancelled':
+                yield ev
+                return
+            if cancel_event is not None and cancel_event.is_set():
+                yield {'type': 'cancelled', 'partial': ''}
+                return
+            if ev_type in ('delta', 'reasoning', 'status'):
                 yield ev
             elif ev_type == 'done':
                 result = ev['result']
@@ -2399,7 +2433,7 @@ class AppWorkspace:
                 turn_uid = f'live-{int(dt.datetime.now().timestamp() * 1000)}'
                 usage_dict = result.usage.to_dict()
                 if persist:
-                    saved_session_id, turn_uid = self._archive_chat_turn(
+                    archived = self._archive_chat_turn(
                         project,
                         session_id=session_id,
                         prompt=prompt,
@@ -2407,7 +2441,12 @@ class AppWorkspace:
                         agent=result.agent,
                         model=result.model,
                         changed_files=result.changed_files,
+                        cancel_event=cancel_event,
                     )
+                    if archived is None:
+                        yield {'type': 'cancelled', 'partial': result.answer}
+                        return
+                    saved_session_id, turn_uid = archived
                     if usage_dict.get('exact'):
                         self._record_measured_usage(turn_uid, usage_dict, result.agent, result.model)
                 done_payload = self._format_chat_turn_response(
@@ -2422,6 +2461,7 @@ class AppWorkspace:
                 )
                 done_payload['type'] = 'done'
                 yield done_payload
+                return
 
     # ==================== VISUAL FILE PICKER, IMPORT & ONE-CLICK HOOKS ====================
 

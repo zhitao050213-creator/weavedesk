@@ -69,20 +69,64 @@ class HarnessManager:
             'Antigravity': self._build_cli('antigravity', cfg).health_check(),
         }
 
-    def test_connection(self, provider: str) -> dict[str, Any]:
+    @staticmethod
+    def _cli_key(provider: str) -> str:
+        key = (provider or '').strip().lower()
+        if key in ('codex', 'codex_cli'):
+            return 'codex'
+        if key in ('dsh', 'dsh_cli'):
+            return 'dsh'
+        if key in ('antigravity', 'antigravity_cli', 'agy'):
+            return 'antigravity'
+        return ''
+
+    def test_connection(
+        self,
+        provider: str,
+        *,
+        live: bool = False,
+        model: str = '',
+        reasoning_effort: str = '',
+        workspace_root: str = '',
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
         cfg = self.config_store.load()
         key = (provider or '').strip().lower()
         if key in ('ollama',):
             return self._build_ollama(cfg).health_check()
         if key in ('openai_compat', 'openai-api', 'openai', 'api'):
             return self._build_openai_compat(cfg).health_check()
-        if key in ('codex', 'codex_cli'):
-            return self._build_cli('codex', cfg).health_check()
-        if key in ('dsh', 'dsh_cli'):
-            return self._build_cli('dsh', cfg).health_check()
-        if key in ('antigravity', 'antigravity_cli', 'agy'):
-            return self._build_cli('antigravity', cfg).health_check()
+        cli_key = self._cli_key(provider)
+        if cli_key:
+            adapter = self._build_cli(cli_key, cfg)
+            if live:
+                return adapter.self_check(
+                    model=model,
+                    reasoning_effort=reasoning_effort,
+                    workspace_root=workspace_root,
+                    timeout=timeout,
+                )
+            return adapter.health_check()
         raise HarnessError(f'未知的适配器探测目标：{provider}', code='invalid_provider')
+
+    def self_check(
+        self,
+        provider: str,
+        *,
+        model: str = '',
+        reasoning_effort: str = '',
+        workspace_root: str = '',
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Run a real one-turn CLI self check (reads a random workspace nonce)."""
+        return self.test_connection(
+            provider,
+            live=True,
+            model=model,
+            reasoning_effort=reasoning_effort,
+            workspace_root=workspace_root,
+            timeout=timeout,
+        )
 
     def run(self, req: RunRequest) -> RunResult:
         prompt = (req.prompt or '').strip()

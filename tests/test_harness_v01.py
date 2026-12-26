@@ -14,15 +14,22 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
 from pathlib import Path
+from unittest.mock import MagicMock, patch
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / 'app'))
 
 from harness import HarnessConfigStore, HarnessError, RunRequest, build_messages, validate_http_url  # noqa: E402
-from server import create_server  # noqa: E402
+from harness.adapters.ollama import OllamaAdapter  # noqa: E402
+from harness.adapters.openai_compat import OpenAICompatAdapter  # noqa: E402
+from harness.protocol import RunResult, UsageStats  # noqa: E402
+from harness.registry import HarnessManager  # noqa: E402
+from server import AppWorkspace, create_server  # noqa: E402
 
 
 def _http_json(url: str, method: str = 'GET', payload: dict | None = None) -> tuple[int, dict]:
@@ -50,6 +57,7 @@ class _MockProviderServer:
 
     def __init__(self, expected_api_key: str = 'sk-mock-secret-9876543210'):
         self.expected_api_key = expected_api_key
+        self.stream_end = 'normal'
         self.recorded_requests: list[dict] = []
         outer = self
 
@@ -110,6 +118,8 @@ class _MockProviderServer:
                             {'model': body.get('model') or 'qwen2.5:1.5b', 'message': {'role': 'assistant', 'content': ''}, 'done': True, 'done_reason': 'stop', 'prompt_eval_count': 71, 'eval_count': 29},
                         ]
                         for ch in chunks:
+                            if ch['done'] and outer.stream_end == 'eof':
+                                return
                             self.wfile.write((json.dumps(ch, ensure_ascii=False) + '\n').encode('utf-8'))
                             self.wfile.flush()
                         return
@@ -150,9 +160,13 @@ class _MockProviderServer:
                             {'model': body.get('model') or 'deepseek-chat', 'choices': [{'index': 0, 'delta': {'content': f'规则={has_rule}'}, 'finish_reason': 'stop'}]},
                             {'model': body.get('model') or 'deepseek-chat', 'choices': [], 'usage': {'prompt_tokens': 210, 'completion_tokens': 45, 'total_tokens': 255}},
                         ]
+                        if outer.stream_end in ('eof', 'sentinel_only'):
+                            events[1]['choices'][0].pop('finish_reason')
                         for ev in events:
                             self.wfile.write(f"data: {json.dumps(ev, ensure_ascii=False)}\n\n".encode('utf-8'))
                             self.wfile.flush()
+                        if outer.stream_end in ('eof', 'reason_only'):
+                            return
                         self.wfile.write(b'data: [DONE]\n\n')
                         self.wfile.flush()
                         return
@@ -564,6 +578,93 @@ class HarnessV01Test(unittest.TestCase):
         self.assertEqual(to_code, 504)
         self.assertEqual(to_res.get('code'), 'timeout')
 
+    def test_sse_disconnect_cancels_silent_provider_and_discards_late_done(self):
+        observed = threading.Event()
+        finished = threading.Event()
+
+        def provider(req, cancel_event):
+            try:
+                yield {'type': 'delta', 'text': '半段'}
+                if cancel_event.wait(5):
+                    observed.set()
+                result = RunResult('迟到的回答', req.agent, req.model, 'mock',
+                                   usage=UsageStats(total_tokens=42, exact=True))
+                yield {'type': 'done', 'result': result}
+            finally:
+                finished.set()
+
+        request = urllib.request.Request(
+            self.app_url + '/api/chat/stream',
+            data=json.dumps({'prompt': '虚构断连', 'persist': True}).encode(),
+            headers={'Content-Type': 'application/json'},
+        )
+        with patch.object(HarnessManager, 'run_stream', side_effect=provider), \
+                patch.object(AppWorkspace, '_archive_chat_turn') as archive, \
+                patch.object(AppWorkspace, '_record_measured_usage') as usage:
+            with urllib.request.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.readline(), b'event: meta\n')
+                response.readline()
+                response.readline()
+                self.assertEqual(response.readline(), b'event: delta\n')
+                response.readline()
+                response.readline()
+            self.assertTrue(observed.wait(3))
+            self.assertTrue(finished.wait(3))
+            archive.assert_not_called()
+            usage.assert_not_called()
+        self.assertEqual(list((self.data_dir / 'raw').glob('*.json')),
+                         [self.data_dir / 'raw' / 'agy-ext-session.json'])
+
+    def test_stream_cancelled_is_terminal(self):
+        ws = AppWorkspace(repo_root=self.root, data_dir=self.data_dir,
+                          state_file=self.data_dir / 'app_state.json')
+        payload = {'prompt': '虚构取消'}
+        cancel = threading.Event()
+        with patch.object(ws.harness, 'run_stream') as run:
+            stream = ws.run_chat_turn_stream(payload, cancel_event=cancel)
+            self.assertEqual(next(stream)['type'], 'meta')
+            cancel.set()
+            self.assertEqual(list(stream), [{'type': 'cancelled', 'partial': ''}])
+            run.assert_not_called()
+
+            cancelled = {'type': 'cancelled', 'partial': '部分回答'}
+            run.return_value = iter([cancelled, {'type': 'done'}])
+            events = list(ws.run_chat_turn_stream(payload))
+            self.assertEqual(events[1:], [cancelled])
+
+    def test_cancel_during_archive_lock_wait_skips_turn_and_usage(self):
+        ws = AppWorkspace(repo_root=self.root, data_dir=self.data_dir,
+                          state_file=self.data_dir / 'app_state.json')
+        cancel = threading.Event()
+        stream = ws.run_chat_turn_stream({'prompt': '虚构锁等待'}, cancel_event=cancel)
+        self.assertEqual(next(stream)['type'], 'meta')
+
+        @contextmanager
+        def delayed_lock(path):
+            cancel.set()
+            yield
+
+        result = RunResult('模拟回答', 'Ollama', 'mock', 'mock',
+                           usage=UsageStats(total_tokens=42, exact=True))
+        with patch.object(ws.harness, 'run_stream', return_value=[{'type': 'done', 'result': result}]), \
+                patch('workspace.paths.file_lock', delayed_lock):
+            self.assertEqual([ev['type'] for ev in stream], ['cancelled'])
+        self.assertFalse(list((self.data_dir / 'raw').glob('wd-*.json')))
+        self.assertFalse(ws._measured_usage_map())
+
+    def test_cancel_at_provider_eof_preserves_partial(self):
+        for adapter, data in (
+            (OllamaAdapter(self.mock.base_url), b'{"message":{"content":"part"},"done":false}\n'),
+            (OpenAICompatAdapter(self.mock.base_url, self.mock.expected_api_key),
+             b'data: {"choices":[{"delta":{"content":"part"}}]}\n'),
+        ):
+            with self.subTest(provider=adapter.provider_id), patch('urllib.request.urlopen', return_value=BytesIO(data)):
+                cancel = threading.Event()
+                stream = adapter.run_stream(RunRequest(prompt='虚构取消', agent=adapter.provider_id), cancel)
+                self.assertEqual(next(stream), {'type': 'delta', 'text': 'part'})
+                cancel.set()
+                self.assertEqual(list(stream), [{'type': 'cancelled', 'partial': 'part'}])
+
     def test_sse_streaming_and_measured_token_persistence(self):
         # Configure both Ollama and OpenAI-compatible mock endpoints
         _http_json(
@@ -605,6 +706,28 @@ class HarnessV01Test(unittest.TestCase):
                     parsed.append((ev_name, json.loads('\n'.join(data_lines))))
             return parsed
 
+        self.mock.stream_end = 'eof'
+        for agent in ('Ollama', 'OpenAI-API'):
+            with self.subTest(agent=agent, end='eof'):
+                events = _post_sse({'agent': agent, 'prompt': '虚构中断', 'persist': True})
+                names = [name for name, _ in events]
+                self.assertIn('delta', names)
+                self.assertNotIn('done', names)
+                self.assertEqual(names[-1], 'error')
+                self.assertEqual(events[-1][1]['code'], 'incomplete_stream')
+                self.assertFalse(list((self.data_dir / 'raw').glob('wd-*.json')))
+                state = json.loads((self.data_dir / 'app_state.json').read_text(encoding='utf-8'))
+                self.assertFalse(state.get('measured_usage'))
+
+        for end in ('reason_only', 'sentinel_only'):
+            with self.subTest(end=end):
+                self.mock.stream_end = end
+                events = _post_sse({'agent': 'OpenAI-API', 'prompt': '虚构完整回复', 'persist': False})
+                self.assertEqual(events[-1][0], 'done')
+                self.assertEqual(events[-1][1]['token_counter']['turn_tokens'], 255)
+                self.assertTrue(events[-1][1]['token_counter']['exact'])
+
+        self.mock.stream_end = 'normal'
         # 1. Ollama SSE streaming + persisted exact measured tokens (71 + 29 = 100)
         ol_events = _post_sse(
             {
@@ -651,8 +774,6 @@ class HarnessV01Test(unittest.TestCase):
         self.assertTrue(oa_done['token_counter']['exact'])
 
     def test_one_click_install_antigravity_cli_endpoint(self):
-        from unittest.mock import MagicMock, patch
-
         fake_bin = Path(self.tmp.name) / 'fake_agy.cmd'
         fake_bin.write_text('@echo off\necho ok\n', encoding='utf-8')
 

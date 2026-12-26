@@ -31,6 +31,8 @@
 
 ## 启动与验证
 
+Alpha 0.2 支持在工作台切换 Codex、DSH 和 Antigravity，按各端能力选择模型与推理强度。首次接入请按 [Harness 配置说明](harness/README.md) 完成登录并自检。项目目录失效时，工作台会阻止本地 CLI 执行。Ollama 和 OpenAI 兼容接口在收到完成标记前断流时，该轮不写入正式记忆。
+
 从仓库根目录运行 `python3 app/server.py`，打开 [本地工作台](http://127.0.0.1:8787)。用 `python3 -B -X utf8 -m unittest discover -s tests` 验证工作台 API 和 Harness，用 `python3 -B tests/test_memory.py` 验证记忆引擎。
 
 ## 分支约定

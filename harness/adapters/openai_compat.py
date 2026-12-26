@@ -279,7 +279,7 @@ class OpenAICompatAdapter(BaseAdapter):
         chunks: list[str] = []
         reasoning_chunks: list[str] = []
         final_model = model
-        finish_reason = 'stop'
+        finish_reason = ''
         usage_raw: dict[str, Any] = {}
 
         try:
@@ -295,6 +295,7 @@ class OpenAICompatAdapter(BaseAdapter):
                         continue
                     data_str = line[5:].strip()
                     if data_str == '[DONE]':
+                        finish_reason = finish_reason or 'stop'
                         break
                     try:
                         chunk = json.loads(data_str)
@@ -302,6 +303,8 @@ class OpenAICompatAdapter(BaseAdapter):
                         continue
                     if not isinstance(chunk, dict):
                         continue
+                    if chunk.get('error'):
+                        raise HarnessError('API 返回了流式错误', code='invalid_response')
                     if chunk.get('model'):
                         final_model = str(chunk['model'])
                     if isinstance(chunk.get('usage'), dict):
@@ -309,8 +312,11 @@ class OpenAICompatAdapter(BaseAdapter):
                     choices = chunk.get('choices')
                     if isinstance(choices, list) and choices:
                         first = choices[0] if isinstance(choices[0], dict) else {}
-                        if first.get('finish_reason'):
-                            finish_reason = str(first['finish_reason'])
+                        # Some compatible servers end at finish_reason. Keep reading
+                        # for a trailing usage frame until [DONE] or EOF.
+                        reason = first.get('finish_reason')
+                        if isinstance(reason, str) and reason.strip():
+                            finish_reason = reason.strip()
                         delta = first.get('delta') if isinstance(first.get('delta'), dict) else {}
                         r_delta = str(delta.get('reasoning_content') or '')
                         if r_delta:
@@ -359,6 +365,12 @@ class OpenAICompatAdapter(BaseAdapter):
                 f'无法连接到 API 端点（{self.base_url}），请检查网络或地址配置',
                 code='network_error',
             ) from exc
+
+        if cancel_event is not None and cancel_event.is_set():
+            yield {'type': 'cancelled', 'partial': ''.join(chunks)}
+            return
+        if not finish_reason:
+            raise HarnessError('API 流提前结束，未收到完成标记', code='incomplete_stream')
 
         answer = ''.join(chunks).strip()
         reasoning = ''.join(reasoning_chunks).strip()

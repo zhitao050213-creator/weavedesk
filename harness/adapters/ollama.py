@@ -203,7 +203,7 @@ class OllamaAdapter(BaseAdapter):
         chunks: list[str] = []
         reasoning_chunks: list[str] = []
         final_model = model
-        finish_reason = 'stop'
+        finish_reason = ''
         in_tok = None
         out_tok = None
 
@@ -220,6 +220,8 @@ class OllamaAdapter(BaseAdapter):
                         chunk = json.loads(line)
                     except json.JSONDecodeError:
                         continue
+                    if not isinstance(chunk, dict) or chunk.get('error'):
+                        raise HarnessError('Ollama 返回了流式错误', code='invalid_response')
                     if chunk.get('model'):
                         final_model = str(chunk['model'])
                     msg = chunk.get('message') if isinstance(chunk.get('message'), dict) else {}
@@ -231,7 +233,7 @@ class OllamaAdapter(BaseAdapter):
                     if delta:
                         chunks.append(delta)
                         yield {'type': 'delta', 'text': delta}
-                    if chunk.get('done'):
+                    if chunk.get('done') is True:
                         finish_reason = str(chunk.get('done_reason') or 'stop')
                         if isinstance(chunk.get('prompt_eval_count'), int):
                             in_tok = chunk['prompt_eval_count']
@@ -264,6 +266,12 @@ class OllamaAdapter(BaseAdapter):
                 f'无法连接 Ollama（{self.base_url}），请确认本机 Ollama 服务已启动',
                 code='network_error',
             ) from exc
+
+        if cancel_event is not None and cancel_event.is_set():
+            yield {'type': 'cancelled', 'partial': ''.join(chunks)}
+            return
+        if not finish_reason:
+            raise HarnessError('Ollama 流提前结束，未收到 done=true', code='incomplete_stream')
 
         answer = ''.join(chunks).strip()
         reasoning = ''.join(reasoning_chunks).strip()

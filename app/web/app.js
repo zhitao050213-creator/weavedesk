@@ -1,6 +1,6 @@
 /* WeaveDesk V0.1 Frontend — Wired to live local memory/decisions/explainable recall APIs */
 
-const EFFORT_LABELS = { low: '低', medium: '中', high: '高' };
+const EFFORT_LABELS = { off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大' };
 const CUSTOM_MODEL_SENTINEL = '__ADD_CUSTOM_MODEL__';
 const COLLAPSE_STORAGE_KEY = 'weavedesk_collapse_v1';
 
@@ -134,6 +134,8 @@ const state = {
   ideaFlow: null,
   projectData: null,
   agentCatalog: [],
+  composerBusy: false,
+  loadingSession: false,
   activeProjectId: '',
   activeSessionId: '',
   focusTurnUid: '',
@@ -1266,6 +1268,13 @@ async function openProject(projectId, sessionId = '', turnUid = '') {
   closeSidebarReader('homeRight');
   closeSidebarReader('projLeft');
   closeSidebarReader('projRight');
+  if (!$('btn-stop-chat').classList.contains('hidden')) {
+    $('btn-stop-chat').textContent = '停止上一会话';
+    $('btn-run-chat').textContent = '上一会话执行中…';
+  }
+  if (state.activeProjectId !== projectId || state.activeSessionId !== sessionId) {
+    $('proj-input-box').value = '';
+  }
   state.activeProjectId = projectId;
   state.activeSessionId = sessionId;
   state.focusTurnUid = turnUid;
@@ -1275,7 +1284,26 @@ async function openProject(projectId, sessionId = '', turnUid = '') {
   $('view-idea').classList.add('hidden');
   $('view-project').classList.remove('hidden');
   $('proj-recall-error').textContent = '';
-  await loadProjectDetail();
+  clearChatErrorActions();
+  await loadComposerSession();
+}
+
+async function loadComposerSession() {
+  const messages = state.debugMessages;
+  state.loadingSession = true;
+  setComposerBusy();
+  try {
+    await loadProjectDetail();
+  } catch (err) {
+    if (messages === state.debugMessages) {
+      $('proj-recall-error').textContent = `加载会话失败，请重新打开项目。 ${err.message}`;
+    }
+    return;
+  }
+  if (messages === state.debugMessages) {
+    state.loadingSession = false;
+    setComposerBusy();
+  }
 }
 
 function backToHome() {
@@ -1289,11 +1317,13 @@ function backToHome() {
 }
 
 async function loadProjectDetail(query = '') {
+  const messages = state.debugMessages;
   const params = new URLSearchParams();
   if (state.activeSessionId) params.set('session_id', state.activeSessionId);
   if (state.focusTurnUid) params.set('turn_uid', state.focusTurnUid);
   if (query) params.set('query', query);
   const data = await apiGet(`/api/projects/${encodeURIComponent(state.activeProjectId)}?${params.toString()}`);
+  if (state.view !== 'project' || messages !== state.debugMessages) return;
   state.projectData = data;
   state.activeSessionId = data.active_session_id || '';
   state.focusTurnUid = data.focus_turn_uid || '';
@@ -1464,7 +1494,8 @@ function syncAgentModelSelectors(agentId, modelName, effort) {
     .join('');
 
   const models = [...(activeAgentObj.models || [])];
-  const chosenModel = modelName && models.includes(modelName) ? modelName : modelName || models[0] || '';
+  const chosenModel = (agentId === activeAgentObj.id && modelName)
+    || activeAgentObj.default_model || activeAgentObj.detected_model || models[0] || '';
   if (chosenModel && !models.includes(chosenModel)) {
     models.unshift(chosenModel);
   }
@@ -1472,20 +1503,25 @@ function syncAgentModelSelectors(agentId, modelName, effort) {
     models.map((m) => `<option value="${escapeHtml(m)}" ${m === chosenModel ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('') +
     `<option value="${CUSTOM_MODEL_SENTINEL}">＋ 自定义模型…</option>`;
 
-  dot.classList.toggle('offline', !activeAgentObj.ready);
+  const canExecute = activeAgentObj.can_execute ?? activeAgentObj.ready;
+  dot.classList.toggle('offline', !canExecute);
 
-  const chosenEffort = effort || activeAgentObj.detected_effort || 'medium';
-  if (activeAgentObj.supports_effort) {
-    effortWrap.classList.remove('hidden');
-    effortSel.value = EFFORT_LABELS[chosenEffort] ? chosenEffort : 'medium';
-  } else {
-    effortWrap.classList.add('hidden');
-  }
-
-  const effortBadge = activeAgentObj.supports_effort
-    ? `<span class="engine-mini-pill">推理：${escapeHtml(EFFORT_LABELS[effortSel.value] || '中')}</span>`
+  const effortOptions = activeAgentObj.supports_effort ? activeAgentObj.efforts || [] : [];
+  const selectedEffort = [
+    agentId === activeAgentObj.id && effort,
+    activeAgentObj.default_effort,
+    activeAgentObj.detected_effort,
+    effortOptions[0],
+  ].find(level => effortOptions.includes(level));
+  effortSel.innerHTML = effortOptions
+    .map(level => `<option value="${escapeHtml(level)}">${escapeHtml(EFFORT_LABELS[level] || level)}</option>`)
+    .join('');
+  effortSel.value = selectedEffort || '';
+  effortWrap.classList.toggle('hidden', !selectedEffort);
+  const effortBadge = selectedEffort
+    ? `<span class="engine-mini-pill">推理：${escapeHtml(EFFORT_LABELS[selectedEffort] || selectedEffort)}</span>`
     : '';
-  const statusBadge = activeAgentObj.ready
+  const statusBadge = canExecute
     ? `<span class="engine-status-pill online">● 在线</span>`
     : `<span class="engine-status-pill offline">○ 待连接</span>`;
   $('proj-engine-text').innerHTML = `
@@ -1494,23 +1530,56 @@ function syncAgentModelSelectors(agentId, modelName, effort) {
   `;
 }
 
-async function persistProjectEngineSelection() {
-  if (!state.activeProjectId) return;
-  const agent = $('proj-agent-select').value;
-  const model = $('proj-model-select').value;
-  const effort = $('proj-effort-select').value;
-  if (!model || model === CUSTOM_MODEL_SENTINEL) return;
-  const res = await apiSend('PATCH', `/api/projects/${encodeURIComponent(state.activeProjectId)}`, {
-    active_agent: agent,
-    active_model: model,
-    reasoning_effort: effort,
-  });
-  if (state.projectData?.project && res.project) {
-    state.projectData.project.active_agent = res.project.active_agent;
-    state.projectData.project.active_model = res.project.active_model;
-    state.projectData.project.reasoning_effort = res.project.reasoning_effort;
+function setComposerBusy(busy = state.composerBusy) {
+  state.composerBusy = busy;
+  for (const id of ['proj-agent-select', 'proj-model-select', 'proj-effort-select', 'proj-use-memory',
+    'btn-run-chat', 'btn-preview-recall', 'proj-session-select', 'btn-open-harness-settings']) {
+    $(id).disabled = Boolean(busy || state.loadingSession);
   }
-  syncAgentModelSelectors(agent, model, effort);
+}
+
+async function changeProjectEngine(agent, model, effort) {
+  const project = state.projectData?.project;
+  if (!project || $('btn-run-chat').disabled) return;
+  const messages = state.debugMessages;
+  const current = () => state.view === 'project' && state.debugMessages === messages;
+  setComposerBusy(true);
+  try {
+    if (model === CUSTOM_MODEL_SENTINEL) {
+      model = await promptAddCustomModel(agent);
+      if (!current()) return;
+      if (!model) {
+        syncAgentModelSelectors(project.active_agent, project.active_model, project.reasoning_effort);
+        return;
+      }
+    }
+    syncAgentModelSelectors(agent, model, effort);
+    const selection = {
+      active_agent: $('proj-agent-select').value,
+      active_model: $('proj-model-select').value,
+      reasoning_effort: $('proj-effort-select').value,
+    };
+    if (!selection.active_model || selection.active_model === CUSTOM_MODEL_SENTINEL) {
+      throw new Error('请先配置可用模型');
+    }
+    const res = await apiSend('PATCH', `/api/projects/${encodeURIComponent(state.activeProjectId)}`, selection);
+    if (!current()) return;
+    const saved = res.project;
+    Object.assign(state.projectData.project, {
+      active_agent: saved.active_agent,
+      active_model: saved.active_model,
+      reasoning_effort: saved.reasoning_effort,
+    });
+    syncAgentModelSelectors(saved.active_agent, saved.active_model, saved.reasoning_effort);
+    $('proj-recall-error').textContent = '';
+    clearChatErrorActions();
+  } catch (err) {
+    if (!current()) return;
+    syncAgentModelSelectors(project.active_agent, project.active_model, project.reasoning_effort);
+    $('proj-recall-error').textContent = `切换失败：${err.message}`;
+  } finally {
+    setComposerBusy(false);
+  }
 }
 
 function updateTokenCounter(tc) {
@@ -1555,15 +1624,17 @@ function renderChatStream(messages) {
     const uid = pair.dataset.turnUid;
     pair.querySelector('.msg-row.user .msg-bubble').addEventListener('click', async () => {
       const msg = allMsgs.find((x) => x.turn_uid === uid);
-      if (!msg) return;
+      if (!msg || $('btn-run-chat').disabled) return;
       state.focusTurnUid = uid;
       stream.querySelectorAll('.turn-pair').forEach((el) => el.classList.toggle('focused', el.dataset.turnUid === uid));
+      const messages = state.debugMessages;
       const recall = await apiSend('POST', '/api/recall', {
         project_id: state.activeProjectId,
         query: msg.prompt,
         session_id: state.activeSessionId,
         use_memory: $('proj-use-memory').checked,
       });
+      if (messages !== state.debugMessages || $('btn-run-chat').disabled || state.focusTurnUid !== uid) return;
       renderRecallPanel(recall, { expandDetails: true });
       updateTokenCounter({
         turn_tokens: msg.est_tokens,
@@ -2918,10 +2989,13 @@ function wireEvents() {
 
   // Switch session
   $('proj-session-select').addEventListener('change', (ev) => {
+    $('proj-input-box').value = '';
+    $('proj-recall-error').textContent = '';
+    clearChatErrorActions();
     state.activeSessionId = ev.target.value;
     state.focusTurnUid = '';
     state.debugMessages = [];
-    loadProjectDetail();
+    loadComposerSession();
   });
 
   const recallDetailsBtn = $('recall-details-summary');
@@ -2957,35 +3031,12 @@ function wireEvents() {
   });
 
   // Linked Agent / Model / Effort selectors
-  $('proj-agent-select').addEventListener('change', async (ev) => {
-    const newAgent = ev.target.value;
-    const obj = (state.agentCatalog || []).find((a) => a.id === newAgent);
-    const defaultModel = obj?.detected_model || obj?.models?.[0] || '';
-    const defaultEffort = obj?.detected_effort || 'medium';
-    syncAgentModelSelectors(newAgent, defaultModel, defaultEffort);
-    await persistProjectEngineSelection();
-  });
-
-  $('proj-model-select').addEventListener('change', async (ev) => {
-    const val = ev.target.value;
-    const curAgent = $('proj-agent-select').value;
-    if (val === CUSTOM_MODEL_SENTINEL) {
-      const added = await promptAddCustomModel(curAgent);
-      if (added) {
-        syncAgentModelSelectors(curAgent, added, $('proj-effort-select').value);
-        await persistProjectEngineSelection();
-      } else {
-        const p = state.projectData?.project || {};
-        syncAgentModelSelectors(curAgent, p.active_model, p.reasoning_effort);
-      }
-      return;
-    }
-    await persistProjectEngineSelection();
-  });
-
-  $('proj-effort-select').addEventListener('change', async () => {
-    await persistProjectEngineSelection();
-  });
+  $('proj-agent-select').addEventListener('change', ev => changeProjectEngine(ev.target.value));
+  for (const id of ['proj-model-select', 'proj-effort-select']) {
+    $(id).addEventListener('change', () => changeProjectEngine(
+      $('proj-agent-select').value, $('proj-model-select').value, $('proj-effort-select').value
+    ));
+  }
 
   // Preview the context assembled for a question.
   $('proj-input-form').addEventListener('submit', async (ev) => {
@@ -3004,11 +3055,13 @@ function wireEvents() {
     const agent = $('proj-agent-select').value;
     const model = $('proj-model-select').value;
     const agentObj = (state.agentCatalog || []).find((a) => a.id === agent);
-    const effortTxt = agentObj?.supports_effort ? ` · 推理:${EFFORT_LABELS[$('proj-effort-select').value] || '中'}` : '';
+    const effort = $('proj-effort-select').value;
+    const effortTxt = effort ? ` · 推理:${EFFORT_LABELS[effort] || effort}` : '';
     const engineLabel = `${agentObj?.name || agent} / ${model}${effortTxt}`;
     const useMemory = $('proj-use-memory').checked;
     error.textContent = '';
-    button.disabled = true;
+    clearChatErrorActions();
+    setComposerBusy(true);
     let recall;
     try {
       recall = await apiSend('POST', '/api/recall', {
@@ -3023,7 +3076,7 @@ function wireEvents() {
       }
       return;
     } finally {
-      button.disabled = false;
+      setComposerBusy(false);
     }
     if (!isCurrentSession()) return;
     if (box.value === originalInput) box.value = '';
@@ -3057,7 +3110,10 @@ function wireEvents() {
   const stopChatBtn = $('btn-stop-chat');
   if (stopChatBtn) {
     stopChatBtn.addEventListener('click', () => {
-      if (activeChatAbort) activeChatAbort.abort();
+      if (!activeChatAbort) return;
+      stopChatBtn.disabled = true;
+      runChatBtn.textContent = '断开中…';
+      activeChatAbort.abort();
     });
   }
   if (runChatBtn) {
@@ -3065,10 +3121,15 @@ function wireEvents() {
       const box = $('proj-input-box');
       const originalInput = box.value;
       const q = originalInput.trim();
-      const previewBtn = $('btn-preview-recall');
+      const messages = state.debugMessages;
+      const current = () => state.view === 'project' && state.debugMessages === messages;
       const error = $('proj-recall-error');
       const streamEl = $('proj-chat-stream');
-      if (!q || runChatBtn.disabled) return;
+      if (runChatBtn.disabled) return;
+      if (!q) {
+        box.focus();
+        return;
+      }
 
       const projectId = state.activeProjectId;
       const sessionId = state.activeSessionId;
@@ -3079,11 +3140,16 @@ function wireEvents() {
 
       error.textContent = '';
       clearChatErrorActions();
-      runChatBtn.disabled = true;
-      if (previewBtn) previewBtn.disabled = true;
-      if (stopChatBtn) stopChatBtn.classList.remove('hidden');
+      if (!agent || !model || model === CUSTOM_MODEL_SENTINEL) {
+        error.textContent = '请先选择 Agent 和模型。';
+        return;
+      }
+      setComposerBusy(true);
+      stopChatBtn.disabled = false;
+      stopChatBtn.classList.remove('hidden');
+      const stopLabel = stopChatBtn.textContent;
       const origLabel = runChatBtn.textContent;
-      runChatBtn.textContent = '生成中…';
+      runChatBtn.textContent = '发送中…';
 
       const controller = new AbortController();
       activeChatAbort = controller;
@@ -3094,11 +3160,11 @@ function wireEvents() {
       livePair.innerHTML = `
         <div class="msg-row user">
           <div class="msg-bubble">${escapeHtml(q)}</div>
-          <div class="msg-meta">${escapeHtml(agent)} / ${escapeHtml(model)} · 实时流式执行中…</div>
+          <div class="msg-meta">${escapeHtml(agent)} / ${escapeHtml(model)}</div>
         </div>
         <div class="msg-row ai">
           <div class="msg-bubble md-content streaming-bubble">
-            <div class="streaming-status">正在组装记忆与全局规定…</div>
+            <div class="streaming-status" role="status">正在组装记忆与全局规定…</div>
             <div class="streaming-text"></div>
           </div>
         </div>`;
@@ -3115,7 +3181,8 @@ function wireEvents() {
       let donePayload = null;
       let streamErr = '';
       let streamErrCode = '';
-      let wasAborted = false;
+      let cancelled = false;
+      let disconnected = false;
 
       try {
         const resp = await fetch('/api/chat/stream', {
@@ -3134,7 +3201,10 @@ function wireEvents() {
           signal: controller.signal,
         });
         if (!resp.ok || !resp.body) {
-          throw new Error(`HTTP ${resp.status}`);
+          const failure = await resp.json().catch(() => ({}));
+          streamErr = failure.error || `HTTP ${resp.status}`;
+          streamErrCode = failure.code || '';
+          throw new Error(streamErr);
         }
         const reader = resp.body.getReader();
         const decoder = new TextDecoder('utf-8');
@@ -3147,23 +3217,37 @@ function wireEvents() {
             if (rawLine.startsWith('event:')) evName = rawLine.slice(6).trim();
             else if (rawLine.startsWith('data:')) dataLines.push(rawLine.slice(5).trim());
           }
-          if (!dataLines.length) return;
+          if (!dataLines.length || donePayload || cancelled || streamErr) return;
           let payload;
           try {
             payload = JSON.parse(dataLines.join('\n'));
           } catch {
             return;
           }
-          if (evName === 'meta') {
+          if (evName === 'cancelled') {
+            cancelled = true;
+            if (!accText && payload.partial) {
+              accText = payload.partial;
+              textNode.innerHTML = renderMarkdown(accText);
+            }
+          } else if (evName === 'meta') {
+            if (current()) runChatBtn.textContent = '等待响应…';
             if (statusNode) statusNode.textContent = `已加载 ${(payload.recall?.pinned_global_rules || []).length} 条全局规定，等待 ${agent} 响应…`;
-            if (payload.recall) renderRecallPanel(payload.recall, { expandDetails: true });
+            if (current() && payload.recall) renderRecallPanel(payload.recall, { expandDetails: true });
+          } else if (evName === 'reasoning') {
+            if (!accText) {
+              if (current()) runChatBtn.textContent = '推理中…';
+              statusNode.textContent = '正在推理，等待正文…';
+            }
           } else if (evName === 'status') {
             if (statusNode) statusNode.textContent = payload.message || '执行中…';
           } else if (evName === 'delta') {
-            if (statusNode) statusNode.classList.add('hidden');
+            if (!payload.text) return;
+            if (current()) runChatBtn.textContent = '生成中…';
+            statusNode.classList.add('hidden');
             accText += payload.text || '';
             if (textNode) textNode.innerHTML = renderMarkdown(accText);
-            if (streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+            if (current()) streamEl.scrollTop = streamEl.scrollHeight;
           } else if (evName === 'done') {
             donePayload = payload;
           } else if (evName === 'error') {
@@ -3174,58 +3258,77 @@ function wireEvents() {
 
         while (true) {
           const { value, done } = await reader.read();
-          if (done) break;
+          if (done) {
+            buffer += decoder.decode();
+            break;
+          }
           buffer += decoder.decode(value, { stream: true });
           const parts = buffer.split(/\r?\n\r?\n/);
           buffer = parts.pop() || '';
           for (const part of parts) {
             if (part.trim()) handleBlock(part);
           }
+          if (donePayload || cancelled || streamErr) {
+            reader.cancel().catch(() => {});
+            break;
+          }
         }
         if (buffer.trim()) handleBlock(buffer);
       } catch (err) {
-        if (err && err.name === 'AbortError') {
-          wasAborted = true;
-        } else {
-          streamErr = err?.message || String(err);
-        }
+        disconnected = controller.signal.aborted;
+        if (!disconnected && !streamErr) streamErr = `连接中断，后台状态未知。 ${err.message}`;
       } finally {
         activeChatAbort = null;
-        runChatBtn.disabled = false;
-        if (previewBtn) previewBtn.disabled = false;
-        if (stopChatBtn) stopChatBtn.classList.add('hidden');
+        setComposerBusy(false);
+        stopChatBtn.classList.add('hidden');
+        stopChatBtn.textContent = stopLabel;
         runChatBtn.textContent = origLabel;
       }
 
-      if (state.view !== 'project' || state.activeProjectId !== projectId) return;
-
-      if (wasAborted) {
-        if (statusNode) {
-          statusNode.classList.remove('hidden');
-          statusNode.textContent = accText ? '⏹ 已手动停止生成（未归档，输入框已保留）' : '⏹ 已取消本次执行';
+      if (!current()) {
+        if (disconnected && state.view === 'project') {
+          error.textContent = '已断开上一会话的输出，后台可能仍在运行。';
         }
-        if (!accText) livePair.remove();
-        error.textContent = '已停止生成，输入框内容已保留。';
         return;
       }
-      if (streamErr) {
-        livePair.remove();
-        error.textContent = `执行失败（已保留输入）：${streamErr}`;
-        renderChatErrorActions(agent, streamErrCode, streamErr);
-        return;
-      }
-      clearChatErrorActions();
       if (!donePayload) {
-        livePair.remove();
-        error.textContent = '执行未返回完整结果（已保留输入），请重试。';
+        let notice = '连接提前结束，后台状态未知。请先核对项目记录再重试。';
+        if (cancelled) notice = '后台已确认取消本次执行。';
+        else if (disconnected) notice = '已停止接收输出，后台可能仍在运行。请先核对项目记录再重试。';
+        else if (streamErr) notice = streamErr;
+        if (accText) {
+          statusNode.classList.remove('hidden');
+          statusNode.textContent = '部分输出';
+        } else {
+          livePair.remove();
+        }
+        error.textContent = notice;
+        if (streamErr) renderChatErrorActions(agent, streamErrCode, streamErr);
         return;
       }
 
       if (box.value === originalInput) box.value = '';
-      state.debugMessages = [];
       state.activeSessionId = donePayload.session_id || state.activeSessionId;
       state.focusTurnUid = donePayload.turn?.turn_uid || '';
-      await loadProjectDetail(q);
+      statusNode.classList.remove('hidden');
+      statusNode.textContent = '执行完成，正在刷新记录…';
+      textNode.innerHTML = renderMarkdown(donePayload.turn?.answer || accText);
+      messages.length = 0;
+      setComposerBusy(true);
+      runChatBtn.textContent = '刷新中…';
+      try {
+        await loadProjectDetail(q);
+      } catch (err) {
+        if (current()) {
+          statusNode.textContent = '执行完成';
+          error.textContent = `执行已完成，记录刷新失败。请重新打开项目查看。 ${err.message}`;
+        }
+        return;
+      } finally {
+        setComposerBusy(false);
+        runChatBtn.textContent = origLabel;
+      }
+      if (!current()) return;
       if (donePayload.recall) {
         renderRecallPanel(donePayload.recall, { expandDetails: true });
       }
@@ -3328,37 +3431,14 @@ function renderChatErrorActions(agent, errCode, errMsg) {
     return;
   }
 
-  const catalog = state.projectData?.agent_catalog || state.agentCatalog || [];
-  const prefOrder = ['Ollama', 'OpenAI-API', 'DSH', 'Codex', 'Antigravity'];
-  const fallback = prefOrder
-    .filter((name) => name !== agent)
-    .map((name) => catalog.find((item) => item.name === name && item.can_execute))
-    .find(Boolean);
+  const fallback = state.agentCatalog.find(item => item.id !== agent && item.can_execute);
 
   if (fallback) {
     const switchBtn = document.createElement('button');
     switchBtn.type = 'button';
     switchBtn.className = 'chip-btn chip-accent';
     switchBtn.textContent = `🚀 一键改用 ${fallback.label || fallback.name}`;
-    switchBtn.addEventListener('click', async () => {
-      switchBtn.disabled = true;
-      try {
-        const nextModel = fallback.default_model || (fallback.models && fallback.models[0]) || '';
-        await apiSend('PATCH', `/api/projects/${encodeURIComponent(state.activeProjectId)}`, {
-          agent: fallback.name,
-          model: nextModel,
-        });
-        await loadProjectDetail();
-        const errNode = $('proj-recall-error');
-        if (errNode) errNode.textContent = '';
-        clearChatErrorActions();
-      } catch (err) {
-        const errNode = $('proj-recall-error');
-        if (errNode) errNode.textContent = `切换失败：${err.message}`;
-      } finally {
-        switchBtn.disabled = false;
-      }
-    });
+    switchBtn.addEventListener('click', () => changeProjectEngine(fallback.id));
     box.appendChild(switchBtn);
   }
 

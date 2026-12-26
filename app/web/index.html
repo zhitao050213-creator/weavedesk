@@ -404,11 +404,7 @@
             </div>
             <div id="proj-effort-wrap" class="agent-select-wrap" title="推理强度">
               <span class="selector-prefix">推理</span>
-              <select id="proj-effort-select" class="agent-select" aria-label="推理强度">
-                <option value="low">低</option>
-                <option value="medium">中</option>
-                <option value="high">高</option>
-              </select>
+              <select id="proj-effort-select" class="agent-select" aria-label="推理强度"></select>
             </div>
             <label class="memory-toggle">
               <input id="proj-use-memory" type="checkbox" checked />
@@ -427,7 +423,7 @@
             />
             <button type="submit" id="btn-preview-recall" class="composer-preview">预览记忆召回</button>
             <button type="button" id="btn-run-chat" class="composer-send">发送执行</button>
-            <button type="button" id="btn-stop-chat" class="composer-stop hidden">⏹ 停止</button>
+            <button type="button" id="btn-stop-chat" class="composer-stop hidden" title="断开输出连接，后台取消需要服务端确认">⏹ 停止</button>
           </form>
           <p id="proj-recall-error" class="form-error" role="alert"></p>
           <div id="proj-error-actions" class="composer-error-actions hidden"></div>
@@ -942,6 +938,6 @@
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=26"></script>
+  <script src="/app.js?v=27"></script>
 </body>
 </html>

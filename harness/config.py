@@ -47,6 +47,22 @@ OPENAI_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+DSH_HEADLESS_PROFILE = 'headless'
+
+
+def normalize_dsh_profile(value: Any) -> str:
+    """DSH CLI cannot boot the Electron-owned ``desktop`` profile.
+
+    Old local configs defaulted to ``desktop``; treat that legacy value (and a
+    blank one) as the shipped non-interactive ``headless`` profile. Any other
+    explicitly named profile is preserved for advanced users.
+    """
+    profile = str(value or '').strip()
+    if not profile or profile.lower() == 'desktop':
+        return DSH_HEADLESS_PROFILE
+    return profile
+
+
 DEFAULT_CONFIG: dict[str, Any] = {
     'version': 1,
     'ollama': {
@@ -70,7 +86,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         'dsh': {
             'command': '',
-            'profile': 'desktop',
+            'profile': DSH_HEADLESS_PROFILE,
             'args': [],
             'timeout': 180,
             'pass_prompt_via_stdin': True,
@@ -153,7 +169,11 @@ class HarnessConfigStore:
                 'pass_prompt_via_stdin': bool(entry_in.get('pass_prompt_via_stdin', defaults['pass_prompt_via_stdin'])),
             }
             if 'profile' in defaults:
-                item['profile'] = str(entry_in.get('profile') if entry_in.get('profile') is not None else defaults['profile']).strip()
+                raw_profile = entry_in.get('profile') if entry_in.get('profile') is not None else defaults['profile']
+                if cli_key == 'dsh':
+                    item['profile'] = normalize_dsh_profile(raw_profile)
+                else:
+                    item['profile'] = str(raw_profile).strip()
             cli_out[cli_key] = item
 
         return {
@@ -289,7 +309,8 @@ class HarnessConfigStore:
                 if 'pass_prompt_via_stdin' in ep:
                     target['pass_prompt_via_stdin'] = bool(ep['pass_prompt_via_stdin'])
                 if 'profile' in target and 'profile' in ep:
-                    target['profile'] = str(ep['profile'] or '').strip()
+                    value = str(ep['profile'] or '').strip()
+                    target['profile'] = normalize_dsh_profile(value) if cli_key == 'dsh' else value
 
         _write_json_atomic(self.config_file, cur)
         return self.public_view(cur)

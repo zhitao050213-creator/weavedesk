@@ -8,6 +8,8 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import select
+import socket
 import sys
 import threading
 import urllib.parse
@@ -192,7 +194,7 @@ def make_handler(ws: AppWorkspace):
 
                 if path == '/api/harness/test':
                     provider = body.get('provider') or ''
-                    self._send_json(ws.test_harness_connection(provider))
+                    self._send_json(ws.test_harness_connection(provider, body))
                     return
 
                 if path == '/api/harness/install-cli':
@@ -239,36 +241,60 @@ def make_handler(ws: AppWorkspace):
             self.wfile.write(raw)
             self.wfile.flush()
 
+        def _watch_disconnect(self, cancel_event: threading.Event, finished: threading.Event) -> None:
+            # A provider may be silent for a long time between SSE writes.
+            while not finished.is_set():
+                try:
+                    readable, _, _ = select.select([self.connection], [], [], 0.1)
+                    if not readable:
+                        continue
+                    if self.connection.recv(1, socket.MSG_PEEK):
+                        # Leave any pending request bytes to the HTTP handler.
+                        finished.wait(0.1)
+                        continue
+                except OSError:
+                    pass
+                cancel_event.set()
+                return
+
         def _handle_chat_stream(self, body: dict) -> None:
             cancel_event = threading.Event()
+            finished = threading.Event()
             self.send_response(HTTPStatus.OK)
             self.send_header('Content-Type', 'text/event-stream; charset=utf-8')
             self.send_header('Cache-Control', 'no-cache')
             self.send_header('X-Accel-Buffering', 'no')
-            self.end_headers()
+            try:
+                self.end_headers()
+            except OSError:
+                cancel_event.set()
+                return
+            watcher = threading.Thread(target=self._watch_disconnect, args=(cancel_event, finished), daemon=True)
+            watcher.start()
+
+            def send_error_event(exc, code):
+                try:
+                    self._send_sse_event('error', {'error': str(exc), 'code': code})
+                except OSError:
+                    cancel_event.set()
+
             try:
                 for ev in ws.run_chat_turn_stream(body, cancel_event=cancel_event):
                     ev_type = str(ev.get('type') or 'message')
                     try:
                         self._send_sse_event(ev_type, ev)
-                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    except OSError:
                         cancel_event.set()
                         return
             except HarnessError as exc:
-                try:
-                    self._send_sse_event('error', {'error': str(exc), 'code': exc.code})
-                except OSError:
-                    pass
+                send_error_event(exc, exc.code)
             except (ValueError, KeyError) as exc:
-                try:
-                    self._send_sse_event('error', {'error': str(exc), 'code': 'bad_request'})
-                except OSError:
-                    pass
+                send_error_event(exc, 'bad_request')
             except Exception as exc:
-                try:
-                    self._send_sse_event('error', {'error': str(exc), 'code': 'internal_error'})
-                except OSError:
-                    pass
+                send_error_event(exc, 'internal_error')
+            finally:
+                finished.set()
+                watcher.join()
 
         def do_PATCH(self):
             parsed = urllib.parse.urlparse(self.path)

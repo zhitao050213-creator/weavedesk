@@ -31,6 +31,12 @@ python3 app/server.py
    - 在设置中选择 Ollama、OpenAI 兼容 API 或本地 CLI，并可一键为当前项目安装 Antigravity & Codex 记忆钩子（复用 `memory/setup_hooks.py`）。参考资料支持在原生弹窗中搜索项目文件或拖拽/点击上传导入，无须手输命令或路径。具体适配器说明见 [Harness 说明](../harness/README.md)。
    - 宽窗口可独立折叠两侧栏。桌面分屏时，侧栏从两侧覆盖展开，点击遮罩或按 Esc 可收起。
 
+## Alpha 0.2 工作台执行
+
+- 打开项目时优先使用项目保存的模型和有效推理强度。切换 Agent 或在错误提示中选择「一键改用」时，工作台从服务端 `agent_catalog` 读取默认值、检测值和可选列表。强度无有效默认值时使用列表第一项，无可选强度时隐藏控件。保存失败会恢复原选择。
+- 回车预览召回，点击「发送执行」才发起模型请求。工作台依次显示发送、等待响应和流式正文。收到推理事件时显示推理状态。请求期间可继续编辑输入，完成后只清空与本次提交相同的内容。
+- 「停止」断开当前 SSE 连接。只有服务端返回 `cancelled` 才显示已确认取消。连接中断或提前结束时，后台可能仍在执行，重发前请核对项目记录。失败时保留输入和已收到的部分正文。收到 `done` 后如果刷新失败，重新打开项目查看结果即可。
+
 ## 估算与回归
 
 历史对话、项目汇总和预览使用后端统一估算。汉字及所覆盖的中日韩标点和全角字符按每字符约 0.72 Token 计，其他字符按约 0.28 计。预览按入选的历史条目估算注入量，字符预算单独显示。真实执行返回实测用量时会持久化保存并在刷新后优先展示实测值。
@@ -42,3 +48,5 @@ python3 -B -X utf8 -m unittest discover -s tests
 python3 -B tests/test_memory.py
 node --check app/web/app.js
 ```
+
+本轮 Windows 验收运行了 `node --check app/web/app.js`、`python3 -B tests/test_memory.py` 和 `python3 -B -X utf8 -m unittest discover -s tests -p test_harness_v01.py -k test_sse`。两项 SSE 测试使用本地模拟服务，覆盖断开连接、迟到结果和实测用量保存。另用 Node.js 模拟 DOM 和分片响应，检查模型切换、中文分片、取消、提前断流、失败重试、会话隔离和刷新失败。浏览器交互与真实模型调用待验收。

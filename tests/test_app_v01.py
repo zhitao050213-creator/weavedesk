@@ -5,8 +5,8 @@ Uses temporary directories and fictional transcripts only.
 from __future__ import annotations
 
 import json
+import os
 import sys
-import tempfile
 import threading
 import unittest
 import urllib.error
@@ -25,6 +25,11 @@ import links  # noqa: E402
 import server  # noqa: E402
 import store  # noqa: E402
 
+if __package__:
+    from .test_memory import hook_temp_directory
+else:
+    from test_memory import hook_temp_directory
+
 
 def _http_json(url: str, method: str = 'GET', payload=None) -> tuple[int, dict]:
     data = json.dumps(payload, ensure_ascii=False).encode('utf-8') if payload is not None else None
@@ -36,7 +41,7 @@ def _http_json(url: str, method: str = 'GET', payload=None) -> tuple[int, dict]:
 
 class AppV01Test(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = hook_temp_directory()
         self.root = Path(self.tmp.name) / 'demo_proj'
         self.data_dir = self.root / '.local-memory'
         self.raw_dir = self.data_dir / 'raw'
@@ -488,6 +493,10 @@ class AppV01Test(unittest.TestCase):
             ctx.exception.close()
 
         # 4. One-click project memory hooks installer (dry_run then real write)
+        old_count = os.environ.get('GIT_CONFIG_COUNT')
+        if old_count is not None:
+            self.addCleanup(os.environ.__setitem__, 'GIT_CONFIG_COUNT', old_count)
+            os.environ['GIT_CONFIG_COUNT'] = '0'
         code, dry = _http_json(
             f'{self.base}/api/projects/weavedesk/install-hooks',
             method='POST',
