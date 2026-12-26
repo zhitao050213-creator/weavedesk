@@ -51,3 +51,8 @@ node --check app/web/app.js
 ```
 
 本轮 Windows 验收运行了 `node --check app/web/app.js`、`python3 -B tests/test_memory.py` 和 `python3 -B -X utf8 -m unittest discover -s tests -p test_harness_v01.py -k test_sse`。两项 SSE 测试使用本地模拟服务，覆盖断开连接、迟到结果和实测用量保存。另用 Node.js 模拟 DOM 和分片响应，检查模型切换、中文分片、取消、提前断流、失败重试、会话隔离和刷新失败。浏览器交互与真实模型调用待验收。
+## 本机模型自主回读
+
+选择本机 Ollama，在工作台勾选「自主回读」。模型先收到紧凑目录，再自行选择搜索、查看时间线、分页回读或结束。`/api/chat/run` 和 `/api/chat/stream` 可传入 `memory_readback: true`，结果累计各次模型调用的 Token，并记录回读次数。关闭记忆时跳过回读。
+
+Windows 模拟验收命令为 `python3 -B -X utf8 tests/test_memory_readback.py`。

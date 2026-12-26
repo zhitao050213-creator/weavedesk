@@ -217,6 +217,8 @@ dsh plugin --profile desktop add @deepseek-ai/dsh-hooks-codex@0.3.0-rc.5 @deepse
 
 ## 三层渐进式只读回查 CLI（按需深挖原件）
 
+工作台可选的自主回读复用同一套 `search_index`、`get_timeline`、`get_entry`。初始预算、调用次数和分页上限集中在 `src/config.py`。
+
 当自动注入的热记忆被截断（附带 `原件定位`）或需要追溯旧方案的来龙去脉时，可直接按“目录 → 时间线 → 单条原文”三步精准读取：
 
 ```bash

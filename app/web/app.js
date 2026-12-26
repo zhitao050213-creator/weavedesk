@@ -1640,6 +1640,7 @@ function renderChatStream(messages) {
         query: msg.prompt,
         session_id: state.activeSessionId,
         use_memory: $('proj-use-memory').checked,
+        memory_readback: $('proj-memory-readback').checked && $('proj-agent-select').value === 'Ollama',
       });
       if (messages !== state.debugMessages || $('btn-run-chat').disabled || state.focusTurnUid !== uid) return;
       renderRecallPanel(recall, { expandDetails: true });
@@ -3076,6 +3077,7 @@ function wireEvents() {
         query: q,
         session_id: sessionId,
         use_memory: useMemory,
+        memory_readback: $('proj-memory-readback').checked && $('proj-agent-select').value === 'Ollama',
       });
     } catch (err) {
       if (isCurrentSession()) {
@@ -3203,6 +3205,7 @@ function wireEvents() {
             model,
             reasoning_effort: effort,
             use_memory: useMemory,
+            memory_readback: $('proj-memory-readback').checked && $('proj-agent-select').value === 'Ollama',
             persist: true,
           }),
           signal: controller.signal,

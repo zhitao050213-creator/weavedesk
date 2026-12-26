@@ -184,7 +184,8 @@ def make_handler(ws: AppWorkspace):
                     query = body.get('query') or ''
                     session_id = body.get('session_id') or ''
                     use_memory = bool(body.get('use_memory', True))
-                    result = ws.explain_recall(project_id, query, current_session_id=session_id, use_memory=use_memory)
+                    result = ws.explain_recall(project_id, query, current_session_id=session_id, use_memory=use_memory,
+                                               memory_readback=body.get('memory_readback') is True)
                     self._send_json(result)
                     return
 

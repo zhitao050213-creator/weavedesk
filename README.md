@@ -37,6 +37,8 @@ Alpha 0.2 支持在工作台切换 Codex、DSH 和 Antigravity，按各端能力
 
 ## 分支约定
 
+工作台的可选「自主回读」支持本机 Ollama 按需搜索、查看时间线和回读脱敏原文。详见 [工作台说明](app/README.md)。
+
 - `main`：稳定主线，始终保持完整可运行的 WeaveDesk 结构。
 - `feat/memory`：记忆模块开发分支（V0.5 已完成 macOS 回归与双端真实 CLI 验证，已合入 `main`；后续记忆升级继续在此分支迭代）。
 - 界面（`feat/ui-*`）与多 Harness 调度（`feat/harness-*`）从 `main` 拉取独立开发分支，测试通过后合回 `main`。

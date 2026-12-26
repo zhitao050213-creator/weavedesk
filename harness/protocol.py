@@ -69,6 +69,8 @@ class RunRequest:
     max_tokens: int | None = None
     timeout: float | None = None
     native_session_id: str = ''
+    memory_reader: Any = None
+    thinking: bool | None = None
 
 
 @dataclass

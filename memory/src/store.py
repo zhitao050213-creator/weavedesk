@@ -1139,10 +1139,10 @@ class RecallTrace:
     specific_keys: list = field(default_factory=list)
 
 
-def explain_recall(q, raw_dir, current_session_id=''):
+def explain_recall(q, raw_dir, current_session_id='', *, max_chars=cfg.CONTEXT_LIMIT, dynamic=None):
     trace = RecallTrace()
     # A desktop project may contain only an index. Never sync against missing raw files.
-    _query_memory(q, raw_dir, current_session_id, False, cfg.CONTEXT_LIMIT, None, trace)
+    _query_memory(q, raw_dir, current_session_id, False, max_chars, dynamic, trace)
     return trace
 
 

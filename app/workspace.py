@@ -31,6 +31,7 @@ import config as cfg  # noqa: E402
 import decisions  # noqa: E402
 import links  # noqa: E402
 import paths  # noqa: E402
+import readback  # noqa: E402
 import store  # noqa: E402
 from harness import HarnessError, HarnessManager, OPENAI_PRESETS, RunRequest, estimate_tokens  # noqa: E402
 
@@ -1273,6 +1274,7 @@ class AppWorkspace:
         query: str,
         current_session_id: str = '',
         use_memory: bool = True,
+        *, memory_readback: bool = False,
     ) -> dict:
         """Adapt the engine's selected turns to the desktop preview contract."""
         state, project = self._find_project(project_id)
@@ -1319,7 +1321,13 @@ class AppWorkspace:
         if not raw_dir.is_dir() and not paths.db_path_for(raw_dir).is_file():
             return payload
 
-        trace = store.explain_recall(q_stripped, raw_dir, current_session_id)
+        trace = store.explain_recall(
+            q_stripped, raw_dir, current_session_id,
+            max_chars=cfg.READBACK_INITIAL_CHARS if memory_readback else cfg.CONTEXT_LIMIT,
+            dynamic=True if memory_readback else None,
+        )
+        if memory_readback:
+            payload['budget']['max_chars'] = cfg.READBACK_INITIAL_CHARS
         payload['extracted_terms'] = {
             'all_keys': trace.keys[:20],
             'specific_keys': trace.specific_keys[:16],
@@ -2266,6 +2274,20 @@ class AppWorkspace:
 
         return clean_sid, actual_turn_uid or f'{clean_sid}#{u_key}'
 
+    def _prepare_memory_reader(self, payload, agent, prompt, use_memory):
+        enabled = payload.get('memory_readback') is True and use_memory and not store.is_opt_out(prompt)
+        if enabled and agent != 'Ollama':
+            raise ValueError('自主回读目前支持本机 Ollama')
+        return enabled
+
+    def _attach_memory_reader(self, req, project, enabled):
+        if enabled:
+            req.memory_reader = readback.MemoryReader(
+                _raw_dir_for_project(project), [m['turn_uid'] for m in req.recalled_memories],
+            )
+            for item in req.recalled_memories:
+                item['tier'] += ' · turn_uid=' + item['turn_uid']
+
     def run_chat_turn(self, payload: dict) -> dict:
         project_id = (payload.get('project_id') or 'weavedesk').strip()
         _, project = self._find_project(project_id)
@@ -2281,7 +2303,9 @@ class AppWorkspace:
         use_memory = bool(payload.get('use_memory', True))
         persist = bool(payload.get('persist', True))
 
-        recall = self.explain_recall(project_id, prompt, current_session_id=session_id, use_memory=use_memory)
+        readback_enabled = self._prepare_memory_reader(payload, agent, prompt, use_memory)
+        recall = self.explain_recall(project_id, prompt, current_session_id=session_id,
+                                    use_memory=use_memory, memory_readback=readback_enabled)
         recalled_memories: list[dict] = []
         if use_memory:
             for item in recall.get('hot') or []:
@@ -2308,7 +2332,9 @@ class AppWorkspace:
             temperature=payload.get('temperature'),
             max_tokens=payload.get('max_tokens'),
             timeout=payload.get('timeout'),
+            thinking=payload.get('thinking') if isinstance(payload.get('thinking'), bool) else None,
         )
+        self._attach_memory_reader(req, project, readback_enabled)
         cli_scope = self._claim_cli_session(project, req, persist, use_memory)
         result = self.harness.run(req)
 
@@ -2428,7 +2454,9 @@ class AppWorkspace:
         use_memory = bool(payload.get('use_memory', True))
         persist = bool(payload.get('persist', True))
 
-        recall = self.explain_recall(project_id, prompt, current_session_id=session_id, use_memory=use_memory)
+        readback_enabled = self._prepare_memory_reader(payload, agent, prompt, use_memory)
+        recall = self.explain_recall(project_id, prompt, current_session_id=session_id,
+                                    use_memory=use_memory, memory_readback=readback_enabled)
         recalled_memories: list[dict] = []
         if use_memory:
             for item in recall.get('hot') or []:
@@ -2463,7 +2491,9 @@ class AppWorkspace:
             temperature=payload.get('temperature'),
             max_tokens=payload.get('max_tokens'),
             timeout=payload.get('timeout'),
+            thinking=payload.get('thinking') if isinstance(payload.get('thinking'), bool) else None,
         )
+        self._attach_memory_reader(req, project, readback_enabled)
 
         if cancel_event is not None and cancel_event.is_set():
             yield {'type': 'cancelled', 'partial': ''}
