@@ -1,4 +1,4 @@
-"""WeaveDesk V0.1 local web server (zero third-party dependencies).
+"""WeaveDesk local web server (zero third-party dependencies).
 
 Run from repository root:
     python3 app/server.py
@@ -17,10 +17,18 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
+def _bundle_root() -> Path:
+    if getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'):
+        return Path(sys._MEIPASS)
+    return Path(__file__).resolve().parent.parent
+
+
+APP_DIR = _bundle_root() / 'app'
 WEB_DIR = APP_DIR / 'web'
 if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
+if str(_bundle_root()) not in sys.path:
+    sys.path.insert(0, str(_bundle_root()))
 
 from workspace import AppWorkspace, HarnessError, REPO_ROOT  # noqa: E402
 
@@ -40,6 +48,16 @@ def _harness_error_status(exc: HarnessError) -> HTTPStatus:
 
 def make_handler(ws: AppWorkspace):
     class WeaveDeskHandler(BaseHTTPRequestHandler):
+        def parse_request(self):
+            if not super().parse_request():
+                return False
+            origin = self.headers.get('Origin')
+            host = self.headers.get('Host')
+            if origin and origin != f'http://{host}':
+                self._send_json({'error': '请从织台本机页面发起请求'}, HTTPStatus.FORBIDDEN)
+                return False
+            return True
+
         def log_message(self, fmt, *args):
             # Keep server stdout concise during interactive usage
             return
@@ -230,6 +248,14 @@ def make_handler(ws: AppWorkspace):
                     self._handle_chat_stream(body)
                     return
 
+                if path == '/api/chat/permission':
+                    res = ws.resolve_chat_permission(
+                        str(body.get('request_id') or ''),
+                        str(body.get('option_id') or ''),
+                    )
+                    self._send_json(res)
+                    return
+
                 if path == '/api/files/import':
                     self._send_json(ws.import_project_file(body), HTTPStatus.CREATED)
                     return
@@ -371,7 +397,7 @@ def create_server(
 
 
 def main():
-    parser = argparse.ArgumentParser(description='WeaveDesk V0.1 local app server')
+    parser = argparse.ArgumentParser(description='WeaveDesk local app server')
     parser.add_argument('--host', default='127.0.0.1', help='Bind address (default: 127.0.0.1)')
     parser.add_argument('--port', type=int, default=8787, help='Bind port (default: 8787)')
     parser.add_argument('--root', default=str(REPO_ROOT), help='Default project root')
@@ -380,8 +406,8 @@ def main():
 
     data_dir = Path(args.data_dir) if args.data_dir else None
     server = create_server(args.host, args.port, repo_root=Path(args.root), data_dir=data_dir)
-    url = f'http://{args.host}:{args.port}'
-    print(f'WeaveDesk V0.1 running at {url}', flush=True)
+    url = f'http://{args.host}:{server.server_port}'
+    print(f'WeaveDesk Alpha 0.2 running at {url}', flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

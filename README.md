@@ -2,6 +2,16 @@
 
 > 一款本地多智能体协作软件：支持切换与协同多个 Agent / Harness（如 Antigravity、Codex、DSH 等），底层内置可插拔的本地可审计记忆引擎（SQLite FTS5 + 动态热温冷分层 + 正式决定账本）。
 
+## Alpha 0.2 首次试用
+
+拿到 Windows 试用压缩包后，先完整解压，再打开文件夹中的 `WeaveDesk.exe`。请保留旁边的 `_internal` 目录。程序使用系统 WebView2，日常对话无需另装 Python。
+
+1. 在首页点「新手接入向导」，选择自己已有账号的引擎，完成登录和连接测试。模型调用使用自己的额度。首次体验可跳过跨端钩子。
+2. 从想法创建项目，例如「给周末读书会拟一份议程，代号青松」。确认草稿后，在项目里发送「把议程缩短到 30 分钟」，再追问「活动代号是什么」。
+3. 关闭程序后重新打开，检查项目和历史消息。想开始独立任务时点「＋ 新建对话」。项目记忆由「带记忆」单独控制。
+
+从 GitHub 下载的是源码。已装 Python 的用户可在解压后的仓库根目录运行 `python -B -X utf8 app/server.py --port 0`，打开终端显示的本机网址。桌面打包和数据位置见 [工作台说明](app/README.md)。
+
 ## 三栏核心架构
 
 ```text
@@ -11,7 +21,7 @@
 |                    |                                  |                        |
 | - 文献 / 实验数据  | - 顶部切换 Agent / Harness       | - 正式决定账本（置顶）  |
 | - 文档 / 图示      | - 项目对话按时间展开，向上翻阅历史 | - 热/温/冷记忆检视      |
-| - 勾选本次引用范围 | - 后台按子任务自动换新上下文省Token| - 大纲 / 修订预览 / PPT |
+| - 勾选本次引用范围 | - 原生会话续聊与手动新建对话       | - 召回依据和原文回读   |
 +--------------------+----------------------------------+------------------------+
                                       │
                   ┌───────────────────┴───────────────────┐
@@ -35,7 +45,7 @@ Alpha 0.2 支持在工作台切换 Codex、DSH 和 Antigravity，按各端能力
 
 工作台提供可选的「自主回读」实验。本机 Ollama 模型可以在紧凑记忆目录上自主搜索、查看时间线和回读脱敏原文。详见 [工作台说明](app/README.md)。
 
-从仓库根目录运行 `python3 app/server.py`，打开 [本地工作台](http://127.0.0.1:8787)。用 `python3 -B -X utf8 -m unittest discover -s tests` 验证工作台 API 和 Harness，用 `python3 -B tests/test_memory.py` 验证记忆引擎。
+从仓库根目录运行 `python app/desktop.py` 直接以系统原生窗口启动独立桌面软件，或运行 `python scripts/build_desktop.py` 打包为可双击运行的 `dist/WeaveDesk/WeaveDesk.exe`（macOS 为 `.app`）；也保留零依赖网页入口 `python3 app/server.py`（打开 [本地工作台](http://127.0.0.1:8787)）。用 `python3 -B -X utf8 -m unittest discover -s tests` 验证工作台 API、桌面启动器与 Harness，用 `python3 -B tests/test_memory.py` 验证记忆引擎。
 
 ## 分支约定
 

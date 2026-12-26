@@ -60,17 +60,27 @@ PERIOD_COHERENCE_BONUS = 0.05
 # w_time(age_hours) = (1 - alpha) + alpha * (0.5 ** (age_hours / half_life_hours))
 TIME_DECAY_ENABLED = True
 PRESENT_CUE_PATTERN = r'现在|目前|当前|最新|当下|如今|现行'
-PRESENT_TIME_BOOST = (0.78, 24.0)
+PRESENT_TIME_BOOST = (0.88, 12.0)
 TASK_TIME_WEIGHTS = {
-    '接续': (0.80, 18.0),
-    '开发': (0.70, 36.0),
-    '设计': (0.66, 42.0),
-    '通用': (0.66, 24.0),
-    '调试': (0.56, 48.0),
-    '概览': (0.50, 72.0),
+    '接续': (0.90, 6.0),
+    '开发': (0.82, 18.0),
+    '设计': (0.78, 24.0),
+    '通用': (0.82, 12.0),
+    '调试': (0.78, 24.0),
+    '概览': (0.60, 48.0),
     '核验': (0.10, 336.0),
     '追溯': (0.00, 720.0),
 }
+
+# Automatic minimal-weight recent catalog (V0 index for LLM autonomous readback)
+AUTO_RECENT_ENABLED = True
+AUTO_RECENT_COUNT = 5
+AUTO_RECENT_WINDOW_HOURS = 12.0
+AUTO_RECENT_MAX_VIEW = 0
+AUTO_RECENT_BUDGET_CHARS = 900
+AUTO_RECENT_ORIGIN = '近期目录'
+AUTO_RECENT_SKIP_TASKS = ('追溯', '核验')
+AUTO_RECENT_PRIORITY = 0.05
 
 # Context and compact previews
 CONTEXT_LIMIT = 4500
@@ -118,9 +128,9 @@ TASK_VIEWS = {
     '接续': (3, 1), '通用': (2, 1),
 }
 BUDGET_PRESETS = {
-    'compact': 800,
-    'standard': 2500,
-    'detailed': 4500,
+    'compact': 1600,
+    'standard': 4500,
+    'detailed': 8000,
 }
 BUDGET_PRESET_LABELS = {
     'compact': '省流',

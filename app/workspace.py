@@ -20,10 +20,19 @@ import uuid
 from contextlib import closing, redirect_stdout
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
-MEMORY_SRC = REPO_ROOT / 'memory' / 'src'
-if str(REPO_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPO_ROOT))
+BUNDLE_ROOT = (
+    Path(sys._MEIPASS)
+    if (getattr(sys, 'frozen', False) and hasattr(sys, '_MEIPASS'))
+    else Path(__file__).resolve().parent.parent
+)
+REPO_ROOT = (
+    Path(sys.executable).resolve().parent
+    if getattr(sys, 'frozen', False)
+    else Path(__file__).resolve().parent.parent
+)
+MEMORY_SRC = BUNDLE_ROOT / 'memory' / 'src'
+if str(BUNDLE_ROOT) not in sys.path:
+    sys.path.insert(0, str(BUNDLE_ROOT))
 if str(MEMORY_SRC) not in sys.path:
     sys.path.insert(0, str(MEMORY_SRC))
 
@@ -230,14 +239,137 @@ def _dedupe_keep_order(items: list[str]) -> list[str]:
 
 DEFAULT_AGENT_MODELS = {
     # Values are the CLI-accepted ids / families verified against the installed CLIs.
-    # Antigravity: model families; --effort resolves to "<family>-<effort>" variants.
-    'Antigravity': ['claude-sonnet-5-5', 'claude-opus-5-5', 'gemini-4-neon', 'gemini-4-carbon', 'gemini-helium', 'gemini-4-hydrogen'],
+    # Antigravity: model families & fixed-budget ids; --effort resolves to "<family>-<effort>" variants.
+    'Antigravity': [
+        'gemini-4-neon',
+        'gemini-4-carbon',
+        'gemini-helium',
+        'gemini-4-hydrogen',
+        'gemini-pro-orchestrator-neon',
+        'gemini-pro-orchestrator',
+        'claude-opus-5-5',
+        'claude-sonnet-5-5',
+    ],
     # Codex: visible (visibility=list) slugs from `codex debug models`.
     'Codex': ['gpt-6.2-sol', 'gpt-6.3-astra', 'gpt-6.2-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-sol', 'gpt-6-astra', 'gpt-6-luna', 'gpt-5.6-luna'],
     # DSH: headless default is deepseek-flash; also includes verified legacy ids.
     'DSH': ['deepseek-flash', 'deepseek-v4-pro', 'deepseek-chat', 'deepseek-reasoner'],
+    'Claude-Code': ['sonnet', 'opus', 'haiku', 'claude-sonnet-4-5', 'claude-opus-4-1'],
+    'Gemini-CLI': ['gemini-2.5-pro', 'gemini-2.5-flash'],
+    'OpenCode': ['default', 'deepseek/deepseek-chat', 'openai/gpt-4o', 'anthropic/claude-sonnet-4'],
+    'Aider': ['default', 'deepseek/deepseek-chat', 'openai/gpt-4o', 'anthropic/claude-sonnet-4'],
+    'Custom-CLI': ['default'],
     'Ollama': [cfg.OLLAMA_MODEL],
     'OpenAI-API': ['deepseek-chat', 'deepseek-reasoner', 'gpt-4o-mini', 'gemini-2.5-flash'],
+}
+
+# Single source of truth for onboarding wizard install/login automation across all mainstream Harnesses.
+CLI_ONBOARDING_SPECS: dict[str, dict] = {
+    'antigravity': {
+        'agent_id': 'Antigravity',
+        'label': 'Antigravity',
+        'tagline': 'Google Antigravity · 支持 ACP 双向对话与智能审核',
+        'candidates': ('agy', 'agy.exe', 'agy.cmd', 'antigravity', 'antigravity.exe', 'antigravity.cmd'),
+        'install_method': 'script',
+        'login_args': [],
+        'install_hint': '支持一键自动下载官方脚本安装，装完弹终端登录一次即可。',
+        'login_hint': '弹出终端运行 agy，按屏幕提示完成一次 Google 账号登录。',
+    },
+    'dsh': {
+        'agent_id': 'DSH',
+        'label': 'DeepSeek Harness (DSH)',
+        'tagline': 'DeepSeek 官方本地 Agent Harness · 自动走 headless 通道',
+        'candidates': ('dsh', 'dsh.exe', 'dsh.cmd'),
+        'install_method': 'manual',
+        'login_args': [],
+        'install_hint': '如果你已安装 DeepSeek Harness 桌面端或 CLI，织台会自动识别 dsh；也可手动指定 dsh.exe 路径。',
+        'login_hint': '弹出终端运行 dsh，按提示登录 DeepSeek 账号或配置 DEEPSEEK_API_KEY。',
+    },
+    'codex': {
+        'agent_id': 'Codex',
+        'label': 'Codex',
+        'tagline': 'OpenAI 官方 Codex CLI · 支持会话续聊与推理档位',
+        'candidates': ('codex', 'codex.exe', 'codex.cmd'),
+        'install_method': 'npm',
+        'npm_package': '@openai/codex',
+        'login_args': ['login'],
+        'install_hint': '通过 npm 一键安装 @openai/codex，随后登录 ChatGPT / OpenAI 账号。',
+        'login_hint': '弹出终端运行 codex login，浏览器确认一次授权即可直连。',
+    },
+    'claude': {
+        'agent_id': 'Claude-Code',
+        'label': 'Claude Code',
+        'tagline': 'Anthropic 官方 Claude Code CLI · 支持多轮 --resume 续聊',
+        'candidates': ('claude', 'claude.exe', 'claude.cmd'),
+        'install_method': 'npm',
+        'npm_package': '@anthropic-ai/claude-code',
+        'login_args': [],
+        'install_hint': '通过 npm 一键安装 @anthropic-ai/claude-code，随后在终端登录 Claude 账号或设置 ANTHROPIC_API_KEY。',
+        'login_hint': '弹出终端运行 claude 完成首次账号授权后即可在织台直连。',
+    },
+    'gemini': {
+        'agent_id': 'Gemini-CLI',
+        'label': 'Gemini CLI',
+        'tagline': 'Google 开源 Gemini CLI · 支持 Google 账号或 Gemini API Key',
+        'candidates': ('gemini', 'gemini.exe', 'gemini.cmd'),
+        'install_method': 'npm',
+        'npm_package': '@google/gemini-cli',
+        'login_args': [],
+        'install_hint': '通过 npm 一键安装 @google/gemini-cli，随后在终端登录 Google 账号。',
+        'login_hint': '弹出终端运行 gemini 完成一次授权后即可在织台直连。',
+    },
+    'opencode': {
+        'agent_id': 'OpenCode',
+        'label': 'OpenCode',
+        'tagline': '热门开源多模型终端 Agent · 兼容多家模型提供商',
+        'candidates': ('opencode', 'opencode.exe', 'opencode.cmd'),
+        'install_method': 'npm',
+        'npm_package': 'opencode-ai',
+        'login_args': [],
+        'install_hint': '通过 npm 一键安装 opencode-ai，安装后可直接在终端配置提供商。',
+        'login_hint': '弹出终端运行 opencode 完成模型/凭据初始化。',
+    },
+    'aider': {
+        'agent_id': 'Aider',
+        'label': 'Aider',
+        'tagline': '经典开源 AI 结对编程 CLI · 支持 DeepSeek/OpenAI/Claude Key',
+        'candidates': ('aider', 'aider.exe'),
+        'install_method': 'pip',
+        'pip_package': 'aider-chat',
+        'login_args': ['--help'],
+        'install_hint': '通过当前 Python 环境一键 pip install aider-chat 安装，配合环境变量 API Key 使用。',
+        'login_hint': 'Aider 通过环境变量（如 DEEPSEEK_API_KEY / OPENAI_API_KEY）认证，无需单独网页登录。',
+    },
+    'custom': {
+        'agent_id': 'Custom-CLI',
+        'label': '其他任意 CLI Harness',
+        'tagline': 'Qwen Code / Goose / Cline CLI 或任意支持命令行的本地 Agent',
+        'candidates': (),
+        'install_method': 'manual',
+        'login_args': [],
+        'install_hint': '填入任意本地 Agent 命令路径与参数模板（支持 {prompt} / {model} / {workspace}），即可接入织台记忆。',
+        'login_hint': '请按该工具自身文档在终端完成一次登录后，回到织台点击测通。',
+    },
+}
+DEFAULT_ANTIGRAVITY_MODEL_EFFORTS = {
+    'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+    'gemini-4-carbon': ['low', 'medium', 'high'],
+    'gemini-helium': ['low', 'medium', 'high', 'xhigh'],
+    'gemini-4-hydrogen': ['low', 'medium', 'high', 'xhigh'],
+    'gemini-pro-orchestrator-neon': [],
+    'gemini-pro-orchestrator': [],
+    'claude-opus-5-5': ['low', 'medium', 'high'],
+    'claude-sonnet-5-5': ['low', 'medium', 'high'],
+}
+DEFAULT_ANTIGRAVITY_MODEL_LABELS = {
+    'gemini-4-neon': 'Gemini Neon',
+    'gemini-4-carbon': 'Gemini Carbon',
+    'gemini-helium': 'Gemini Helium',
+    'gemini-4-hydrogen': 'Gemini Hydrogen',
+    'gemini-pro-orchestrator-neon': 'Orchestrator (Neon)',
+    'gemini-pro-orchestrator': 'Orchestrator (Carbon)',
+    'claude-opus-5-5': 'Claude Opus 5.5',
+    'claude-sonnet-5-5': 'Claude Sonnet 5.5',
 }
 VALID_EFFORTS = ('off', 'low', 'medium', 'high', 'xhigh', 'max')
 EFFORT_LABELS = {'off': '关', 'low': '低', 'medium': '中', 'high': '高', 'xhigh': '超高', 'max': '最大'}
@@ -352,10 +484,10 @@ class AppWorkspace:
             'template': '软件开发',
             'status': 'active',
             'active_agent': 'Antigravity',
-            'active_model': 'Gemini 3 Pro (High)',
+            'active_model': DEFAULT_AGENT_MODELS['Antigravity'][0],
             'reasoning_effort': 'high',
-            'blocker': 'Slice 1 首页与项目页联调中；DSH 自动归档与手动批量导入的会话范围边界待对齐',
-            'next_todo': '验收首页状态卡/记忆决策分离搜索、项目卡点条与热温冷降级理由，随后接入 Harness 实时对话',
+            'blocker': '',
+            'next_todo': '',
             'resources': _default_resources_for(self.repo_root),
             'created_at': dt.datetime.now().isoformat(timespec='seconds'),
         }
@@ -618,7 +750,43 @@ class AppWorkspace:
         normal = sorted([x for x in out if x['status'] not in ('conflict', 'stale')], key=lambda x: x.get('updated_at') or '', reverse=True)
         return (urgent + normal)[:12]
 
-    def _collect_project_card(self, project: dict) -> tuple[dict, list[dict], list[dict], list[dict], list[dict]]:
+    def _subproject_window_tags(self, state: dict, main_project: dict) -> set[str]:
+        """Return window_tags owned by direct sub-projects sharing the same data_dir."""
+        main_id = main_project.get('id') or ''
+        if not main_id or main_project.get('parent_id'):
+            return set()
+        main_dd = str(Path(main_project['data_dir']).resolve()).lower()
+        tags: set[str] = set()
+        for p in state.get('projects') or []:
+            if p.get('parent_id') != main_id:
+                continue
+            wt = (p.get('window_tag') or '').strip()
+            if not wt:
+                continue
+            sub_dd = str(Path(p.get('data_dir') or main_project['data_dir']).resolve()).lower()
+            if sub_dd == main_dd:
+                tags.add(wt)
+        return tags
+
+    def _project_window_scope(self, state: dict, project: dict) -> tuple[str, tuple[str, ...]]:
+        """Return SQL WHERE fragment & params isolating a project's own conversation stream (Plan A)."""
+        if project.get('parent_id'):
+            wt = (project.get('window_tag') or '').strip()
+            if wt:
+                return 'window_tag = ?', (wt,)
+            return '', ()
+        sub_tags = sorted(self._subproject_window_tags(state, project))
+        if sub_tags:
+            placeholders = ','.join('?' for _ in sub_tags)
+            return f'window_tag NOT IN ({placeholders})', tuple(sub_tags)
+        return '', ()
+
+    def _collect_project_card(
+        self,
+        project: dict,
+        *,
+        sub_window_tags: set[str] | None = None,
+    ) -> tuple[dict, list[dict], list[dict], list[dict], list[dict]]:
         raw_dir, conn = self._open_memory(project)
         decs = self._project_decisions(project)
         deliverables = self._project_deliverables(project, conn, decs)
@@ -707,7 +875,7 @@ class AppWorkspace:
                         'est_tokens': t_tok,
                         'token_exact': tok_exact,
                     }
-                    if len(recent_turns) < 30:
+                    if len(recent_turns) < 30 and (not sub_window_tags or item['window_tag'] not in sub_window_tags):
                         recent_turns.append(item)
 
                     # Compute Recent Hot Memory score for Home right-column Memory Bank
@@ -962,6 +1130,11 @@ class AppWorkspace:
         ag_cli = cli_st['Antigravity']
         cx_cli = cli_st['Codex']
         dsh_cli = cli_st['DSH']
+        claude_cli = cli_st['Claude-Code']
+        gemini_cli = cli_st['Gemini-CLI']
+        opencode_cli = cli_st['OpenCode']
+        aider_cli = cli_st['Aider']
+        custom_cli = cli_st['Custom-CLI']
 
         oa_pub = h_pub['openai_compat']
         preset_models = list(OPENAI_PRESETS.get(oa_pub['preset'], OPENAI_PRESETS['custom'])['models'])
@@ -972,10 +1145,80 @@ class AppWorkspace:
             + DEFAULT_AGENT_MODELS['OpenAI-API']
         )
 
-        ag_models = _dedupe_keep_order(list(custom.get('Antigravity') or []) + DEFAULT_AGENT_MODELS['Antigravity'])
-        cx_models = _dedupe_keep_order(
-            ([codex_model] if codex_model else []) + list(custom.get('Codex') or []) + DEFAULT_AGENT_MODELS['Codex']
+        ag_details: dict = {}
+        cx_details: dict = {}
+        with self._catalog_lock:
+            ag_details = dict(getattr(self, '_ag_live_details', None) or {})
+            cx_details = dict(getattr(self, '_cx_live_details', None) or {})
+            need_cli_probe = not getattr(self, '_cli_models_probing', False) and (
+                (ag_cli.get('ok') and ag_cli.get('resolved_path') and not ag_details)
+                or (cx_cli.get('ok') and cx_cli.get('resolved_path') and not cx_details)
+            )
+            if need_cli_probe:
+                self._cli_models_probing = True
+
+        if need_cli_probe:
+            ag_path = str(ag_cli.get('resolved_path') or '')
+            cx_path = str(cx_cli.get('resolved_path') or '')
+
+            def _bg_probe_cli_models() -> None:
+                from harness.adapters.cli import (
+                    antigravity_catalog_details,
+                    codex_catalog_details,
+                    discover_antigravity_models,
+                    discover_codex_models,
+                )
+
+                new_ag = None
+                new_cx = None
+                if ag_path:
+                    try:
+                        new_ag = antigravity_catalog_details(discover_antigravity_models(ag_path, timeout=12.0))
+                    except Exception:
+                        new_ag = None
+                if cx_path:
+                    try:
+                        new_cx = codex_catalog_details(discover_codex_models(cx_path, timeout=12.0))
+                    except Exception:
+                        new_cx = None
+                with self._catalog_lock:
+                    if new_ag:
+                        self._ag_live_details = new_ag
+                    if new_cx:
+                        self._cx_live_details = new_cx
+                    if new_ag or new_cx:
+                        self._catalog_cache = None
+                    self._cli_models_probing = False
+
+            threading.Thread(target=_bg_probe_cli_models, daemon=True).start()
+
+        ag_models = _dedupe_keep_order(
+            list(ag_details.get('models') or [])
+            + list(custom.get('Antigravity') or [])
+            + DEFAULT_AGENT_MODELS['Antigravity']
         )
+        ag_efforts = list(ag_details.get('efforts') or ['low', 'medium', 'high', 'xhigh'])
+        ag_model_efforts = {**DEFAULT_ANTIGRAVITY_MODEL_EFFORTS, **dict(ag_details.get('model_efforts') or {})}
+        ag_model_labels = {**DEFAULT_ANTIGRAVITY_MODEL_LABELS, **dict(ag_details.get('model_labels') or {})}
+        ag_default_efforts = {
+            **{
+                k: ('high' if 'high' in v else (v[0] if v else ''))
+                for k, v in DEFAULT_ANTIGRAVITY_MODEL_EFFORTS.items()
+            },
+            **dict(ag_details.get('default_efforts') or {}),
+        }
+
+        cx_models = _dedupe_keep_order(
+            ([codex_model] if codex_model else [])
+            + list(cx_details.get('models') or [])
+            + list(custom.get('Codex') or [])
+            + DEFAULT_AGENT_MODELS['Codex']
+        )
+        cx_efforts = list(cx_details.get('efforts') or ['low', 'medium', 'high'])
+        cx_model_efforts = dict(cx_details.get('model_efforts') or {})
+        cx_model_labels = dict(cx_details.get('model_labels') or {})
+        cx_default_efforts = dict(cx_details.get('default_efforts') or {})
+
         dsh_models = _dedupe_keep_order(list(custom.get('DSH') or []) + DEFAULT_AGENT_MODELS['DSH'])
         ol_models = _dedupe_keep_order(
             ollama_models + [ol_default] + list(custom.get('Ollama') or []) + DEFAULT_AGENT_MODELS['Ollama']
@@ -985,6 +1228,38 @@ class AppWorkspace:
         cx_hook = (self.repo_root / '.codex' / 'hooks.json').is_file()
         dsh_has_dir = bool(dsh_dir and dsh_dir.is_dir())
 
+        def _cli_extra(cli_key: str, st_obj: dict) -> dict:
+            spec = CLI_ONBOARDING_SPECS[cli_key]
+            rpath = str(st_obj.get('resolved_path') or '')
+            return {
+                'category': 'cli',
+                'cli_key': cli_key,
+                'installed': bool(rpath),
+                'resolved_path': rpath,
+                'tagline': spec['tagline'],
+                'can_install': spec['install_method'] in ('script', 'npm', 'pip'),
+                'can_login': cli_key not in ('aider', 'custom'),
+                'install_hint': spec['install_hint'],
+                'login_hint': spec['login_hint'],
+            }
+
+        def _extra_cli_entry(agent_id: str, cli_key: str, st_obj: dict) -> dict:
+            spec = CLI_ONBOARDING_SPECS[cli_key]
+            models = _dedupe_keep_order(list(custom.get(agent_id) or []) + DEFAULT_AGENT_MODELS[agent_id])
+            return {
+                'id': agent_id,
+                'name': spec['label'],
+                'ready': bool(st_obj['ok']),
+                'can_execute': bool(st_obj['ok']),
+                'detail': str(st_obj.get('detail') or ''),
+                'detected_model': models[0],
+                'detected_effort': '',
+                'supports_effort': False,
+                'efforts': [],
+                'models': models,
+                **_cli_extra(cli_key, st_obj),
+            }
+
         result = [
             {
                 'id': 'Antigravity',
@@ -992,15 +1267,36 @@ class AppWorkspace:
                 'ready': ag_hook or bool(ag_cli['ok']),
                 'can_execute': bool(ag_cli['ok']),
                 'detail': (
-                    '已配置钩子 · CLI 可直接执行'
+                    '已配置钩子 · ACP/CLI 可直接执行'
                     if (ag_hook and ag_cli['ok'])
-                    else ('CLI 可直接执行' if ag_cli['ok'] else ('已配置 .agents/hooks.json（可在设置指定 CLI 路径）' if ag_hook else '未检测到项目钩子或 CLI'))
+                    else ('ACP/CLI 可直接执行' if ag_cli['ok'] else (str(ag_cli.get('detail') or '') or ('已配置 .agents/hooks.json（可在设置指定 CLI 路径）' if ag_hook else '未检测到项目钩子或 CLI')))
                 ),
                 'detected_model': ag_models[0],
+                'detected_effort': ag_default_efforts.get(ag_models[0], 'high'),
+                'supports_effort': True,
+                'efforts': ag_efforts,
+                'model_efforts': ag_model_efforts,
+                'model_labels': ag_model_labels,
+                'default_efforts': ag_default_efforts,
+                'models': ag_models,
+                **_cli_extra('antigravity', ag_cli),
+            },
+            {
+                'id': 'DSH',
+                'name': 'DeepSeek Harness (DSH)',
+                'ready': dsh_has_dir or bool(dsh_cli['ok']),
+                'can_execute': bool(dsh_cli['ok']),
+                'detail': (
+                    f'已发现会话目录 ({dsh_dir.name}) · CLI 可直接执行'
+                    if (dsh_has_dir and dsh_cli['ok'])
+                    else ('CLI 可直接执行' if dsh_cli['ok'] else (str(dsh_cli.get('detail') or '') or (f'已发现会话目录 ({dsh_dir.name})' if dsh_has_dir else '未检测到 ~/.dsh/sessions 或 CLI')))
+                ),
+                'detected_model': dsh_models[0],
                 'detected_effort': 'high',
                 'supports_effort': True,
-                'efforts': ['low', 'medium', 'high'],
-                'models': ag_models,
+                'efforts': ['off', 'low', 'high', 'max'],
+                'models': dsh_models,
+                **_cli_extra('dsh', dsh_cli),
             },
             {
                 'id': 'Codex',
@@ -1010,33 +1306,35 @@ class AppWorkspace:
                 'detail': (
                     '已配置钩子 · CLI 可直接执行'
                     if (cx_hook and cx_cli['ok'])
-                    else ('CLI 可直接执行' if cx_cli['ok'] else ('已配置 .codex/hooks.json（可在设置指定 CLI 路径）' if cx_hook else '未检测到项目钩子或 CLI'))
+                    else ('CLI 可直接执行' if cx_cli['ok'] else (str(cx_cli.get('detail') or '') or ('已配置 .codex/hooks.json（可在设置指定 CLI 路径）' if cx_hook else '未检测到项目钩子或 CLI')))
                 ),
                 'detected_model': codex_model or cx_models[0],
-                'detected_effort': codex_effort if codex_effort in VALID_EFFORTS else 'medium',
+                'detected_effort': codex_effort if codex_effort in VALID_EFFORTS else cx_default_efforts.get(cx_models[0], 'medium'),
                 'supports_effort': True,
-                'efforts': ['low', 'medium', 'high'],
+                'efforts': cx_efforts,
+                'model_efforts': cx_model_efforts,
+                'model_labels': cx_model_labels,
+                'default_efforts': cx_default_efforts,
                 'models': cx_models,
+                **_cli_extra('codex', cx_cli),
             },
-            {
-                'id': 'DSH',
-                'name': 'DSH',
-                'ready': dsh_has_dir or bool(dsh_cli['ok']),
-                'can_execute': bool(dsh_cli['ok']),
-                'detail': (
-                    f'已发现会话目录 ({dsh_dir.name}) · CLI 可直接执行'
-                    if (dsh_has_dir and dsh_cli['ok'])
-                    else ('CLI 可直接执行' if dsh_cli['ok'] else (f'已发现会话目录 ({dsh_dir.name})' if dsh_has_dir else '未检测到 ~/.dsh/sessions 或 CLI'))
-                ),
-                'detected_model': dsh_models[0],
-                'detected_effort': 'high',
-                'supports_effort': True,
-                'efforts': ['off', 'low', 'high', 'max'],
-                'models': dsh_models,
-            },
+            _extra_cli_entry('Claude-Code', 'claude', claude_cli),
+            _extra_cli_entry('Gemini-CLI', 'gemini', gemini_cli),
+            _extra_cli_entry('OpenCode', 'opencode', opencode_cli),
+            _extra_cli_entry('Aider', 'aider', aider_cli),
+            _extra_cli_entry('Custom-CLI', 'custom', custom_cli),
             {
                 'id': 'Ollama',
                 'name': 'Ollama 本地',
+                'category': 'local',
+                'cli_key': '',
+                'installed': bool(ollama_online),
+                'resolved_path': ol_base if ollama_online else '',
+                'tagline': '零费用离线本地模型 · 自动扫描本机已拉取模型',
+                'can_install': False,
+                'can_login': False,
+                'install_hint': '下载安装 Ollama 后运行 `ollama pull qwen2.5:7b` 即可零费用离线对话。',
+                'login_hint': '本机服务无需账号登录，启动 Ollama 后点测通即可。',
                 'ready': ollama_online,
                 'can_execute': bool(ollama_online),
                 'detail': f'本机在线 · 可直接对话（{len(ollama_models)} 个模型）' if ollama_online else '未启动（可在设置修改地址并测试）',
@@ -1048,13 +1346,22 @@ class AppWorkspace:
             },
             {
                 'id': 'OpenAI-API',
-                'name': 'OpenAI 兼容 API',
+                'name': '云端兼容 API',
+                'category': 'api',
+                'cli_key': '',
+                'installed': bool(oa_pub['has_api_key']),
+                'resolved_path': oa_pub['base_url'],
+                'tagline': '零安装填 Key 即用 · 内置 DeepSeek / Kimi / 智谱 / 百炼 / OpenAI / OpenRouter 等 9 套预设',
+                'can_install': False,
+                'can_login': False,
+                'install_hint': '无需装任何命令行工具，选一家服务商粘入 API Key 即可开聊。',
+                'login_hint': '密钥仅保存在本机被 Git 忽略的 .local-memory/harness_config.json。',
                 'ready': bool(oa_pub['has_api_key']),
                 'can_execute': bool(oa_pub['has_api_key']),
                 'detail': (
                     f"已配置 Key ({oa_pub['api_key_preview']}) · 可直接对话"
                     if oa_pub['has_api_key']
-                    else '未配置 API Key（点击设置填写后可直接对话）'
+                    else '未配置 API Key（粘入 Key 后可直接对话）'
                 ),
                 'detected_model': oa_models[0],
                 'detected_effort': '',
@@ -1139,7 +1446,11 @@ class AppWorkspace:
 
         for proj in state['projects']:
             is_sub = bool(proj.get('parent_id'))
-            card, recent_turns, hot_cands, decs, daily_rows = self._collect_project_card(proj)
+            sub_tags = set() if is_sub else self._subproject_window_tags(state, proj)
+            card, recent_turns, hot_cands, decs, daily_rows = self._collect_project_card(
+                proj,
+                sub_window_tags=sub_tags,
+            )
             all_cards_flat.append(card)
             if is_sub:
                 sub_cards_by_parent[proj['parent_id']].append(card)
@@ -1590,7 +1901,11 @@ class AppWorkspace:
             context.append(title)
             context.extend(text for pair in parts for text in pair)
             label = '热' if hot else '温'
-            reason = '同窗或最近对话续接' if uid == trace.recent_uid else origin
+            reason = (
+                '同窗或最近对话续接'
+                if uid == trace.recent_uid
+                else ('自动近因目录（最小权重，供模型按需回读）' if origin == cfg.AUTO_RECENT_ORIGIN else origin)
+            )
             if matched:
                 reason += f' · 命中词：{"、".join(matched[:6])}'
             meta = trace.entry_meta.get(uid) if isinstance(trace.entry_meta, dict) else None
@@ -1601,7 +1916,7 @@ class AppWorkspace:
                 can_shrink = bool(meta.get('can_shrink', False))
                 raw_badges = list(meta.get('evidence_badges') or [])
             else:
-                view_level = 3 if hot else 2
+                view_level = 0 if origin == cfg.AUTO_RECENT_ORIGIN else (3 if hot else 2)
                 view_label = cfg.VIEW_LEVEL_LABELS.get(view_level, f'V{view_level}')
                 can_expand = False
                 can_shrink = False
@@ -1627,7 +1942,7 @@ class AppWorkspace:
                 friendly_view = re.sub(r'\bV([0-3])\b', lambda m: cfg.VIEW_LEVEL_LABELS.get(int(m.group(1)), m.group(0)), str(view))
                 reason += f' · {friendly_view}'
             item = {
-                'slot_label': f'{label}记忆{ordinal}',
+                'slot_label': (f'近期目录{index + 1}' if origin == cfg.AUTO_RECENT_ORIGIN else f'{label}记忆{ordinal}'),
                 'tier': tier,
                 'rank': rank,
                 'priority': (
@@ -1764,7 +2079,7 @@ class AppWorkspace:
         active_sid = (session_id or '').strip()
         project_total_tokens = 0
         focus_turn_uid = (turn_uid or '').strip()
-        wt_filter = (project.get('window_tag') or '').strip() if project.get('parent_id') else ''
+        wt_clause, wt_params = self._project_window_scope(state, project)
 
         if conn is not None:
             try:
@@ -1773,35 +2088,23 @@ class AppWorkspace:
                     if row:
                         active_sid = row['session_id']
 
-                if wt_filter:
-                    sess_rows = conn.execute(
-                        """
-                        SELECT session_id, source, window_tag,
-                               COUNT(*) AS turn_count,
-                               MAX(created_at) AS last_at,
-                               MAX(ts) AS last_ts
-                        FROM turns
-                        WHERE category = 'normal' AND session_id != 'ui-user-decisions' AND window_tag = ?
-                        GROUP BY session_id
-                        ORDER BY last_ts DESC
-                        LIMIT 24
-                        """,
-                        (wt_filter,),
-                    ).fetchall()
-                else:
-                    sess_rows = conn.execute(
-                        """
-                        SELECT session_id, source, window_tag,
-                               COUNT(*) AS turn_count,
-                               MAX(created_at) AS last_at,
-                               MAX(ts) AS last_ts
-                        FROM turns
-                        WHERE category = 'normal' AND session_id != 'ui-user-decisions'
-                        GROUP BY session_id
-                        ORDER BY last_ts DESC
-                        LIMIT 24
-                        """
-                    ).fetchall()
+                sess_where = "category = 'normal' AND session_id != 'ui-user-decisions'"
+                if wt_clause:
+                    sess_where += f' AND {wt_clause}'
+                sess_rows = conn.execute(
+                    f"""
+                    SELECT session_id, source, window_tag,
+                           COUNT(*) AS turn_count,
+                           MAX(created_at) AS last_at,
+                           MAX(ts) AS last_ts
+                    FROM turns
+                    WHERE {sess_where}
+                    GROUP BY session_id
+                    ORDER BY last_ts DESC
+                    LIMIT 24
+                    """,
+                    wt_params,
+                ).fetchall()
 
                 for sr in sess_rows:
                     first_p = conn.execute(
@@ -1828,9 +2131,9 @@ class AppWorkspace:
                     if project_history:
                         scope = "session_id != 'ui-user-decisions'"
                         params = ()
-                        if wt_filter:
-                            scope += ' AND window_tag = ?'
-                            params = (wt_filter,)
+                        if wt_clause:
+                            scope += f' AND {wt_clause}'
+                            params = wt_params
                         order = 'ts, session_id, turn_seq'
                     else:
                         scope = 'session_id = ?'
@@ -1884,13 +2187,17 @@ class AppWorkspace:
                     db_mtime = db_file.stat().st_mtime_ns
                 except OSError:
                     db_mtime = 0
-                tok_cache_key = str(db_file)
+                tok_cache_key = f'{db_file}|{wt_clause}|{",".join(wt_params)}'
                 cached_tok = self._project_tokens_cache.get(tok_cache_key)
                 if cached_tok and cached_tok[0] == db_mtime and cached_tok[1] == len(measured_map):
                     project_total_tokens = cached_tok[2]
                 else:
+                    tok_where = "category = 'normal' AND session_id != 'ui-user-decisions'"
+                    if wt_clause:
+                        tok_where += f' AND {wt_clause}'
                     project_rows = conn.execute(
-                        "SELECT turn_uid, prompt_clean, answer_clean FROM turns WHERE category = 'normal'"
+                        f'SELECT turn_uid, prompt_clean, answer_clean FROM turns WHERE {tok_where}',
+                        wt_params,
                     )
                     project_total_tokens = 0
                     for row in project_rows:
@@ -2020,6 +2327,23 @@ class AppWorkspace:
             'deliverables': deliverables,
         }
 
+    def _new_workspace(self, name: str) -> Path:
+        root = self.data_dir / 'workspaces' / f'{_slugify(name)[:40]}-{uuid.uuid4().hex[:10]}'
+        root.mkdir(parents=True)
+        return root.resolve()
+
+    @staticmethod
+    def _project_engine(state, payload, parent=None):
+        source = parent or next((p for p in state['projects'] if p['id'] == 'weavedesk'), {})
+        agent = (payload.get('active_agent') or source.get('active_agent') or 'Antigravity').strip()
+        if agent not in DEFAULT_AGENT_MODELS:
+            agent = 'Antigravity'
+        if source.get('active_agent') != agent:
+            source = {}
+        model = (payload.get('active_model') or source.get('active_model') or DEFAULT_AGENT_MODELS[agent][0]).strip()
+        effort = str(payload.get('reasoning_effort', source.get('reasoning_effort', '')) or '').strip().lower()
+        return agent, model, effort if effort in VALID_EFFORTS else ''
+
     def create_project(self, payload: dict) -> dict:
         name = (payload.get('name') or '').strip()
         if not name:
@@ -2044,7 +2368,7 @@ class AppWorkspace:
         elif parent_proj:
             proj_root = Path(parent_proj['root']).resolve()
         else:
-            proj_root = (self.repo_root.parent / _slugify(name)).resolve()
+            proj_root = self._new_workspace(name)
 
         raw_data = (payload.get('data_dir') or '').strip()
         if raw_data:
@@ -2074,13 +2398,7 @@ class AppWorkspace:
         if status not in ('active', 'paused'):
             status = 'active'
 
-        active_agent = (payload.get('active_agent') or (parent_proj.get('active_agent') if parent_proj else 'Antigravity')).strip()
-        if active_agent not in DEFAULT_AGENT_MODELS:
-            active_agent = 'Antigravity'
-        active_model = (payload.get('active_model') or (parent_proj.get('active_model') if parent_proj else DEFAULT_AGENT_MODELS[active_agent][0])).strip()
-        effort = (payload.get('reasoning_effort') or (parent_proj.get('reasoning_effort') if parent_proj else 'medium')).strip().lower()
-        if effort not in VALID_EFFORTS:
-            effort = 'medium'
+        active_agent, active_model, effort = self._project_engine(state, payload, parent_proj)
 
         proj = {
             'id': pid,
@@ -2130,15 +2448,8 @@ class AppWorkspace:
                 f"• 下一步待办：{next_todo or '暂无'}"
             ),
         )
-        agent = (payload.get('active_agent') or 'Antigravity').strip()
-        if agent not in DEFAULT_AGENT_MODELS:
-            agent = 'Antigravity'
-        model = (payload.get('active_model') or DEFAULT_AGENT_MODELS[agent][0]).strip()
-        effort = (payload.get('reasoning_effort') or 'medium').strip().lower()
-        if effort not in VALID_EFFORTS:
-            effort = 'medium'
-
         state = self._load_state()
+        agent, model, effort = self._project_engine(state, payload)
         base_id = _slugify(title)
         existing_ids = {p['id'] for p in state['projects']}
         pid = base_id
@@ -2149,7 +2460,8 @@ class AppWorkspace:
 
         # Store brand-new idea project's isolated memory safely under .local-memory/projects/<pid>
         proj_data = (self.data_dir / 'projects' / pid).resolve()
-        proj_root = Path((payload.get('root') or '').strip()).expanduser().resolve() if (payload.get('root') or '').strip() else self.repo_root
+        selected_root = (payload.get('root') or '').strip()
+        proj_root = Path(selected_root).expanduser().resolve() if selected_root else self._new_workspace(title)
         raw_dir = proj_data / 'raw'
         raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -2203,8 +2515,10 @@ class AppWorkspace:
             proj['active_agent'] = str(payload['active_agent']).strip()
         if 'active_model' in payload and str(payload['active_model']).strip():
             proj['active_model'] = str(payload['active_model']).strip()
-        if 'reasoning_effort' in payload and str(payload['reasoning_effort']).strip().lower() in VALID_EFFORTS:
-            proj['reasoning_effort'] = str(payload['reasoning_effort']).strip().lower()
+        if 'reasoning_effort' in payload:
+            raw_eff = str(payload['reasoning_effort'] or '').strip().lower()
+            if raw_eff == '' or raw_eff in VALID_EFFORTS:
+                proj['reasoning_effort'] = raw_eff
         if 'blocker' in payload:
             proj['blocker'] = str(payload['blocker'] or '').strip()
         if 'next_todo' in payload:
@@ -2451,15 +2765,30 @@ class AppWorkspace:
         }
 
     def test_harness_connection(self, provider: str, payload: dict | None = None) -> dict:
+        from harness.adapters.cli import clear_cli_probe_cache
+
         body = payload if isinstance(payload, dict) else {}
-        return self.harness.test_connection(
-            provider,
+        clear_cli_probe_cache()
+        prov = (provider or '').strip()
+        if prov.lower() in ('all', 'scan', 'cli'):
+            catalog = self._build_agent_catalog(force=True)
+            return {
+                'ok': True,
+                'provider': 'all',
+                'agent_catalog': catalog,
+                'harness': self.harness.get_public_config(),
+                'detail': f'已完成全通道本机扫描（{sum(1 for a in catalog if a.get("can_execute"))}/{len(catalog)} 已就绪）',
+            }
+        res = self.harness.test_connection(
+            prov,
             live=bool(body.get('live')),
             model=str(body.get('model') or ''),
             reasoning_effort=str(body.get('reasoning_effort') or ''),
             workspace_root=str(body.get('workspace_root') or ''),
             timeout=body.get('timeout'),
         )
+        res['agent_catalog'] = self._build_agent_catalog(force=True)
+        return res
 
     def _collect_checked_resources(self, project_id: str, project: dict, max_per_file: int = 2000, max_total: int = 6000) -> list[dict]:
         collected = []
@@ -2586,7 +2915,7 @@ class AppWorkspace:
         safe_prompt = store.redact(prompt)
         safe_answer = store.redact(answer)
         wt = (project.get('window_tag') or '').strip()
-        stored_prompt = f'[{wt}] {safe_prompt}' if (wt and not safe_prompt.startswith('[')) else safe_prompt
+        stored_prompt = f'[{wt}] {safe_prompt}' if (wt and not safe_prompt.startswith(f'[{wt}]')) else safe_prompt
 
         actual_turn_uid = ''
         with paths.file_lock(lock_file):
@@ -2668,7 +2997,11 @@ class AppWorkspace:
 
         agent = str(payload.get('agent') or project.get('active_agent') or 'Ollama').strip()
         model = str(payload.get('model') or project.get('active_model') or '').strip()
-        effort = str(payload.get('reasoning_effort') or project.get('reasoning_effort') or '').strip().lower()
+        effort = (
+            str(payload.get('reasoning_effort') or '').strip().lower()
+            if 'reasoning_effort' in payload
+            else str(project.get('reasoning_effort') or '').strip().lower()
+        )
         session_id = str(payload.get('session_id') or '').strip()
         use_memory = bool(payload.get('use_memory', True))
         persist = bool(payload.get('persist', True))
@@ -2833,7 +3166,11 @@ class AppWorkspace:
 
         agent = str(payload.get('agent') or project.get('active_agent') or 'Ollama').strip()
         model = str(payload.get('model') or project.get('active_model') or '').strip()
-        effort = str(payload.get('reasoning_effort') or project.get('reasoning_effort') or '').strip().lower()
+        effort = (
+            str(payload.get('reasoning_effort') or '').strip().lower()
+            if 'reasoning_effort' in payload
+            else str(project.get('reasoning_effort') or '').strip().lower()
+        )
         session_id = str(payload.get('session_id') or '').strip()
         use_memory = bool(payload.get('use_memory', True))
         persist = bool(payload.get('persist', True))
@@ -2903,7 +3240,7 @@ class AppWorkspace:
             if cancel_event is not None and cancel_event.is_set():
                 yield {'type': 'cancelled', 'partial': ''}
                 return
-            if ev_type in ('delta', 'reasoning', 'status'):
+            if ev_type in ('delta', 'reasoning', 'status', 'permission_auto', 'permission_request', 'permission_resolved'):
                 yield ev
             elif ev_type == 'done':
                 result = ev['result']
@@ -2944,6 +3281,9 @@ class AppWorkspace:
                 done_payload['type'] = 'done'
                 yield done_payload
                 return
+
+    def resolve_chat_permission(self, request_id: str, option_id: str) -> dict:
+        return self.harness.resolve_permission(request_id, option_id)
 
     # ==================== VISUAL FILE PICKER, IMPORT & ONE-CLICK HOOKS ====================
 
@@ -3047,14 +3387,36 @@ class AppWorkspace:
         if not root.is_dir():
             raise ValueError(f'项目目录不存在：{root}')
 
-        mem_root = str(REPO_ROOT / 'memory')
+        mem_root = str(BUNDLE_ROOT / 'memory')
         if mem_root not in sys.path:
             sys.path.insert(0, mem_root)
         import setup_hooks  # noqa: E402
 
+        py_exe = sys.executable
+        if getattr(sys, 'frozen', False):
+            import shutil
+
+            import subprocess
+
+            if not setup_hooks.BRIDGE_SCRIPT.is_file() or BUNDLE_ROOT.name.startswith('_MEI'):
+                raise ValueError('跨端钩子需要固定的脚本目录，请使用完整解压的桌面文件夹版。')
+            py_exe = shutil.which('python3') or shutil.which('python')
+            if py_exe:
+                try:
+                    probe = subprocess.run(
+                        [py_exe, '-I', '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'],
+                        capture_output=True, timeout=5,
+                    )
+                    if probe.returncode:
+                        py_exe = None
+                except (OSError, subprocess.TimeoutExpired):
+                    py_exe = None
+            if not py_exe:
+                raise ValueError('跨端钩子需要 Python 3.9 或更高版本。可取消勾选，继续使用织台内置记忆。')
+
         buf = io.StringIO()
         with redirect_stdout(buf):
-            setup_hooks.install_hooks(root, data_dir, sys.executable, dry_run=bool(dry_run))
+            setup_hooks.install_hooks(root, data_dir, py_exe, dry_run=bool(dry_run))
 
         return {
             'ok': True,
@@ -3068,147 +3430,216 @@ class AppWorkspace:
             'agent_catalog': self._build_agent_catalog(),
         }
 
-    def install_cli_agent(self, agent: str = 'antigravity', *, open_login: bool = False) -> dict:
-        """One-click install and auto-configure a supported local CLI agent (currently Antigravity `agy`)."""
-        key = (agent or '').strip().lower()
-        if key not in ('antigravity', 'agy'):
-            raise ValueError(f'暂仅支持一键安装 Antigravity CLI，不支持：{agent}')
+    def _resolve_cli_onboarding_key(self, agent: str) -> str:
+        cli_key = self.harness._cli_key(agent)
+        if cli_key and cli_key in CLI_ONBOARDING_SPECS:
+            return cli_key
+        raise ValueError(f'暂不支持此 Harness 标识：{agent}')
 
-        from harness.adapters.cli import AntigravityCLIAdapter, discover_cli_binary  # noqa: E402
+    def install_cli_agent(self, agent: str = 'antigravity', *, open_login: bool = False) -> dict:
+        """One-click install and auto-configure a supported local CLI Harness."""
+        cli_key = self._resolve_cli_onboarding_key(agent)
+        spec = CLI_ONBOARDING_SPECS[cli_key]
+        label = spec['label']
+
+        from harness.adapters.cli import clear_cli_probe_cache, discover_cli_binary  # noqa: E402
 
         pub_cfg = self.harness.get_public_config()
-        cfg_cmd = str((pub_cfg.get('cli') or {}).get('antigravity', {}).get('command') or '').strip()
-        existing = discover_cli_binary(AntigravityCLIAdapter.binary_candidates, cfg_cmd)
+        cfg_cmd = str((pub_cfg.get('cli') or {}).get(cli_key, {}).get('command') or '').strip()
+        existing = discover_cli_binary(spec['candidates'], cfg_cmd) if spec['candidates'] else cfg_cmd
         already_installed = bool(existing)
         install_output = ''
 
         if not existing:
+            method = spec['install_method']
+            if method == 'manual':
+                raise HarnessError(
+                    f'未在本机检测到 {label}。{spec["install_hint"]}',
+                    code='cli_not_found',
+                )
+
             import subprocess
             import tempfile
-            import urllib.request
 
-            is_win = os.name == 'nt'
-            url = (
-                'https://antigravity.google/cli/install.ps1'
-                if is_win
-                else 'https://antigravity.google/cli/install.sh'
-            )
-            suffix = '.ps1' if is_win else '.sh'
-            try:
-                req = urllib.request.Request(url, headers={'User-Agent': 'WeaveDesk/0.1'})
-                with urllib.request.urlopen(req, timeout=30) as resp:
-                    script_text = resp.read().decode('utf-8', errors='replace')
-            except Exception as exc:
-                raise HarnessError(
-                    f'下载 Antigravity CLI 官方安装脚本失败（请检查网络连接）：{exc}',
-                    code='cli_install_download_failed',
-                ) from exc
+            if method == 'script':
+                is_win = os.name == 'nt'
+                url = (
+                    'https://antigravity.google/cli/install.ps1'
+                    if is_win
+                    else 'https://antigravity.google/cli/install.sh'
+                )
+                suffix = '.ps1' if is_win else '.sh'
+                try:
+                    req = urllib.request.Request(url, headers={'User-Agent': 'WeaveDesk/0.2'})
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        script_text = resp.read().decode('utf-8', errors='replace')
+                except Exception as exc:
+                    raise HarnessError(
+                        f'下载 {label} 官方安装脚本失败（请检查网络连接）：{exc}',
+                        code='cli_install_download_failed',
+                    ) from exc
 
-            with tempfile.TemporaryDirectory(prefix='wd-agy-install-') as tmp_dir:
-                script_path = Path(tmp_dir) / f'install{suffix}'
-                script_path.write_text(script_text, encoding='utf-8')
-                if is_win:
-                    cmd = [
-                        'powershell',
-                        '-NoProfile',
-                        '-ExecutionPolicy',
-                        'Bypass',
-                        '-File',
-                        str(script_path),
-                    ]
-                else:
-                    cmd = ['sh', str(script_path)]
+                with tempfile.TemporaryDirectory(prefix=f'wd-{cli_key}-install-') as tmp_dir:
+                    script_path = Path(tmp_dir) / f'install{suffix}'
+                    script_path.write_text(script_text, encoding='utf-8')
+                    if is_win:
+                        cmd = ['powershell', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', str(script_path)]
+                    else:
+                        cmd = ['sh', str(script_path)]
+                    try:
+                        proc = subprocess.run(
+                            cmd,
+                            capture_output=True,
+                            text=True,
+                            encoding='utf-8',
+                            errors='replace',
+                            timeout=180,
+                            shell=False,
+                        )
+                    except subprocess.TimeoutExpired as exc:
+                        raise HarnessError(f'{label} 安装超时（>180s），请检查网络后重试', code='timeout') from exc
+                    except OSError as exc:
+                        raise HarnessError(f'无法启动 {label} 安装脚本：{exc}', code='cli_install_failed') from exc
+            elif method == 'npm':
+                npm_exe = discover_cli_binary(('npm', 'npm.cmd', 'npm.exe'), '')
+                if not npm_exe:
+                    raise HarnessError(
+                        f'一键安装 {label} 需要 Node.js / npm（命令：`npm install -g {spec["npm_package"]}`）。请先安装 Node.js 或手动安装后点「重新扫描」。',
+                        code='cli_install_failed',
+                    )
+                pkg = spec['npm_package']
                 try:
                     proc = subprocess.run(
-                        cmd,
+                        [npm_exe, 'install', '-g', pkg],
                         capture_output=True,
                         text=True,
                         encoding='utf-8',
                         errors='replace',
-                        timeout=180,
+                        timeout=240,
                         shell=False,
                     )
                 except subprocess.TimeoutExpired as exc:
-                    raise HarnessError('Antigravity CLI 安装超时（>180s），请检查网络后重试', code='timeout') from exc
+                    raise HarnessError(f'npm 安装 {pkg} 超时（>240s），请检查网络后重试', code='timeout') from exc
                 except OSError as exc:
-                    raise HarnessError(f'无法启动安装脚本：{exc}', code='cli_install_failed') from exc
-
-                install_output = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
-                if proc.returncode != 0:
+                    raise HarnessError(f'无法启动 npm 安装 {pkg}：{exc}', code='cli_install_failed') from exc
+            elif method == 'pip':
+                pkg = spec['pip_package']
+                py_exe = sys.executable
+                if getattr(sys, 'frozen', False):
+                    py_exe = discover_cli_binary(('python', 'python3', 'py'), '')
+                if not py_exe:
                     raise HarnessError(
-                        f'Antigravity CLI 安装脚本退出码 {proc.returncode}：{install_output or "安装失败"}',
+                        f'一键安装 {label} 需要本机 Python / pip（命令：`pip install {pkg}`）。',
                         code='cli_install_failed',
                     )
+                try:
+                    proc = subprocess.run(
+                        [py_exe, '-m', 'pip', 'install', '-U', pkg],
+                        capture_output=True,
+                        text=True,
+                        encoding='utf-8',
+                        errors='replace',
+                        timeout=240,
+                        shell=False,
+                    )
+                except subprocess.TimeoutExpired as exc:
+                    raise HarnessError(f'pip 安装 {pkg} 超时（>240s），请检查网络后重试', code='timeout') from exc
+                except OSError as exc:
+                    raise HarnessError(f'无法启动 pip 安装 {pkg}：{exc}', code='cli_install_failed') from exc
+            else:
+                raise HarnessError(f'不支持的安装方式：{method}', code='cli_install_failed')
 
-            existing = discover_cli_binary(AntigravityCLIAdapter.binary_candidates, '')
+            install_output = ((proc.stdout or '') + '\n' + (proc.stderr or '')).strip()[-1200:]
+            if proc.returncode != 0:
+                raise HarnessError(
+                    f'{label} 安装失败（退出码 {proc.returncode}）：{install_output or "请检查网络或权限"}',
+                    code='cli_install_failed',
+                )
+
+            existing = discover_cli_binary(spec['candidates'], '')
             if not existing:
                 raise HarnessError(
-                    '安装脚本已执行，但暂未自动找到 agy 可执行文件。请重启终端后点击「探测本机 CLI」或手动填入路径。',
+                    f'安装已完成，但暂未自动找到 {label} 可执行文件。请点「重新扫描」或手动填入路径。',
                     code='cli_not_found',
                 )
 
         # Persist discovered executable into harness_config.json automatically
-        updated_cfg = self.harness.update_config({'cli': {'antigravity': {'command': existing}}})
+        clear_cli_probe_cache()
+        updated_cfg = self.harness.update_config({'cli': {cli_key: {'command': existing}}})
         login_launched = False
-        if open_login:
+        if open_login and cli_key not in ('aider', 'custom'):
             try:
-                self._spawn_interactive_cli_terminal(existing, 'Antigravity CLI 登录')
+                self._spawn_interactive_cli_terminal(existing, f'{label} 登录', args=spec.get('login_args') or [])
                 login_launched = True
             except OSError:
                 login_launched = False
 
         msg = (
-            f'已检测到本机 Antigravity CLI 并自动配置完成：{existing}'
+            f'已检测到本机 {label} 并自动配置完成：{existing}'
             if already_installed
-            else f'已一键安装并自动配置 Antigravity CLI：{existing}（首次使用请点击「打开终端登录」完成账号授权）'
+            else f'已一键安装并自动配置 {label}：{existing}（首次使用请点击「打开终端登录」完成账号授权）'
         )
         return {
             'ok': True,
-            'agent': 'antigravity',
+            'agent': cli_key,
+            'agent_id': spec['agent_id'],
             'executable': existing,
             'already_installed': already_installed,
-            'needs_login': not already_installed,
+            'needs_login': not already_installed and cli_key not in ('aider', 'custom'),
             'login_launched': login_launched,
             'message': msg,
             'output': install_output,
             'config': updated_cfg,
             'harness': self.harness.cli_statuses(),
-            'agent_catalog': self._build_agent_catalog(),
+            'agent_catalog': self._build_agent_catalog(force=True),
         }
 
-    def _spawn_interactive_cli_terminal(self, executable: str, title: str) -> None:
+    def _spawn_interactive_cli_terminal(self, executable: str, title: str, args: list[str] | None = None) -> None:
         import subprocess
 
+        extra = [str(a) for a in (args or []) if str(a)]
         if os.name == 'nt':
             comspec = os.environ.get('COMSPEC') or 'cmd.exe'
+            # Use `/k` so the user can read login output/URLs even if the CLI exits quickly.
             subprocess.Popen(
-                [comspec, '/c', 'start', title, executable],
+                [comspec, '/c', 'start', title, comspec, '/k', executable, *extra],
                 shell=False,
             )
             return
         if sys.platform == 'darwin':
-            subprocess.Popen(['open', '-a', 'Terminal', executable], shell=False)
+            if extra:
+                import shlex
+
+                cmdline = ' '.join(shlex.quote(x) for x in [executable, *extra])
+                subprocess.Popen(
+                    ['osascript', '-e', f'tell application "Terminal" to do script "{cmdline.replace(chr(34), chr(92) + chr(34))}"'],
+                    shell=False,
+                )
+            else:
+                subprocess.Popen(['open', '-a', 'Terminal', executable], shell=False)
             return
-        raise OSError('当前系统暂不支持自动弹出终端窗口，请在终端手动运行 agy 完成登录')
+        raise OSError(f'当前系统暂不支持自动弹出终端窗口，请在终端手动运行 {Path(executable).name} 完成登录')
 
     def open_cli_login(self, agent: str = 'antigravity') -> dict:
-        """Open a local interactive terminal running the installed CLI so the user can sign in once."""
-        key = (agent or '').strip().lower()
-        if key not in ('antigravity', 'agy'):
-            raise ValueError(f'暂仅支持打开 Antigravity CLI 登录终端，不支持：{agent}')
-        from harness.adapters.cli import AntigravityCLIAdapter, discover_cli_binary  # noqa: E402
+        """Open a local interactive terminal running the installed CLI Harness so the user can sign in once."""
+        cli_key = self._resolve_cli_onboarding_key(agent)
+        spec = CLI_ONBOARDING_SPECS[cli_key]
+        label = spec['label']
+
+        from harness.adapters.cli import discover_cli_binary  # noqa: E402
 
         pub_cfg = self.harness.get_public_config()
-        cfg_cmd = str((pub_cfg.get('cli') or {}).get('antigravity', {}).get('command') or '').strip()
-        exe = discover_cli_binary(AntigravityCLIAdapter.binary_candidates, cfg_cmd)
+        cfg_cmd = str((pub_cfg.get('cli') or {}).get(cli_key, {}).get('command') or '').strip()
+        exe = discover_cli_binary(spec['candidates'], cfg_cmd) if spec['candidates'] else cfg_cmd
         if not exe:
-            raise HarnessError('尚未安装 Antigravity CLI，请先点击「一键安装并自动配置」。', code='cli_not_found')
+            raise HarnessError(f'尚未在本机找到 {label}，请先安装或在向导中指定命令路径。', code='cli_not_found')
         try:
-            self._spawn_interactive_cli_terminal(exe, 'Antigravity CLI 登录')
+            self._spawn_interactive_cli_terminal(exe, f'{label} 登录', args=spec.get('login_args') or [])
         except OSError as exc:
-            raise HarnessError(f'打开登录终端失败：{exc}', code='cli_login_launch_failed') from exc
+            raise HarnessError(f'打开 {label} 登录终端失败：{exc}', code='cli_login_launch_failed') from exc
         return {
             'ok': True,
+            'agent': cli_key,
             'executable': exe,
-            'message': '已弹出本机终端运行 agy，按屏幕提示完成一次登录授权后即可在 WeaveDesk 直接对话。',
+            'message': f'已弹出本机终端运行 {Path(exe).name}，完成登录后回到织台点击「测通」即可直接使用。',
         }

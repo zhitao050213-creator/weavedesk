@@ -1,18 +1,51 @@
 """Adapter routing and lifecycle management for WeaveDesk Harness."""
 from __future__ import annotations
 
+import atexit
 from collections.abc import Iterator
 from pathlib import Path
 import threading
 from typing import Any
 
-from .adapters.cli import AntigravityCLIAdapter, CodexCLIAdapter, DSHCLIAdapter
+from .adapters.acp import ACPPermissionBroker, AntigravityACPClient, supports_acp
+from .adapters.cli import (
+    AiderCLIAdapter,
+    AntigravityCLIAdapter,
+    ClaudeCodeCLIAdapter,
+    CodexCLIAdapter,
+    CustomCLIAdapter,
+    DSHCLIAdapter,
+    GeminiCLIAdapter,
+    OpenCodeCLIAdapter,
+)
 from .adapters.ollama import OllamaAdapter
 from .adapters.openai_compat import OpenAICompatAdapter
 from .config import HarnessConfigStore
 from .protocol import HarnessError, RunRequest, RunResult
 
-EXECUTABLE_AGENTS = {'Ollama', 'OpenAI-API', 'Codex', 'DSH', 'Antigravity'}
+EXECUTABLE_AGENTS = {
+    'Ollama',
+    'OpenAI-API',
+    'Codex',
+    'DSH',
+    'Antigravity',
+    'Claude-Code',
+    'Gemini-CLI',
+    'OpenCode',
+    'Aider',
+    'Custom-CLI',
+}
+
+CLI_AGENT_KEY_MAP = {
+    'Codex': 'codex',
+    'DSH': 'dsh',
+    'Antigravity': 'antigravity',
+    'Claude-Code': 'claude',
+    'Gemini-CLI': 'gemini',
+    'OpenCode': 'opencode',
+    'Aider': 'aider',
+    'Custom-CLI': 'custom',
+}
 
 
 class HarnessManager:
@@ -20,6 +53,12 @@ class HarnessManager:
 
     def __init__(self, data_dir: Path):
         self.config_store = HarnessConfigStore(data_dir)
+        self.permission_broker = ACPPermissionBroker()
+        self._acp_client = AntigravityACPClient(self.permission_broker)
+        atexit.register(self._acp_client.close_all)
+
+    def resolve_permission(self, request_id: str, option_id: str) -> dict[str, Any]:
+        return self.permission_broker.resolve(request_id, option_id)
 
     def get_public_config(self) -> dict[str, Any]:
         return self.config_store.public_view()
@@ -51,6 +90,11 @@ class HarnessManager:
             'codex': CodexCLIAdapter,
             'dsh': DSHCLIAdapter,
             'antigravity': AntigravityCLIAdapter,
+            'claude': ClaudeCodeCLIAdapter,
+            'gemini': GeminiCLIAdapter,
+            'opencode': OpenCodeCLIAdapter,
+            'aider': AiderCLIAdapter,
+            'custom': CustomCLIAdapter,
         }
         cls = cls_map[cli_key]
         return cls(
@@ -64,21 +108,38 @@ class HarnessManager:
     def cli_statuses(self) -> dict[str, dict[str, Any]]:
         cfg = self.config_store.load()
         return {
-            'Codex': self._build_cli('codex', cfg).health_check(),
-            'DSH': self._build_cli('dsh', cfg).health_check(),
-            'Antigravity': self._build_cli('antigravity', cfg).health_check(),
+            agent_id: self._build_cli(cli_key, cfg).health_check()
+            for agent_id, cli_key in CLI_AGENT_KEY_MAP.items()
         }
 
     @staticmethod
     def _cli_key(provider: str) -> str:
         key = (provider or '').strip().lower()
-        if key in ('codex', 'codex_cli'):
-            return 'codex'
-        if key in ('dsh', 'dsh_cli'):
-            return 'dsh'
-        if key in ('antigravity', 'antigravity_cli', 'agy'):
-            return 'antigravity'
-        return ''
+        aliases = {
+            'codex': 'codex',
+            'codex_cli': 'codex',
+            'dsh': 'dsh',
+            'dsh_cli': 'dsh',
+            'deepseek-harness': 'dsh',
+            'antigravity': 'antigravity',
+            'antigravity_cli': 'antigravity',
+            'agy': 'antigravity',
+            'claude': 'claude',
+            'claude-code': 'claude',
+            'claude_code': 'claude',
+            'claude_cli': 'claude',
+            'gemini': 'gemini',
+            'gemini-cli': 'gemini',
+            'gemini_cli': 'gemini',
+            'opencode': 'opencode',
+            'opencode_cli': 'opencode',
+            'aider': 'aider',
+            'aider_cli': 'aider',
+            'custom': 'custom',
+            'custom-cli': 'custom',
+            'custom_cli': 'custom',
+        }
+        return aliases.get(key, '')
 
     def test_connection(
         self,
@@ -140,12 +201,9 @@ class HarnessManager:
             return self._build_ollama(cfg).run(req)
         if agent == 'OpenAI-API':
             return self._build_openai_compat(cfg).run(req)
-        if agent == 'Codex':
-            return self._build_cli('codex', cfg).run(req)
-        if agent == 'DSH':
-            return self._build_cli('dsh', cfg).run(req)
-        if agent == 'Antigravity':
-            return self._build_cli('antigravity', cfg).run(req)
+        cli_key = CLI_AGENT_KEY_MAP.get(agent)
+        if cli_key:
+            return self._build_cli(cli_key, cfg).run(req)
 
         raise HarnessError(f'未知的 Agent：{agent}', code='unsupported_agent')
 
@@ -165,11 +223,22 @@ class HarnessManager:
             return self._build_ollama(cfg).run_stream(req, cancel_event=cancel_event)
         if agent == 'OpenAI-API':
             return self._build_openai_compat(cfg).run_stream(req, cancel_event=cancel_event)
-        if agent == 'Codex':
-            return self._build_cli('codex', cfg).run_stream(req, cancel_event=cancel_event)
-        if agent == 'DSH':
-            return self._build_cli('dsh', cfg).run_stream(req, cancel_event=cancel_event)
         if agent == 'Antigravity':
-            return self._build_cli('antigravity', cfg).run_stream(req, cancel_event=cancel_event)
+            adapter = self._build_cli('antigravity', cfg)
+            # Prefer bidirectional ACP stdio bridge when running the real agy binary (no custom args).
+            entry = cfg['cli'].get('antigravity') or {}
+            exe = adapter.resolve_executable()
+            if exe and not (entry.get('args') or []) and supports_acp(exe):
+                return self._acp_client.run_stream(
+                    exe,
+                    req,
+                    timeout=max(float(entry.get('timeout') or 180), 300.0),
+                    cancel_event=cancel_event,
+                    approval_policy=str(entry.get('approval_policy') or 'auto_read'),
+                )
+            return adapter.run_stream(req, cancel_event=cancel_event)
+        cli_key = CLI_AGENT_KEY_MAP.get(agent)
+        if cli_key:
+            return self._build_cli(cli_key, cfg).run_stream(req, cancel_event=cancel_event)
 
         raise HarnessError(f'未知的 Agent：{agent}', code='unsupported_agent')

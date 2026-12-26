@@ -40,6 +40,7 @@ class Choice:
     selected: int = 0
     locked: bool = False
     min_index: int = 0
+    auto_recent: bool = False
 
     @property
     def current(self):
@@ -93,16 +94,21 @@ def _choices(conn, candidates, query, plan, view_overrides=None):
     primary, supporting = cfg.TASK_VIEWS[plan.task]
     seen = set()
     choices = []
-    peak = max((score or 0 for _, _, score in candidates), default=0)
-    for rank, (row, origin, score) in enumerate(candidates[:cfg.SCHEDULER_CANDIDATES]):
+    regular = [(r, o, s) for r, o, s in candidates if o != cfg.AUTO_RECENT_ORIGIN][:cfg.SCHEDULER_CANDIDATES]
+    auto_recent_cands = [
+        (r, o, s) for r, o, s in candidates if o == cfg.AUTO_RECENT_ORIGIN
+    ][:cfg.AUTO_RECENT_COUNT]
+    peak = max((score or 0 for _, _, score in regular), default=0)
+    for rank, (row, origin, score) in enumerate(regular + auto_recent_cands):
         uid = row['turn_uid']
         identity = (row['prompt_clean'], row['answer_clean'], row['next_user_clean'])
         if identity in seen:
             plan.reasons[uid] = '重复'
             continue
         seen.add(identity)
+        is_auto = origin == cfg.AUTO_RECENT_ORIGIN
         previous = None
-        if row['prev_turn_uid'] and store.REVERSE_CUE_RE.search(row['prompt_clean']):
+        if not is_auto and row['prev_turn_uid'] and store.REVERSE_CUE_RE.search(row['prompt_clean']):
             previous = conn.execute(
                 "SELECT * FROM turns WHERE turn_uid=? AND category='normal'",
                 (row['prev_turn_uid'],)
@@ -110,17 +116,24 @@ def _choices(conn, candidates, query, plan, view_overrides=None):
             if previous and (store.is_opt_out(previous['prompt_raw'])
                              or store.MARK in previous['prompt_raw'] + previous['answer_raw']):
                 previous = None
-        files = [store.redact(path) for path in associations.files(conn, uid)[:cfg.EDGE_LIMIT]]
-        target = primary if not choices else supporting
-        if view_overrides and uid in view_overrides:
-            target = max(target, view_overrides[uid])
-        views = granularity.build_views(row, origin, keys, target, files, previous,
-                                        query, plan.task in ('概览', '通用'))
-        # Fused rank includes recency, explicit labels and optional semantic hits.
-        priority = 1 / (rank + 1)
-        if score:
-            priority += score / peak
-        choices.append(Choice(uid, priority, views, row=row, files=files))
+        files = [] if is_auto else [store.redact(path) for path in associations.files(conn, uid)[:cfg.EDGE_LIMIT]]
+        if is_auto:
+            target = cfg.AUTO_RECENT_MAX_VIEW
+            if view_overrides and uid in view_overrides:
+                target = max(target, view_overrides[uid])
+            views = granularity.build_views(row, origin, keys, target, files, None, query, True)
+            choices.append(Choice(uid, cfg.AUTO_RECENT_PRIORITY, views, row=row, files=files, locked=True, auto_recent=True))
+        else:
+            target = primary if not any(not c.auto_recent for c in choices) else supporting
+            if view_overrides and uid in view_overrides:
+                target = max(target, view_overrides[uid])
+            views = granularity.build_views(row, origin, keys, target, files, previous,
+                                            query, plan.task in ('概览', '通用'))
+            # Fused rank includes recency, explicit labels and optional semantic hits.
+            priority = 1 / (rank + 1)
+            if score:
+                priority += score / peak
+            choices.append(Choice(uid, priority, views, row=row, files=files))
     return choices
 
 
@@ -134,7 +147,7 @@ def plan_context(conn, candidates, query, budget, *, task_override=None, view_ov
     seen_levels = _normalize_seen_levels(seen_turn_levels)
 
     pool = _choices(conn, candidates, query, plan, view_overrides=overrides)
-    primary = pool[0] if pool else None
+    primary = next((c for c in pool if not c.auto_recent), None)
 
     # Deduplicate turns already seen in this session unless they can upgrade or are explicitly overridden.
     filtered_pool = []
@@ -153,38 +166,51 @@ def plan_context(conn, candidates, query, budget, *, task_override=None, view_ov
 
     selected = []
     covered = set()
+    regular_pool = [c for c in pool if not c.auto_recent]
+    auto_pool = [c for c in pool if c.auto_recent]
 
     # Honor explicit per-turn view overrides first while still respecting the total budget.
     if overrides:
-        override_choices = [choice for choice in pool if choice.uid in overrides]
-        for choice in override_choices:
-            if len(selected) >= cfg.SCHEDULER_MAX_ITEMS:
-                break
-            pool.remove(choice)
-            available = budget - plan.used_chars
-            want_idx = _view_index_for_level(choice.views, overrides[choice.uid])
-            chosen_idx = next(
-                (idx for idx in range(want_idx, -1, -1) if choice.views[idx].cost <= available),
-                None,
-            )
-            if chosen_idx is None:
-                plan.reasons[choice.uid] = '预算不足'
-                continue
-            choice.selected = chosen_idx
-            choice.locked = True
-            selected.append(choice)
-            plan.used_chars += choice.current.cost
-            covered.update(choice.current.coverage)
+        for src_pool in (regular_pool, auto_pool):
+            override_choices = [choice for choice in src_pool if choice.uid in overrides]
+            for choice in override_choices:
+                if len(selected) >= cfg.SCHEDULER_MAX_ITEMS + cfg.AUTO_RECENT_COUNT:
+                    break
+                src_pool.remove(choice)
+                available = budget - plan.used_chars
+                want_idx = _view_index_for_level(choice.views, overrides[choice.uid])
+                chosen_idx = next(
+                    (idx for idx in range(want_idx, -1, -1) if choice.views[idx].cost <= available),
+                    None,
+                )
+                if chosen_idx is None:
+                    plan.reasons[choice.uid] = '预算不足'
+                    continue
+                choice.selected = chosen_idx
+                choice.locked = True
+                selected.append(choice)
+                plan.used_chars += choice.current.cost
+                covered.update(choice.current.coverage)
 
-    # Prefer a short answer over a bare index, and diversify query coverage.
-    while pool and len(selected) < cfg.SCHEDULER_MAX_ITEMS:
+    # Reserve compact V0 space for fresh auto-recent catalog entries so lexical V1 packing
+    # does not starve the 5 recent entries on standard (2500-char) budgets, while keeping
+    # total usage strictly <= budget and guaranteeing lexical hits at least half the budget.
+    auto_reserve = min(
+        sum(c.views[0].cost for c in auto_pool),
+        cfg.AUTO_RECENT_BUDGET_CHARS,
+        budget // 2,
+    ) if auto_pool else 0
+    regular_budget = max(plan.used_chars, budget - auto_reserve)
+
+    # Prefer a short answer over a bare index, and diversify query coverage for lexical/semantic hits first.
+    while regular_pool and len(selected) < cfg.SCHEDULER_MAX_ITEMS:
         def merit(choice):
             novel = choice.views[-1].coverage - covered
             return choice.priority * (1 + len(novel))
 
-        choice = max(pool, key=merit) if selected else pool[0]
-        pool.remove(choice)
-        available = budget - plan.used_chars
+        choice = max(regular_pool, key=merit) if selected else regular_pool[0]
+        regular_pool.remove(choice)
+        available = regular_budget - plan.used_chars
         base_idx = choice.min_index
         if choice.views[base_idx].cost > available:
             if base_idx > 0:
@@ -199,10 +225,10 @@ def plan_context(conn, candidates, query, budget, *, task_override=None, view_ov
         selected.append(choice)
         plan.used_chars += choice.current.cost
         covered.update(choice.current.coverage)
-    for choice in pool:
+    for choice in regular_pool:
         plan.reasons[choice.uid] = '条数上限'
 
-    # Compare marginal gains per character, replacing each view in place.
+    # Compare marginal gains per character for lexical/semantic hits BEFORE adding minimal recent catalog.
     while True:
         upgrades = []
         for choice in selected:
@@ -216,7 +242,7 @@ def plan_context(conn, candidates, query, budget, *, task_override=None, view_ov
                     and view.coverage <= choice.current.coverage):
                 continue
             delta = view.cost - choice.current.cost
-            if plan.used_chars + delta <= budget:
+            if plan.used_chars + delta <= regular_budget:
                 gain = 1 + len(view.coverage - choice.current.coverage)
                 upgrades.append((choice.priority * gain / max(1, delta), delta, choice))
         if not upgrades:
@@ -225,31 +251,43 @@ def plan_context(conn, candidates, query, budget, *, task_override=None, view_ov
         choice.selected += 1
         plan.used_chars += delta
 
+    # Append minimal-weight V0 recent catalog entries (up to AUTO_RECENT_COUNT) with remaining budget.
+    for choice in auto_pool:
+        available = budget - plan.used_chars
+        if choice.views[0].cost > available:
+            plan.reasons[choice.uid] = '预算不足'
+            continue
+        choice.selected = 0
+        choice.locked = True
+        selected.append(choice)
+        plan.used_chars += choice.current.cost
+
     max_level = len(cfg.VIEW_LIMITS) - 1
     for rank_idx, choice in enumerate(selected):
         entry = choice.current.entry
         row = choice.row
-        if rank_idx < cfg.EVIDENCE_TOP_K and row is not None:
-            entry, cost = granularity.supplement_path_value_evidence(
-                entry, row, query, budget - plan.used_chars,
-            )
-            plan.used_chars += cost
-        if choice is primary and os.getenv(cfg.PASSAGE_MODEL_ENV) and row is not None:
-            keys = list(store.extract_terms(query, drop_stop=True))
-            entry, cost = granularity.add_passage_evidence(
-                entry, row, keys, query, budget - plan.used_chars,
-            )
-            plan.used_chars += cost
-        if choice is primary and row is not None:
-            entry, cost = question_model.add_evidence(
-                entry, row['answer_clean'], query, budget - plan.used_chars,
-            )
-            plan.used_chars += cost
+        if not choice.auto_recent:
+            if rank_idx < cfg.EVIDENCE_TOP_K and row is not None:
+                entry, cost = granularity.supplement_path_value_evidence(
+                    entry, row, query, budget - plan.used_chars,
+                )
+                plan.used_chars += cost
+            if choice is primary and os.getenv(cfg.PASSAGE_MODEL_ENV) and row is not None:
+                keys = list(store.extract_terms(query, drop_stop=True))
+                entry, cost = granularity.add_passage_evidence(
+                    entry, row, keys, query, budget - plan.used_chars,
+                )
+                plan.used_chars += cost
+            if choice is primary and row is not None:
+                entry, cost = question_model.add_evidence(
+                    entry, row['answer_clean'], query, budget - plan.used_chars,
+                )
+                plan.used_chars += cost
         view_level = choice.current.level
         entry_cost = len(json.dumps(entry, ensure_ascii=False)) + 2
         badges = (
             granularity.extract_evidence_badges(row, entry[1], query, files=choice.files)
-            if (rank_idx < cfg.EVIDENCE_TOP_K and row is not None)
+            if (not choice.auto_recent and rank_idx < cfg.EVIDENCE_TOP_K and row is not None)
             else []
         )
         can_expand = view_level < max_level and (view_level == 0 or not choice.current.complete)
@@ -262,6 +300,10 @@ def plan_context(conn, candidates, query, budget, *, task_override=None, view_ov
             'evidence_badges': badges,
             'cost': entry_cost,
         }
-        plan.reasons[choice.uid] = f'V{view_level} · {entry_cost} 字'
+        plan.reasons[choice.uid] = (
+            f'近期自动目录 · V{view_level} · {entry_cost} 字'
+            if choice.auto_recent
+            else f'V{view_level} · {entry_cost} 字'
+        )
         plan.entries.append(entry)
     return plan

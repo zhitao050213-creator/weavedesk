@@ -8,6 +8,7 @@ import math
 import re
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -91,6 +92,9 @@ WINDOW_PATTERNS = [
     ('06工程', re.compile(r'「06｜|##?\s*06｜|06｜工程开发')),
     ('07学习', re.compile(r'「07｜|##?\s*07｜|07｜软件开发学习')),
 ]
+_KNOWN_WINDOW_TAGS = frozenset(tag for tag, _ in WINDOW_PATTERNS)
+EXPLICIT_WINDOW_TAG_RE = re.compile(r'^\s*\[([^\[\]\r\n｜|·：:()（）]{1,24})\](?!\()(?:\s+|$)')
+_NON_WINDOW_TAGS = frozenset({'已脱敏', '已隐藏私密', '已脱敏密钥', '已脱敏私钥', 'x', 'X'})
 
 # Synonym & voice-dictation typo normalization (applied ONLY to indexing & query terms).
 NORM_PAIRS = [
@@ -259,8 +263,22 @@ def clean_qwen_text(text: str, max_len: int = cfg.QWEN_LIMIT) -> str:
     return ''.join(out_parts).strip('，,、；; ')[:max_len].strip()
 
 
-def infer_window_tag(rows: dict) -> str:
+def infer_window_tag(rows: dict, session_id: str = '') -> str:
     ordered = sorted(rows.items(), key=lambda kv: kv[1][0])
+    sid = (session_id or '').strip()
+    for _, (_, r, b) in ordered[:cfg.TAG_ROWS]:
+        if r != '用户':
+            continue
+        m = EXPLICIT_WINDOW_TAG_RE.match((b or '')[:cfg.TAG_HEAD])
+        if m:
+            cand = m.group(1).strip()
+            if cand and cand not in _NON_WINDOW_TAGS and (
+                sid.startswith('wd-')
+                or cand in _KNOWN_WINDOW_TAGS
+                or bool(re.match(r'^\d{2}\S', cand))
+            ):
+                return cand
+        break
     head_text = '\n'.join(b[:cfg.TAG_HEAD] for _, (_, r, b) in ordered[:cfg.TAG_ROWS] if r != '进度')
     best = None
     for tag, pat in WINDOW_PATTERNS:
@@ -316,7 +334,10 @@ def _quote_fts_term(term: str) -> str:
 
 
 def _classify_version() -> str:
-    payload = json.dumps([INTERNAL_WRAPPER_RE.pattern, TEST_MARKERS, BOOTSTRAP_MARKERS], ensure_ascii=False)
+    payload = json.dumps(
+        [INTERNAL_WRAPPER_RE.pattern, TEST_MARKERS, BOOTSTRAP_MARKERS, EXPLICIT_WINDOW_TAG_RE.pattern],
+        ensure_ascii=False,
+    )
     return hashlib.sha1(payload.encode('utf-8')).hexdigest()[:12]
 
 
@@ -596,7 +617,7 @@ def sync_index(raw_dir: Path) -> dict:
                 source = 'WeaveDesk'
             else:
                 source = 'Codex'
-            window_tag = infer_window_tag(rows)
+            window_tag = infer_window_tag(rows, session_id=sid)
 
             if has_fts:
                 conn.execute(
@@ -1249,6 +1270,7 @@ def explain_recall(
     task_override=None,
     view_overrides=None,
     seen_turn_levels=None,
+    now_ts=None,
 ):
     trace = RecallTrace()
     # A desktop project may contain only an index. Never sync against missing raw files.
@@ -1263,6 +1285,7 @@ def explain_recall(
         task_override=task_override,
         view_overrides=view_overrides,
         seen_turn_levels=seen_turn_levels,
+        now_ts=now_ts,
     )
     return trace
 
@@ -1278,6 +1301,7 @@ def query_memory(
     task_override=None,
     view_overrides=None,
     seen_turn_levels=None,
+    now_ts=None,
 ) -> list:
     """Query SQLite turns with top-pinned decisions, FTS5 two-stage funnel, and Hot/Warm/Cold stratification."""
     return _query_memory(
@@ -1290,7 +1314,65 @@ def query_memory(
         task_override=task_override,
         view_overrides=view_overrides,
         seen_turn_levels=seen_turn_levels,
+        now_ts=now_ts,
     )
+
+
+def _auto_recent_rows(
+    conn,
+    *,
+    q_stripped: str,
+    current_session_id: str,
+    existing_uids: set[str],
+    effective_task: str,
+    now_ts: float | None = None,
+) -> list:
+    """Select up to AUTO_RECENT_COUNT fresh cross-session turns as minimal V0 catalog entries."""
+    if not cfg.AUTO_RECENT_ENABLED or cfg.AUTO_RECENT_COUNT <= 0:
+        return []
+    if effective_task in cfg.AUTO_RECENT_SKIP_TASKS:
+        return []
+    ref_now = time.time() if now_ts is None else float(now_ts)
+    cutoff = ref_now - float(cfg.AUTO_RECENT_WINDOW_HOURS) * 3600.0
+    rows = conn.execute(
+        """
+        SELECT *
+        FROM turns
+        WHERE category = 'normal'
+          AND answer_clean != ''
+          AND ts >= ?
+        ORDER BY ts DESC, turn_seq DESC
+        LIMIT ?
+        """,
+        (cutoff, max(30, cfg.AUTO_RECENT_COUNT * 8)),
+    ).fetchall()
+    selected = []
+    seen_identities: set[tuple[str, str]] = set()
+    cur_sid = (current_session_id or '').strip()
+    cur_sids = {cur_sid} if cur_sid else set()
+    if cur_sid:
+        if cur_sid.startswith('agy-'):
+            cur_sids.add(cur_sid[4:])
+        else:
+            cur_sids.add(f'agy-{cur_sid}')
+    for row in rows:
+        uid = row['turn_uid']
+        if uid in existing_uids:
+            continue
+        if cur_sids and row['session_id'] in cur_sids:
+            continue
+        if row['prompt_raw'].strip() == q_stripped:
+            continue
+        if is_opt_out(row['prompt_raw']) or MARK in row['prompt_raw'] or MARK in row['answer_raw']:
+            continue
+        ident = (row['prompt_clean'], row['answer_clean'])
+        if ident in seen_identities:
+            continue
+        seen_identities.add(ident)
+        selected.append(row)
+        if len(selected) >= cfg.AUTO_RECENT_COUNT:
+            break
+    return selected
 
 
 def _query_memory(
@@ -1305,6 +1387,7 @@ def _query_memory(
     task_override=None,
     view_overrides=None,
     seen_turn_levels=None,
+    now_ts=None,
 ):
     q_stripped = (q or '').strip()
     if not q_stripped or is_opt_out(q_stripped) or is_internal_payload(q_stripped) or MARK in q_stripped:
@@ -1348,6 +1431,17 @@ def _query_memory(
     try:
         query = redact(q_stripped)
         candidates = _collect_candidates(conn, query, hits)
+        existing_uids = {row['turn_uid'] for row, _, _ in candidates}
+        for recent_row in _auto_recent_rows(
+            conn,
+            q_stripped=q_stripped,
+            current_session_id=current_session_id,
+            existing_uids=existing_uids,
+            effective_task=effective_task,
+            now_ts=now_ts,
+        ):
+            candidates.append((recent_row, cfg.AUTO_RECENT_ORIGIN, None))
+            existing_uids.add(recent_row['turn_uid'])
         if defer:
             import scheduler
             plan = scheduler.plan_context(
@@ -1421,16 +1515,44 @@ def _collect_candidates(conn, query, hits):
 
 def _expand(conn, query, hits, budget, candidates, trace=None):
     result = []
+    recent_budget = cfg.AUTO_RECENT_BUDGET_CHARS
     for row, level, entry in candidates:
         uid = row['turn_uid']
+        is_auto_recent = level == cfg.AUTO_RECENT_ORIGIN
         if entry is None:
-            keys = list(set(associations.labels(query))) if level == '一跳关联' else []
-            title, parts = _format_turn_context(row, '温', keys, query)
-            title = level + ' · ' + title
-            parts.append(['证据', uid])
+            if is_auto_recent:
+                import granularity
+
+                view = granularity.build_views(
+                    row,
+                    cfg.AUTO_RECENT_ORIGIN,
+                    [],
+                    cfg.AUTO_RECENT_MAX_VIEW,
+                    [],
+                    None,
+                    query,
+                    True,
+                )[0]
+                title, parts = view.entry
+            else:
+                keys = list(set(associations.labels(query))) if level == '一跳关联' else []
+                title, parts = _format_turn_context(row, '温', keys, query)
+                title = level + ' · ' + title
+                parts.append(['证据', uid])
         else:
             title, parts = entry
         size = len(title) + sum(len(a) + len(b) for a, b in parts)
+        if is_auto_recent:
+            if size > recent_budget:
+                if trace is not None:
+                    trace.rejected[uid] = '近期目录预算不足'
+                continue
+            recent_budget -= size
+            result.append((title, parts))
+            if trace is not None:
+                trace.used_chars += size
+                trace.selected.append((row, level, (title, parts), size, ''))
+            continue
         if size > budget and (result or not hits or uid != hits[0][0]['turn_uid']):
             if trace is not None:
                 trace.rejected[uid] = '剩余字符预算不足'

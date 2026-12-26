@@ -1,6 +1,7 @@
 """Project-scoped Codex and Antigravity prompt bridge. Pure local execution, no network calls."""
 import datetime
 import json
+import os
 import re
 import sys
 import time
@@ -15,6 +16,7 @@ import paths
 import store
 
 MARK = store.MARK
+_WEAVEDESK_HARNESS_PREFIX = '你是 WeaveDesk（织台）本地协作工作台中的助手。'
 
 
 def base_dir() -> Path:
@@ -136,6 +138,8 @@ def sync_codex_sessions(stop_sid=None, edits=None) -> int:
 
 
 def eligible(p: dict) -> bool:
+    if os.environ.get('WEAVEDESK_HARNESS_CHILD') == '1':
+        return False
     bdir = base_dir()
     rroot = str(root_dir())
     if (bdir / 'PAUSE_AUTO_MEMORY').exists() or not paths.same_project(p.get('cwd'), rroot):
@@ -372,6 +376,8 @@ def handle(p: dict) -> dict:
         saved = dsh_stop(p) if is_dsh_payload(p) else codex_stop(p)
         return {}
     if ag and ev == 'Stop':
+        if q.startswith(_WEAVEDESK_HARNESS_PREFIX):
+            return {}
         sid = p.get('conversationId')
         if (
             not sid
@@ -393,7 +399,13 @@ def handle(p: dict) -> dict:
     if p.get('invocationNum', 0) != 0:
         skipped_followup = True
         return {}
-    if not q or store.is_opt_out(q) or store.is_internal_payload(q) or MARK in q:
+    if (
+        not q
+        or store.is_opt_out(q)
+        or store.is_internal_payload(q)
+        or MARK in q
+        or (ag and q.startswith(_WEAVEDESK_HARNESS_PREFIX))
+    ):
         return {}
     flush()
     if ag:

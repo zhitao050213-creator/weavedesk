@@ -32,14 +32,42 @@ OPENAI_PRESETS: dict[str, dict[str, Any]] = {
         'env_keys': ['GEMINI_API_KEY', 'WEAVEDESK_API_KEY', 'OPENAI_API_KEY'],
     },
     'openrouter': {
-        'label': 'OpenRouter',
+        'label': 'OpenRouter（聚合多模型）',
         'base_url': 'https://openrouter.ai/api/v1',
         'default_model': 'openai/gpt-4o-mini',
         'models': ['openai/gpt-4o-mini', 'anthropic/claude-sonnet-4', 'deepseek/deepseek-chat'],
         'env_keys': ['OPENROUTER_API_KEY', 'WEAVEDESK_API_KEY', 'OPENAI_API_KEY'],
     },
+    'moonshot': {
+        'label': 'Kimi / Moonshot API',
+        'base_url': 'https://api.moonshot.cn/v1',
+        'default_model': 'moonshot-v1-32k',
+        'models': ['moonshot-v1-32k', 'moonshot-v1-128k', 'kimi-k2-0711-preview'],
+        'env_keys': ['MOONSHOT_API_KEY', 'KIMI_API_KEY', 'WEAVEDESK_API_KEY', 'OPENAI_API_KEY'],
+    },
+    'zhipu': {
+        'label': '智谱 GLM 官方 API',
+        'base_url': 'https://open.bigmodel.cn/api/paas/v4',
+        'default_model': 'glm-4-plus',
+        'models': ['glm-4-plus', 'glm-4-flash', 'glm-z1-air'],
+        'env_keys': ['ZHIPU_API_KEY', 'BIGMODEL_API_KEY', 'WEAVEDESK_API_KEY', 'OPENAI_API_KEY'],
+    },
+    'qwen': {
+        'label': '通义千问 / 阿里云百炼',
+        'base_url': 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        'default_model': 'qwen-plus',
+        'models': ['qwen-plus', 'qwen-max', 'qwen-turbo', 'qwq-plus'],
+        'env_keys': ['DASHSCOPE_API_KEY', 'QWEN_API_KEY', 'WEAVEDESK_API_KEY', 'OPENAI_API_KEY'],
+    },
+    'siliconflow': {
+        'label': '硅基流动 SiliconFlow',
+        'base_url': 'https://api.siliconflow.cn/v1',
+        'default_model': 'deepseek-ai/DeepSeek-V3',
+        'models': ['deepseek-ai/DeepSeek-V3', 'deepseek-ai/DeepSeek-R1', 'Qwen/Qwen2.5-72B-Instruct'],
+        'env_keys': ['SILICONFLOW_API_KEY', 'WEAVEDESK_API_KEY', 'OPENAI_API_KEY'],
+    },
     'custom': {
-        'label': '自定义 OpenAI 兼容服务',
+        'label': '自定义 OpenAI 兼容服务（LM Studio / vLLM / One-API 等）',
         'base_url': 'http://127.0.0.1:8000/v1',
         'default_model': 'gpt-4o-mini',
         'models': ['gpt-4o-mini'],
@@ -48,6 +76,13 @@ OPENAI_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 DSH_HEADLESS_PROFILE = 'headless'
+VALID_APPROVAL_POLICIES = ('auto_read', 'manual', 'auto_all')
+DEFAULT_APPROVAL_POLICY = 'auto_read'
+
+
+def normalize_approval_policy(value: Any) -> str:
+    val = str(value or '').strip().lower()
+    return val if val in VALID_APPROVAL_POLICIES else DEFAULT_APPROVAL_POLICY
 
 
 def normalize_dsh_profile(value: Any) -> str:
@@ -92,6 +127,37 @@ DEFAULT_CONFIG: dict[str, Any] = {
             'pass_prompt_via_stdin': True,
         },
         'antigravity': {
+            'command': '',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+            'approval_policy': DEFAULT_APPROVAL_POLICY,
+        },
+        'claude': {
+            'command': '',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+        },
+        'gemini': {
+            'command': '',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+        },
+        'opencode': {
+            'command': '',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+        },
+        'aider': {
+            'command': '',
+            'args': [],
+            'timeout': 180,
+            'pass_prompt_via_stdin': True,
+        },
+        'custom': {
             'command': '',
             'args': [],
             'timeout': 180,
@@ -174,6 +240,8 @@ class HarnessConfigStore:
                     item['profile'] = normalize_dsh_profile(raw_profile)
                 else:
                     item['profile'] = str(raw_profile).strip()
+            if 'approval_policy' in defaults:
+                item['approval_policy'] = normalize_approval_policy(entry_in.get('approval_policy'))
             cli_out[cli_key] = item
 
         return {
@@ -289,7 +357,7 @@ class HarnessConfigStore:
 
         if isinstance(patch.get('cli'), dict):
             cli_p = patch['cli']
-            for cli_key in ('codex', 'dsh', 'antigravity'):
+            for cli_key in tuple(DEFAULT_CONFIG['cli'].keys()):
                 if not isinstance(cli_p.get(cli_key), dict):
                     continue
                 ep = cli_p[cli_key]
@@ -311,6 +379,8 @@ class HarnessConfigStore:
                 if 'profile' in target and 'profile' in ep:
                     value = str(ep['profile'] or '').strip()
                     target['profile'] = normalize_dsh_profile(value) if cli_key == 'dsh' else value
+                if 'approval_policy' in target and 'approval_policy' in ep:
+                    target['approval_policy'] = normalize_approval_policy(ep['approval_policy'])
 
         _write_json_atomic(self.config_file, cur)
         return self.public_view(cur)

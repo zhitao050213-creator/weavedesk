@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=34" />
+  <link rel="stylesheet" href="/styles.css?v=39" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -89,6 +89,7 @@
             </div>
           </div>
           <div class="pane-topbar-right">
+            <button type="button" id="btn-open-onboarding" class="chip-btn chip-accent" title="3 步自动扫描并一键接入 DSH / Antigravity / Codex / Claude Code / Gemini / OpenCode / Aider / Ollama / 云端 API">新手接入向导</button>
             <div id="home-system-chips" class="system-chips"></div>
             <button id="btn-expand-home-right" class="pane-restore-pill hidden" data-expand="homeRight" title="展开右侧栏（全局规定 · 记忆库）">
               <span id="pill-home-right-txt">全局规定 · 记忆</span>
@@ -151,6 +152,9 @@
               placeholder="比如：“我想整理毕业论文文献并写综述” 或 “帮我做一个本地习惯复盘工具”…"
               autocomplete="off"
             />
+            <button type="button" class="voice-btn" data-voice-target="home-idea-input" title="语音输入（Ctrl + M）" aria-label="语音输入" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="1.75" width="5" height="8" rx="2.5"/><path d="M3.25 7.75a4.75 4.75 0 0 0 9.5 0"/><line x1="8" y1="12.5" x2="8" y2="14.5"/><line x1="5.75" y1="14.5" x2="10.25" y2="14.5"/></svg>
+            </button>
             <button type="submit" class="idea-hub-send">生成项目草稿 →</button>
           </form>
 
@@ -421,6 +425,9 @@
               aria-label="输入问题"
               autocomplete="off"
             />
+            <button type="button" class="voice-btn" data-voice-target="proj-input-box" title="语音输入（Ctrl + M）" aria-label="语音输入" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="1.75" width="5" height="8" rx="2.5"/><path d="M3.25 7.75a4.75 4.75 0 0 0 9.5 0"/><line x1="8" y1="12.5" x2="8" y2="14.5"/><line x1="5.75" y1="14.5" x2="10.25" y2="14.5"/></svg>
+            </button>
             <button type="submit" id="btn-run-chat" class="composer-send">发送</button>
             <button type="button" id="btn-stop-chat" class="composer-stop hidden" title="断开输出连接，后台取消需要服务端确认">停止</button>
           </form>
@@ -543,6 +550,9 @@
               autocomplete="off"
               required
             />
+            <button type="button" class="voice-btn" data-voice-target="idea-input-box" title="语音输入（Ctrl + M）" aria-label="语音输入" aria-pressed="false">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="1.75" width="5" height="8" rx="2.5"/><path d="M3.25 7.75a4.75 4.75 0 0 0 9.5 0"/><line x1="8" y1="12.5" x2="8" y2="14.5"/><line x1="5.75" y1="14.5" x2="10.25" y2="14.5"/></svg>
+            </button>
             <button type="submit" id="btn-idea-send" class="composer-send">生成项目草稿</button>
           </div>
         </form>
@@ -595,7 +605,10 @@
         </div>
 
         <div class="setting-section">
-          <div class="setting-title">模型与 API 接入（Harness · 仅存本机，永不进 Git）</div>
+          <div class="setting-title-row">
+            <div class="setting-title">模型与 API 接入（Harness · 仅存本机，永不进 Git）</div>
+            <button type="button" id="btn-settings-onboarding" class="chip-btn chip-accent">打开 3 步接入向导</button>
+          </div>
           <form id="form-harness-config" class="harness-config-box form-stack">
             <div class="harness-subcard">
               <div class="harness-subhead">
@@ -677,6 +690,16 @@
                 <label class="field">
                   <span>DSH Profile</span>
                   <input id="harness-cli-dsh-profile" name="cli_dsh_profile" type="text" placeholder="desktop" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Antigravity 权限审核策略</span>
+                  <select id="harness-cli-agy-policy" name="cli_agy_policy">
+                    <option value="auto_read">智能审核（推荐：只读自动放行，动本地文件需确认）</option>
+                    <option value="manual">全部手动审核（每次工具调用均弹窗确认）</option>
+                    <option value="auto_all">全自动放行（无人值守，跳过所有确认）</option>
+                  </select>
                 </label>
               </div>
               <div id="harness-cli-test-msg" class="harness-test-msg"></div>
@@ -924,12 +947,73 @@
     </div>
   </div>
 
+  <!-- Universal Harness Onboarding Wizard Modal (3 Steps) -->
+  <div id="modal-onboarding" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="onboarding-title">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="onboarding-title">新手接入向导 · 3 步连接你手上的任意 Harness / AI</h3>
+          <div class="setting-desc">支持 DeepSeek Harness (DSH)、Antigravity、Codex、Claude Code、Gemini CLI、OpenCode、Aider、Ollama、9 大云端 API 及任意自定义 CLI</div>
+        </div>
+        <button class="modal-close" data-close="modal-onboarding">×</button>
+      </div>
+      <div class="modal-body onboarding-body">
+        <div class="onb-stepper" id="onb-stepper" role="tablist">
+          <button type="button" class="onb-step active" data-onb-step="1">
+            <span class="onb-step-num">1</span>
+            <span>自动体检本机</span>
+          </button>
+          <span class="onb-step-sep">→</span>
+          <button type="button" class="onb-step" data-onb-step="2">
+            <span class="onb-step-num">2</span>
+            <span>一键接入配置</span>
+          </button>
+          <span class="onb-step-sep">→</span>
+          <button type="button" class="onb-step" data-onb-step="3">
+            <span class="onb-step-num">3</span>
+            <span>设为默认开聊</span>
+          </button>
+        </div>
+
+        <div id="onb-stage-1" class="onb-stage">
+          <div class="onb-summary-bar">
+            <span id="onb-scan-summary" class="onb-scan-summary">正在扫描本机已安装的 Harness 与模型通道…</span>
+            <button type="button" id="btn-onb-rescan" class="chip-btn">重新扫描本机</button>
+          </div>
+          <div id="onb-cards-container" class="onb-cards-container"></div>
+          <div class="modal-actions onb-footer">
+            <button type="button" id="btn-onb-skip" class="btn-secondary">跳过，稍后再说</button>
+            <button type="button" id="btn-onb-to-step2" class="btn-primary">下一步：接入所选 Harness →</button>
+          </div>
+        </div>
+
+        <div id="onb-stage-2" class="onb-stage hidden">
+          <div id="onb-step2-panel" class="onb-step2-panel"></div>
+          <div id="onb-step2-msg" class="harness-test-msg"></div>
+          <div class="modal-actions onb-footer">
+            <button type="button" id="btn-onb-back-step1" class="btn-secondary">← 返回重选</button>
+            <button type="button" id="btn-onb-to-step3" class="btn-primary">下一步：设为默认引擎 →</button>
+          </div>
+        </div>
+
+        <div id="onb-stage-3" class="onb-stage hidden">
+          <div id="onb-step3-panel" class="onb-step3-panel"></div>
+          <div id="onb-step3-msg" class="harness-test-msg"></div>
+          <div class="modal-actions onb-footer">
+            <button type="button" id="btn-onb-back-step2" class="btn-secondary">← 返回上一步</button>
+            <button type="button" id="btn-onb-finish" class="btn-primary">完成接入并开始使用</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Floating Calendar Tooltip -->
   <div id="calendar-tooltip" class="cal-tooltip hidden"></div>
 
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=32"></script>
+  <script src="/app.js?v=39"></script>
 </body>
 </html>

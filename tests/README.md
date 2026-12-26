@@ -19,6 +19,8 @@ node --check app/web/app.js
 
 ## Windows 离线验收
 
+Alpha 0.2 在 Windows、Python 3.14 下运行上述三条命令，应用与 Harness 67 项通过，记忆 7 组通过，前端脚本语法通过。覆盖同名新项目目录隔离、引擎继承和跨来源请求拒绝。使用 `python3 -B scripts/build_desktop.py --distpath dist/alpha02-final` 生成文件夹版，执行包内 `WeaveDesk.exe --check-gui --root <空测试目录> --check-file <报告路径>` 验证 WebView2 窗口和首页初始化。此项需要可用的 Windows 用户缓存目录。
+
 在 Windows、Python 3.14.6 上运行上面前两条命令。工作台测试通过本机 HTTP 连接读取 SSE 首段后断开，检查静默中的模拟适配器能收到 `cancel_event`。另覆盖启动前取消、取消后迟到的 `done` 和模拟等待归档锁期间取消。写入前收到取消时，跳过问答、文件关联和实测用量。原件开始写入后，继续完成该轮归档。
 
 Windows 临时路径含 `!` 或 `%` 时，钩子测试在仓库根目录创建带忽略规则的随机临时目录，结束后清理。记忆回归子进程和工作台安装测试用 `GIT_CONFIG_COUNT=0` 隔离宿主注入的编号配置，避免空值恢复时丢失。安装器仍检查路径、Git 跟踪项和忽略规则。

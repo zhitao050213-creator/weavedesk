@@ -9,7 +9,8 @@
 - `adapters/base.py`：定义统一 `BaseAdapter` 协议，提供同步 `run()` 与流式 `run_stream(req, cancel_event=None)`（默认等待完整结果后一次返回，供支持流式的适配器覆写）。
 - `adapters/ollama.py`：本地 Ollama `/api/chat`（含 `stream: true` NDJSON 实时流式与中断取消）与 `/api/tags` 适配器（零 API 费用、支持精确 Token 统计）。
 - `adapters/openai_compat.py`：OpenAI 兼容 `/chat/completions`（含 `stream: true` + `stream_options.include_usage` 实时 SSE 流式与中断取消）与 `/models` 适配器（一套覆盖 DeepSeek、OpenAI、Gemini 兼容端点、OpenRouter 与自定义端点）。
-- `adapters/cli.py`：本地 CLI Harness 适配器（**Codex / DSH / Antigravity**），禁用 `shell=True`、支持超时强杀、支持自定义命令路径与参数模板，并在执行前后自动快照对比工作区，将真实改动的项目文件回传至 `RunResult.changed_files` 并同步写入 `memory.sqlite` 的 `turn_files`（供右侧「已交付文件」展示）。**V0.2 起三端均真实接通非交互单轮执行，模型与推理强度传入实际 CLI 调用并经 CLI 自身目录校验。**
+- `adapters/acp.py`：`agy acp` 双向 stdio JSON-RPC 桥接与本地权限审核策略（`evaluate_permission_policy`），默认采用 `cli.antigravity.approval_policy = "auto_read"`（工作区只读工具与白名单只读命令自动放行并发送 `permission_auto` 状态事件；写入/编辑/删除本地文件、工作区外路径、绕过沙箱及非只读命令必须挂起弹窗由用户确认，支持配置为 `manual` 或 `auto_all`）。
+- `adapters/cli.py`：本地 CLI Harness 适配器，覆盖 **Antigravity / DeepSeek Harness (DSH) / Codex / Claude Code / Gemini CLI / OpenCode / Aider / 通用自定义 CLI (`Custom-CLI`)**，禁用 `shell=True`、支持超时强杀、支持自定义命令路径与 `{prompt}/{model}/{workspace}` 参数模板，为子进程注入 `WEAVEDESK_HARNESS_CHILD=1` 避免项目记忆钩子重复注入或重复归档，并在执行前后自动快照对比工作区，将真实改动的项目文件回传至 `RunResult.changed_files` 并同步写入 `memory.sqlite` 的 `turn_files`（供右侧「已交付文件」展示）。**`config.py` 同时内置 9 套主流 OpenAI 兼容 API 预设（DeepSeek / OpenAI / Gemini / OpenRouter / Kimi Moonshot / 智谱 GLM / 通义千问百炼 / 硅基流动 SiliconFlow / 自定义端点）。**
 - `registry.py`：`HarnessManager` 统一路由（含 `run()` 与 `run_stream()`）、状态探测、连通性检测与真实执行自检 `self_check()`。
 
 ## 三端真机执行（V0.2）
@@ -110,4 +111,4 @@ Windows、Python 3.14.6，仓库根目录离线验收使用 `python3 -B tests/te
 2. **隔离临时项目真机两轮续聊对比**（挂载约 1,200 字虚构参考说明书，第 1 轮记随机口令、第 2 轮同会话续聊回读口令）：
    - **DSH (`deepseek-flash` / `low`)**：第 2 轮 `resumed=True` 且准确返回口令；未缓存新输入 `input_tokens` 从第 1 轮的 **2,180** 降至 **139**（降低 **93.6%**），`cache_read_tokens` 从 **6,272** 升至 **8,448**。
    - **Antigravity (`claude-sonnet-5-5-low`)**：第 2 轮 `resumed=True` 且准确返回口令；`cache_read_tokens` 从第 1 轮的 **0**（首轮加载 `input_tokens=19,941`）升至第 2 轮的 **17,984**，系统说明书与首轮资料上下文绝大部分直接命中缓存读取。
-   - **Codex (`gpt-6.2-sol`)**：实测时本机 ChatGPT 账号处于额度冷却期，适配器已准确解析并透传官方 JSON 错误（`You’ve hit your usage limit... try again at 11:20 PM`），离线单元测试已覆盖 `exec ... resume <thread_id> -` 参数构造与 `cached_input_tokens` 解析。
+   - **Codex (`gpt-6.2-sol` / `medium`)**：Windows 下用 `CodexCLIAdapter.run` 在临时项目发送两轮虚构标识问答。第二轮传回首轮线程 ID，实际返回同一线程 ID 和正确标识。两轮报告总量分别为 17,362 和 34,752 Token，缓存读取分别为 13,312 和 30,663 Token。缓存读取、总量与实际计费需分别核对。

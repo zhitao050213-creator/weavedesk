@@ -20,6 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / 'app'))
 sys.path.insert(0, str(REPO_ROOT / 'memory' / 'src'))
 
+import config as cfg  # noqa: E402
 import decisions  # noqa: E402
 import links  # noqa: E402
 import server  # noqa: E402
@@ -409,6 +410,21 @@ class AppV01Test(unittest.TestCase):
         self.assertIsNotNone(found)
         self.assertEqual(found['stats']['turn_count'], 1)
 
+    def test_new_projects_have_separate_workspaces_and_inherit_the_selected_engine(self):
+        engine = {'active_agent': 'DSH', 'active_model': 'deepseek-flash', 'reasoning_effort': 'low'}
+        _http_json(f'{self.base}/api/projects/weavedesk', method='PATCH', payload=engine)
+        roots = set()
+        for suffix in ('', '/from-idea', ''):
+            _, created = _http_json(f'{self.base}/api/projects{suffix}', method='POST',
+                                    payload={'name': '霜灯', 'title': '霜灯', 'idea': '验证霜灯计划'})
+            project = created['project']
+            root = Path(project['root'])
+            self.assertTrue(root.is_dir())
+            self.assertNotEqual(root, self.root)
+            self.assertNotIn(root, roots)
+            roots.add(root)
+            self.assertEqual({key: project[key] for key in engine}, engine)
+
     def test_idea_draft_only_creates_project_after_confirmation(self):
         endpoint = f'{self.base}/api/projects/from-idea'
         idea = '我想整理本科论文的参考文献并写一份综述'
@@ -761,7 +777,7 @@ class AppV01Test(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(dyn['memory_mode'], 'dynamic')
         self.assertEqual(dyn['budget_preset'], 'standard')
-        self.assertEqual(dyn['budget']['max_chars'], 2500)
+        self.assertEqual(dyn['budget']['max_chars'], cfg.BUDGET_PRESETS['standard'])
         self.assertGreater(dyn['budget']['max_tokens'], 0)
         self.assertEqual(dyn['detected_task_intent'], '概览')
         self.assertEqual(dyn['task_intent'], '概览')
@@ -786,8 +802,8 @@ class AppV01Test(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertEqual(compact['budget_preset'], 'compact')
-        self.assertEqual(compact['budget']['max_chars'], 800)
-        self.assertLessEqual(compact['budget']['used_chars'], 800)
+        self.assertEqual(compact['budget']['max_chars'], cfg.BUDGET_PRESETS['compact'])
+        self.assertLessEqual(compact['budget']['used_chars'], cfg.BUDGET_PRESETS['compact'])
 
         code, classic = _http_json(
             f'{self.base}/api/recall',
@@ -796,7 +812,7 @@ class AppV01Test(unittest.TestCase):
         )
         self.assertEqual(code, 200)
         self.assertEqual(classic['memory_mode'], 'classic')
-        self.assertEqual(classic['budget']['max_chars'], 4500)
+        self.assertEqual(classic['budget']['max_chars'], cfg.BUDGET_PRESETS['detailed'])
         self.assertFalse((classic['hot'] + classic['warm'])[0]['can_expand'])
 
         # 3. Intent override & per-turn view shrink/expand via POST /api/recall and GET /api/projects/<id>
@@ -902,6 +918,119 @@ class AppV01Test(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertEqual(new_sess['skipped_seen_count'], 0)
         self.assertIn('agy-bench#1', [it['turn_uid'] for it in new_sess['hot'] + new_sess['warm']])
+
+    def test_subproject_window_tag_recognition_and_main_isolation(self):
+        # Verify explicit [window_tag] recognition works for both built-in and custom sub-projects,
+        # and does not misclassify redaction tokens like [已脱敏].
+        self.assertEqual(
+            store.infer_window_tag({'0': ['2026-12-27T01:00:00Z', '用户', '[04调度] 调度测试']}, session_id='wd-sub-04-a'),
+            '04调度',
+        )
+        self.assertEqual(
+            store.infer_window_tag({'0': ['2026-12-27T01:00:00Z', '用户', '[08UI设计] 改一下配色']}, session_id='wd-sub-08-a'),
+            '08UI设计',
+        )
+        self.assertEqual(
+            store.infer_window_tag({'0': ['2026-12-27T01:00:00Z', '用户', '[已脱敏] 不是标签']}, session_id='wd-main-a'),
+            '通用',
+        )
+
+        # Create a custom sub-project '08 UI设计' under main project 'weavedesk'
+        code, created = _http_json(
+            f'{self.base}/api/projects',
+            method='POST',
+            payload={'parent_id': 'weavedesk', 'code': '08', 'name': 'UI设计'},
+        )
+        self.assertEqual(code, 201)
+        sub_id = created['project']['id']
+        sub_tag = created['project']['window_tag']
+        self.assertEqual(sub_tag, '08UI设计')
+
+        # Archive a WeaveDesk chat turn inside the custom sub-project
+        from workspace import AppWorkspace
+
+        ws = AppWorkspace(repo_root=self.root, data_dir=self.data_dir, state_file=self.data_dir / 'app_state.json')
+        _, sub_proj = ws._find_project(sub_id)
+        sid, _ = ws._archive_chat_turn(
+            sub_proj,
+            session_id='',
+            prompt='请把冷热记忆卡片间距微调',
+            answer='已记录 08UI设计 卡片间距调整方案。',
+            agent='Antigravity',
+            model='gemini-4-neon',
+        )
+
+        # Sub-project detail sees its own newly archived session & turn
+        code, sub_detail = _http_json(f'{self.base}/api/projects/{sub_id}')
+        self.assertEqual(code, 200)
+        self.assertIn(sid, [s['session_id'] for s in sub_detail['sessions']])
+        self.assertTrue(any('冷热记忆卡片间距' in m['prompt'] for m in sub_detail['messages']))
+
+        # Plan A: Main project excludes sub-project sessions from both session list & project_history
+        code, main_detail = _http_json(f'{self.base}/api/projects/weavedesk')
+        self.assertEqual(code, 200)
+        self.assertNotIn(sid, [s['session_id'] for s in main_detail['sessions']])
+        code, main_hist = _http_json(f'{self.base}/api/projects/weavedesk?project_history=1')
+        self.assertEqual(code, 200)
+        self.assertNotIn(sid, [m['session_id'] for m in main_hist['messages']])
+
+        # Main project's Home latest conversation is NOT hijacked by the sub-project turn
+        code, home = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        main_recent = [r for r in home['recent_conversations'] if r['project_id'] == 'weavedesk']
+        self.assertTrue(main_recent)
+        self.assertNotEqual(main_recent[0]['session_id'], sid)
+
+        # Bridge guard: WEAVEDESK_HARNESS_CHILD=1 or wrapped Antigravity prompt must skip hook double-archiving
+        import bridge as mem_bridge
+
+        orig_env = os.environ.get('WEAVEDESK_HARNESS_CHILD')
+        try:
+            os.environ['WEAVEDESK_HARNESS_CHILD'] = '1'
+            self.assertFalse(mem_bridge.eligible({'cwd': str(self.root)}))
+        finally:
+            if orig_env is None:
+                os.environ.pop('WEAVEDESK_HARNESS_CHILD', None)
+            else:
+                os.environ['WEAVEDESK_HARNESS_CHILD'] = orig_env
+
+    def test_universal_harness_onboarding_catalog_presets_and_rescan(self):
+        code, home = _http_json(f'{self.base}/api/home')
+        self.assertEqual(code, 200)
+        catalog = home['system']['agent_catalog']
+        ids = {a['id'] for a in catalog}
+        for expected in (
+            'Antigravity', 'DSH', 'Codex', 'Claude-Code', 'Gemini-CLI',
+            'OpenCode', 'Aider', 'Custom-CLI', 'Ollama', 'OpenAI-API',
+        ):
+            self.assertIn(expected, ids)
+        dsh_item = next(a for a in catalog if a['id'] == 'DSH')
+        self.assertEqual(dsh_item['category'], 'cli')
+        self.assertTrue(dsh_item['can_login'])
+        self.assertIn('install_hint', dsh_item)
+
+        # Expanded 9 cloud API presets are exposed dynamically via /api/harness/config
+        code, cfg_res = _http_json(f'{self.base}/api/harness/config')
+        self.assertEqual(code, 200)
+        presets = cfg_res['harness']['presets']
+        for key in ('deepseek', 'openai', 'gemini', 'openrouter', 'moonshot', 'zhipu', 'qwen', 'siliconflow', 'custom'):
+            self.assertIn(key, presets)
+
+        # Rescan endpoint refreshes all channels cleanly
+        code, scan = _http_json(f'{self.base}/api/harness/test', method='POST', payload={'provider': 'all'})
+        self.assertEqual(code, 200)
+        self.assertTrue(scan['ok'])
+        self.assertGreaterEqual(len(scan['agent_catalog']), 10)
+
+        # Custom CLI command & args template can be persisted and selected on a project
+        code, upd = _http_json(
+            f'{self.base}/api/harness/config',
+            method='POST',
+            payload={'cli': {'custom': {'command': 'qwen', 'args': '-p {prompt}'}}},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(upd['harness']['cli']['custom']['command'], 'qwen')
+        self.assertEqual(upd['harness']['cli']['custom']['args'], ['-p', '{prompt}'])
 
 
 if __name__ == '__main__':

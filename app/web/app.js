@@ -1,4 +1,4 @@
-/* WeaveDesk V0.1 Frontend — Wired to live local memory/decisions/explainable recall APIs */
+/* WeaveDesk local workspace */
 
 const EFFORT_LABELS = { off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大' };
 const CUSTOM_MODEL_SENTINEL = '__ADD_CUSTOM_MODEL__';
@@ -213,12 +213,14 @@ function renderMarkdown(text) {
     const line = lines[i];
 
     // Fenced code block (preserves ASCII art / diagrams with horizontal scroll, zero wrapping)
-    const fenceMatch = line.match(/^```([\w-]*)\s*$/);
+    const fenceMatch = line.match(/^(`{3,})([^\n]*)$/);
     if (fenceMatch) {
-      const lang = fenceMatch[1] || '';
+      const fenceLen = fenceMatch[1].length;
+      const lang = (fenceMatch[2] || '').trim().split(/\s+/)[0] || '';
+      const closeRe = new RegExp(`^\`{${fenceLen},}\\s*$`);
       const buf = [];
       i += 1;
-      while (i < lines.length && !/^```\s*$/.test(lines[i])) {
+      while (i < lines.length && !closeRe.test(lines[i])) {
         buf.push(lines[i]);
         i += 1;
       }
@@ -313,19 +315,23 @@ function renderMarkdown(text) {
       continue;
     }
 
-    // Paragraph (coalesce consecutive plain lines)
+    // Paragraph (coalesce consecutive plain lines; always consume at least one line to prevent loops)
     const pLines = [];
-    while (
-      i < lines.length &&
-      lines[i].trim() &&
-      !/^```/.test(lines[i]) &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
-      !/^>\s?/.test(lines[i]) &&
-      !/^\s*([-*_])\1{2,}\s*$/.test(lines[i]) &&
-      !/^\s*[-*•]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i])
-    ) {
-      pLines.push(lines[i]);
+    while (i < lines.length) {
+      const cur = lines[i];
+      if (
+        pLines.length > 0 &&
+        (!cur.trim() ||
+          /^`{3,}/.test(cur) ||
+          /^(#{1,4})\s+.+$/.test(cur) ||
+          /^>\s?/.test(cur) ||
+          /^\s*([-*_])\1{2,}\s*$/.test(cur) ||
+          /^\s*[-*•]\s+/.test(cur) ||
+          /^\s*\d+\.\s+/.test(cur))
+      ) {
+        break;
+      }
+      pLines.push(cur);
       i += 1;
     }
     out.push(`<p class="md-p">${pLines.map(renderInlineMd).join('<br />')}</p>`);
@@ -554,7 +560,7 @@ function updateHomeCollapseHints(data) {
   const mems = data.memories || [];
   const hotCnt = mems.filter((m) => m.memory_tier === 'hot').length;
   const calTok = data.calendar?.total_tokens || 0;
-  const readyAgents = (data.system?.agents || []).filter((a) => a.ready).length;
+  const readyAgents = state.agentCatalog.filter((agent) => agent.can_execute ?? agent.ready).length;
   const totalAgents = (data.system?.agents || []).length;
   const hasConflict = (ov.attention_projects || 0) > 0;
 
@@ -614,8 +620,8 @@ function renderHome(data) {
 
   const readyAgents = (data.system?.agents || []).filter((a) => a.ready).length;
   $('home-system-chips').innerHTML = `
-    <span class="sys-chip">已接入 Agent ${readyAgents}/${(data.system?.agents || []).length}</span>
-    <span class="sys-chip">${data.system?.ollama_online ? 'Ollama 在线' : '纯标准库运行'}</span>
+    <span class="sys-chip">可用引擎 ${readyAgents}/${state.agentCatalog.length}</span>
+    ${data.system?.ollama_online ? '<span class="sys-chip">Ollama 在线</span>' : ''}
   `;
 
   // Date filter button
@@ -950,13 +956,23 @@ function renderHarnessSettings(harnessCfg) {
 
   if (olUrl) olUrl.value = ol.base_url || 'http://127.0.0.1:11434';
   if (olModel) olModel.value = ol.default_model || 'qwen2.5:1.5b';
-  if (oaPreset) oaPreset.value = oa.preset || 'deepseek';
+  if (oaPreset) {
+    const presets = harnessCfg.presets || {};
+    const keys = Object.keys(presets);
+    if (keys.length) {
+      oaPreset.innerHTML = keys
+        .map((k) => `<option value="${escapeHtml(k)}">${escapeHtml(presets[k]?.label || k)}</option>`)
+        .join('');
+    }
+    oaPreset.value = oa.preset || 'deepseek';
+  }
   if (oaUrl) oaUrl.value = oa.base_url || 'https://api.deepseek.com/v1';
   if (oaModel) oaModel.value = oa.default_model || 'deepseek-chat';
   if (oaKey) oaKey.value = '';
   const cli = harnessCfg.cli || {};
   if ($('harness-cli-codex')) $('harness-cli-codex').value = cli.codex?.command || '';
   if ($('harness-cli-agy')) $('harness-cli-agy').value = cli.antigravity?.command || '';
+  if ($('harness-cli-agy-policy')) $('harness-cli-agy-policy').value = cli.antigravity?.approval_policy || 'auto_read';
   if ($('harness-cli-dsh')) $('harness-cli-dsh').value = cli.dsh?.command || '';
   if ($('harness-cli-dsh-profile')) $('harness-cli-dsh-profile').value = cli.dsh?.profile || 'desktop';
   if (keyStatus) {
@@ -1521,20 +1537,20 @@ function syncAgentModelSelectors(agentId, modelName, effort) {
   if (chosenModel && !models.includes(chosenModel)) {
     models.unshift(chosenModel);
   }
+  const modelLabels = activeAgentObj.model_labels || {};
   modelSel.innerHTML =
-    models.map((m) => `<option value="${escapeHtml(m)}" ${m === chosenModel ? 'selected' : ''}>${escapeHtml(m)}</option>`).join('') +
+    models
+      .map((m) => {
+        const label = modelLabels[m] ? `${modelLabels[m]} (${m})` : m;
+        return `<option value="${escapeHtml(m)}" ${m === chosenModel ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+      })
+      .join('') +
     `<option value="${CUSTOM_MODEL_SENTINEL}">＋ 自定义模型…</option>`;
 
   const canExecute = activeAgentObj.can_execute ?? activeAgentObj.ready;
   dot.classList.toggle('offline', !canExecute);
 
-  const effortOptions = activeAgentObj.supports_effort ? activeAgentObj.efforts || [] : [];
-  const selectedEffort = [
-    agentId === activeAgentObj.id && effort,
-    activeAgentObj.default_effort,
-    activeAgentObj.detected_effort,
-    effortOptions[0],
-  ].find(level => effortOptions.includes(level));
+  const { effortOptions, selectedEffort } = modelEfforts(activeAgentObj, chosenModel, agentId === activeAgentObj.id && effort);
   effortSel.innerHTML = effortOptions
     .map(level => `<option value="${escapeHtml(level)}">${escapeHtml(EFFORT_LABELS[level] || level)}</option>`)
     .join('');
@@ -1546,8 +1562,9 @@ function syncAgentModelSelectors(agentId, modelName, effort) {
   const statusBadge = canExecute
     ? `<span class="engine-status-pill online">● 在线</span>`
     : `<span class="engine-status-pill offline">○ 待连接</span>`;
+  const chosenLabel = modelLabels[chosenModel] || chosenModel;
   $('proj-engine-text').innerHTML = `
-    <div class="engine-main-line">${escapeHtml(activeAgentObj.name)} · ${escapeHtml(chosenModel)}</div>
+    <div class="engine-main-line">${escapeHtml(activeAgentObj.name)} · ${escapeHtml(chosenLabel)}</div>
     <div class="engine-sub-line">${effortBadge}${statusBadge}</div>
   `;
 }
@@ -1657,7 +1674,7 @@ function updateSavingsHint(tcOverride = null, recallOverride = null) {
   }
   const cacheRead = Number(tc.cache_read_tokens || 0);
   if (cacheRead > 0) {
-    parts.push(`本轮续聊命中缓存 ${cacheRead.toLocaleString('zh-CN')} tok`);
+    parts.push(`本轮缓存读取 ${cacheRead.toLocaleString('zh-CN')} tok`);
   }
   const skipped = Number(recall.skipped_seen_count || 0);
   if (skipped > 0) {
@@ -2968,7 +2985,10 @@ function wireEvents() {
         },
         cli: {
           codex: { command: ($('harness-cli-codex')?.value || '').trim() },
-          antigravity: { command: ($('harness-cli-agy')?.value || '').trim() },
+          antigravity: {
+            command: ($('harness-cli-agy')?.value || '').trim(),
+            approval_policy: $('harness-cli-agy-policy')?.value || 'auto_read',
+          },
           dsh: {
             command: ($('harness-cli-dsh')?.value || '').trim(),
             profile: ($('harness-cli-dsh-profile')?.value || '').trim(),
@@ -3587,6 +3607,8 @@ function wireEvents() {
         error.textContent = '请先选择 Agent 和模型。';
         return;
       }
+      // Clear composer immediately on send so sent messages never linger in the input box.
+      box.value = '';
       setComposerBusy(true);
       stopChatBtn.disabled = false;
       stopChatBtn.classList.remove('hidden');
@@ -3608,6 +3630,7 @@ function wireEvents() {
         <div class="msg-row ai">
           <div class="msg-bubble md-content streaming-bubble">
             <div class="streaming-status" role="status">正在组装记忆与全局规定…</div>
+            <div class="streaming-permissions"></div>
             <div class="streaming-text"></div>
           </div>
         </div>`;
@@ -3618,6 +3641,7 @@ function wireEvents() {
         streamEl.scrollTop = streamEl.scrollHeight;
       }
       const statusNode = livePair.querySelector('.streaming-status');
+      const permNode = livePair.querySelector('.streaming-permissions');
       const textNode = livePair.querySelector('.streaming-text');
 
       let accText = '';
@@ -3693,6 +3717,81 @@ function wireEvents() {
             }
           } else if (evName === 'status') {
             if (statusNode) statusNode.textContent = payload.message || '执行中…';
+          } else if (evName === 'permission_auto') {
+            if (statusNode && !accText) {
+              const tName = payload.tool_name || '只读操作';
+              const tTitle = payload.title && payload.title !== tName ? ` · ${payload.title}` : '';
+              const cnt = Number(payload.count || 0);
+              const suffix = cnt > 0 ? `（本轮已自动放行 ${cnt} 项只读）` : '';
+              statusNode.classList.remove('hidden');
+              statusNode.textContent = `自动审核放行：${tName}${tTitle}${suffix}`;
+            }
+          } else if (evName === 'permission_request') {
+            if (current()) runChatBtn.textContent = '等待授权…';
+            if (statusNode) {
+              statusNode.classList.remove('hidden');
+              statusNode.textContent = payload.reason
+                ? `需要你审核（${payload.reason}），确认后继续执行…`
+                : '需要你在下方确认工具权限后继续执行…';
+            }
+            if (permNode && payload.request_id) {
+              const card = document.createElement('div');
+              card.className = 'perm-card';
+              card.dataset.permId = payload.request_id;
+              const opts = Array.isArray(payload.options) ? payload.options : [];
+              const detailText = payload.detail || payload.title || '';
+              const reasonHtml = payload.reason ? `<span class="perm-reason">${escapeHtml(payload.reason)}</span>` : '';
+              card.innerHTML = `
+                <div class="perm-head">
+                  <span class="perm-badge">需要审核</span>
+                  <span class="perm-tool">${escapeHtml(payload.tool_name || '工具调用')}</span>
+                  ${reasonHtml}
+                </div>
+                ${detailText ? `<div class="perm-detail">${escapeHtml(detailText)}</div>` : ''}
+                <div class="perm-actions">
+                  ${opts
+                    .map((opt) => {
+                      const isAllow = /^allow/i.test(opt.kind || '') || /^allow/i.test(opt.option_id || '');
+                      const cls = isAllow ? 'btn-primary perm-opt-btn' : 'btn-secondary perm-opt-btn';
+                      return `<button type="button" class="${cls}" data-opt-id="${escapeHtml(opt.option_id || '')}">${escapeHtml(opt.name || opt.option_id || '确认')}</button>`;
+                    })
+                    .join('')}
+                </div>`;
+              card.querySelectorAll('.perm-opt-btn').forEach((btn) => {
+                btn.addEventListener('click', async () => {
+                  const optId = btn.dataset.optId || '';
+                  card.querySelectorAll('.perm-opt-btn').forEach((b) => {
+                    b.disabled = true;
+                  });
+                  btn.textContent = '提交中…';
+                  try {
+                    await apiSend('POST', '/api/chat/permission', {
+                      request_id: payload.request_id,
+                      option_id: optId,
+                    });
+                  } catch (err) {
+                    card.querySelectorAll('.perm-opt-btn').forEach((b) => {
+                      b.disabled = false;
+                    });
+                    if (error) error.textContent = `提交授权失败：${err.message}`;
+                  }
+                });
+              });
+              permNode.appendChild(card);
+              if (current() && streamEl) streamEl.scrollTop = streamEl.scrollHeight;
+            }
+          } else if (evName === 'permission_resolved') {
+            if (current()) runChatBtn.textContent = '执行中…';
+            if (statusNode) statusNode.textContent = '已处理授权，继续执行…';
+            const card = permNode?.querySelector(`.perm-card[data-perm-id="${CSS.escape(payload.request_id || '')}"]`);
+            if (card) {
+              const isAllow = /^allow/i.test(payload.kind || '') || /^allow/i.test(payload.option_id || '');
+              card.classList.add(isAllow ? 'is-allowed' : 'is-denied');
+              const actions = card.querySelector('.perm-actions');
+              if (actions) {
+                actions.innerHTML = `<span class="perm-result-tag">${isAllow ? '✓ ' : '✕ '}${escapeHtml(payload.option_name || payload.option_id || '已处理')}</span>`;
+              }
+            }
           } else if (evName === 'delta') {
             if (!payload.text) return;
             if (current()) runChatBtn.textContent = '生成中…';
@@ -3753,13 +3852,15 @@ function wireEvents() {
           statusNode.textContent = '部分输出';
         } else {
           livePair.remove();
+          if (!cancelled && !box.value) {
+            box.value = originalInput;
+          }
         }
         error.textContent = notice;
         if (streamErr) renderChatErrorActions(agent, streamErrCode, streamErr);
         return;
       }
 
-      if (box.value === originalInput) box.value = '';
       state.activeSessionId = donePayload.session_id || state.activeSessionId;
       state.focusTurnUid = donePayload.turn?.turn_uid || '';
       statusNode.classList.remove('hidden');
@@ -3977,13 +4078,814 @@ function startIdeaPlaceholderCarousel() {
   }, 3600);
 }
 
+/* ==================== VOICE INPUT (WEB SPEECH API + CTRL+M) ==================== */
+const voiceState = {
+  recognition: null,
+  activeInput: null,
+  activeBtn: null,
+  prefixText: '',
+  finalText: '',
+  listening: false,
+};
+
+function getSpeechRecognitionCtor() {
+  return window.SpeechRecognition || window.webkitSpeechRecognition || null;
+}
+
+function showVoiceFeedback(inputEl, message) {
+  if (!message) return;
+  if (inputEl && inputEl.id === 'proj-input-box' && $('proj-recall-error')) {
+    $('proj-recall-error').textContent = message;
+    return;
+  }
+  if (inputEl && inputEl.id === 'idea-input-box' && $('idea-error')) {
+    $('idea-error').textContent = message;
+    return;
+  }
+  const badge = $('home-idea-badge');
+  if (badge) {
+    if (!badge.dataset.defaultText) badge.dataset.defaultText = badge.textContent;
+    badge.textContent = message;
+    clearTimeout(badge._voiceTimer);
+    badge._voiceTimer = setTimeout(() => {
+      badge.textContent = badge.dataset.defaultText || '零门槛 · 说句大白话就能开始';
+    }, 5000);
+  }
+}
+
+function clearVoiceFeedback(inputEl) {
+  if (inputEl && inputEl.id === 'proj-input-box' && $('proj-recall-error')) {
+    if (/语音|麦克风|Win \+ H|Fn/.test($('proj-recall-error').textContent || '')) {
+      $('proj-recall-error').textContent = '';
+    }
+  } else if (inputEl && inputEl.id === 'idea-input-box' && $('idea-error')) {
+    if (/语音|麦克风|Win \+ H|Fn/.test($('idea-error').textContent || '')) {
+      $('idea-error').textContent = '';
+    }
+  }
+}
+
+function setVoiceBtnListening(btn, listening) {
+  if (!btn) return;
+  btn.classList.toggle('is-listening', listening);
+  btn.setAttribute('aria-pressed', listening ? 'true' : 'false');
+  btn.title = listening ? '正在聆听，再次点击或按 Ctrl + M 停止' : '语音输入（Ctrl + M）';
+}
+
+function stopVoiceInput() {
+  if (!voiceState.recognition) return;
+  try {
+    voiceState.recognition.stop();
+  } catch (_) {
+    // ignore stop race
+  }
+}
+
+async function toggleVoiceInput(targetId, btnEl) {
+  const inputEl = $(targetId);
+  if (!inputEl) return;
+
+  // Inside Windows desktop WebView2, invoke native Windows Voice Typing (Win+H)
+  // because standalone WebView2 Runtime omits Chromium's proprietary Web Speech API keys.
+  if (window.pywebview?.api?.start_native_dictation) {
+    clearVoiceFeedback(inputEl);
+    inputEl.focus();
+    try {
+      const nativeRes = await window.pywebview.api.start_native_dictation();
+      if (nativeRes && nativeRes.ok) {
+        return;
+      }
+    } catch (_) {
+      // Fall through to Web Speech API
+    }
+  }
+
+  if (voiceState.listening) {
+    const sameTarget = voiceState.activeInput === inputEl;
+    stopVoiceInput();
+    if (sameTarget) return;
+  }
+
+  const SpeechCtor = getSpeechRecognitionCtor();
+  const isMac = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || '');
+  const sysHint = isMac ? '按两下 Fn 键' : '按 Win + H';
+  if (!SpeechCtor) {
+    showVoiceFeedback(inputEl, `当前窗口不支持网页语音 API，可直接${sysHint}使用系统语音输入`);
+    return;
+  }
+
+  clearVoiceFeedback(inputEl);
+  const rec = new SpeechCtor();
+  rec.lang = 'zh-CN';
+  rec.continuous = true;
+  rec.interimResults = true;
+
+  const existing = inputEl.value || '';
+  voiceState.recognition = rec;
+  voiceState.activeInput = inputEl;
+  voiceState.activeBtn = btnEl || document.querySelector(`.voice-btn[data-voice-target="${targetId}"]`);
+  voiceState.prefixText = existing && !/\s$/.test(existing) ? `${existing} ` : existing;
+  voiceState.finalText = '';
+  voiceState.listening = true;
+  setVoiceBtnListening(voiceState.activeBtn, true);
+  inputEl.focus();
+
+  rec.onresult = (ev) => {
+    let interim = '';
+    let finals = '';
+    for (let i = 0; i < ev.results.length; i += 1) {
+      const part = ev.results[i][0]?.transcript || '';
+      if (ev.results[i].isFinal) {
+        finals += part;
+      } else {
+        interim += part;
+      }
+    }
+    voiceState.finalText = finals;
+    const nextVal = `${voiceState.prefixText}${finals}${interim}`.trimStart();
+    inputEl.value = nextVal;
+    inputEl.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+
+  rec.onerror = (ev) => {
+    const code = ev?.error || '';
+    if (code === 'aborted' || code === 'no-speech') return;
+    let msg = `语音识别失败（${code || '未知错误'}），也可直接${sysHint}使用系统语音输入`;
+    if (code === 'not-allowed' || code === 'service-not-allowed') {
+      msg = `未获得麦克风权限，请在系统隐私设置中允许访问麦克风，或${sysHint}使用系统语音输入`;
+    } else if (code === 'audio-capture') {
+      msg = '未检测到可用麦克风，请检查麦克风设备连接';
+    } else if (code === 'network') {
+      msg = `浏览器语音服务连接失败（需联网/代理），可直接${sysHint}使用系统自带语音输入`;
+    }
+    showVoiceFeedback(inputEl, msg);
+  };
+
+  rec.onend = () => {
+    setVoiceBtnListening(voiceState.activeBtn, false);
+    if (voiceState.activeInput === inputEl) {
+      voiceState.listening = false;
+      voiceState.recognition = null;
+      voiceState.activeInput = null;
+      voiceState.activeBtn = null;
+      inputEl.focus();
+    }
+  };
+
+  try {
+    rec.start();
+  } catch (err) {
+    setVoiceBtnListening(voiceState.activeBtn, false);
+    voiceState.listening = false;
+    voiceState.recognition = null;
+    showVoiceFeedback(inputEl, `无法启动语音识别：${err.message || err}`);
+  }
+}
+
+function resolveDefaultVoiceTarget() {
+  const active = document.activeElement;
+  if (active && active.id && document.querySelector(`.voice-btn[data-voice-target="${active.id}"]`)) {
+    return active.id;
+  }
+  if (state.view === 'project' && $('proj-input-box')) return 'proj-input-box';
+  if (state.view === 'idea' && $('idea-input-box')) return 'idea-input-box';
+  return 'home-idea-input';
+}
+
+function wireVoiceInputs() {
+  document.querySelectorAll('.voice-btn[data-voice-target]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      toggleVoiceInput(btn.dataset.voiceTarget || '', btn);
+    });
+  });
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.ctrlKey && !ev.metaKey && !ev.altKey && (ev.key === 'm' || ev.key === 'M')) {
+      ev.preventDefault();
+      const targetId = resolveDefaultVoiceTarget();
+      const btn = document.querySelector(`.voice-btn[data-voice-target="${targetId}"]`);
+      toggleVoiceInput(targetId, btn);
+    }
+  });
+}
+
+/* ==================== UNIVERSAL HARNESS ONBOARDING WIZARD ==================== */
+const ONBOARDING_STORAGE_KEY = 'weavedesk_onboarding_done_v1';
+const CUSTOM_CLI_TEMPLATES = [
+  { id: 'qwen', label: 'Qwen Code (qwen)', command: 'qwen', args: ['-p', '{prompt}'] },
+  { id: 'goose', label: 'Goose (goose)', command: 'goose', args: ['run', '-t', '{prompt}'] },
+  { id: 'cline', label: 'Cline CLI (cline)', command: 'cline', args: ['{prompt}'] },
+  { id: 'generic', label: '通用 stdin CLI', command: '', args: [] },
+];
+
+const onbState = {
+  step: 1,
+  selectedId: '',
+  autoChecked: false,
+};
+
+function _onbCatalog() {
+  return Array.isArray(state.agentCatalog) ? state.agentCatalog : [];
+}
+
+function _onbAgentById(id) {
+  const list = _onbCatalog();
+  return list.find((a) => a.id === id) || list[0] || null;
+}
+
+function _onbStatusMeta(agent) {
+  if (agent.can_execute) return { cls: 'is-ready', text: '● 已就绪' };
+  if (agent.installed || agent.ready) return { cls: 'is-pending', text: '● 已安装 · 待登录' };
+  return { cls: 'is-missing', text: '○ 未安装' };
+}
+
+function _onbPickInitialAgent() {
+  const list = _onbCatalog();
+  if (!list.length) return 'DSH';
+  const cur = list.find((a) => a.id === onbState.selectedId);
+  if (cur) return cur.id;
+  const ready = list.find((a) => a.can_execute);
+  if (ready) return ready.id;
+  const installed = list.find((a) => a.installed);
+  if (installed) return installed.id;
+  return list[0].id;
+}
+
+function setOnboardingStep(step) {
+  onbState.step = step;
+  for (const s of [1, 2, 3]) {
+    const el = $(`onb-stage-${s}`);
+    if (el) el.classList.toggle('hidden', s !== step);
+  }
+  document.querySelectorAll('#onb-stepper .onb-step').forEach((btn) => {
+    const n = Number(btn.dataset.onbStep || 0);
+    btn.classList.toggle('active', n === step);
+    btn.classList.toggle('done', n < step);
+  });
+  if (step === 1) renderOnboardingStep1();
+  if (step === 2) renderOnboardingStep2();
+  if (step === 3) renderOnboardingStep3();
+}
+
+function renderOnboardingStep1() {
+  const list = _onbCatalog();
+  onbState.selectedId = _onbPickInitialAgent();
+  const readyCnt = list.filter((a) => a.can_execute).length;
+  const installedCnt = list.filter((a) => a.installed && !a.can_execute).length;
+  const summaryEl = $('onb-scan-summary');
+  if (summaryEl) {
+    summaryEl.textContent =
+      readyCnt > 0
+        ? `已扫描本机 ${list.length} 个通道：${readyCnt} 个已就绪${installedCnt ? `，${installedCnt} 个已安装待登录` : ''}。点击任意一个即可查看或配置接入：`
+        : `已扫描本机 ${list.length} 个通道：当前暂无已就绪引擎${installedCnt ? `（${installedCnt} 个已安装待登录）` : ''}。点选你手上的任意一个，下一步一键点亮：`;
+  }
+
+  const groups = [
+    { title: '本地 Agent Harness（CLI）', items: list.filter((a) => (a.category || 'cli') === 'cli') },
+    { title: '零费用本机模型', items: list.filter((a) => a.category === 'local') },
+    { title: '云端 API（零安装，填 Key 即用）', items: list.filter((a) => a.category === 'api') },
+  ].filter((g) => g.items.length > 0);
+
+  const container = $('onb-cards-container');
+  if (!container) return;
+  container.innerHTML = groups
+    .map(
+      (g) => `
+      <div>
+        <div class="onb-group-title">${escapeHtml(g.title)}</div>
+        <div class="onb-grid">
+          ${g.items
+            .map((a) => {
+              const st = _onbStatusMeta(a);
+              const sel = a.id === onbState.selectedId ? 'is-selected' : '';
+              return `
+                <button type="button" class="onb-card ${sel}" data-onb-agent="${escapeHtml(a.id)}">
+                  <div class="onb-card-head">
+                    <span class="onb-card-name">${escapeHtml(a.name || a.id)}</span>
+                    <span class="onb-pill ${st.cls}">${st.text}</span>
+                  </div>
+                  <div class="onb-card-desc">${escapeHtml(a.tagline || a.detail || '')}</div>
+                </button>`;
+            })
+            .join('')}
+        </div>
+      </div>`
+    )
+    .join('');
+
+  container.querySelectorAll('.onb-card').forEach((card) => {
+    card.addEventListener('click', () => {
+      onbState.selectedId = card.dataset.onbAgent || onbState.selectedId;
+      container.querySelectorAll('.onb-card').forEach((c) => {
+        c.classList.toggle('is-selected', c.dataset.onbAgent === onbState.selectedId);
+      });
+    });
+    card.addEventListener('dblclick', () => {
+      onbState.selectedId = card.dataset.onbAgent || onbState.selectedId;
+      setOnboardingStep(2);
+    });
+  });
+}
+
+function _onbSetMsg(elId, text, cls = '') {
+  const el = $(elId);
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = `harness-test-msg ${cls}`.trim();
+}
+
+function _onbSyncCatalog(catalog, harnessCfg) {
+  if (Array.isArray(catalog) && catalog.length) {
+    state.agentCatalog = catalog;
+    if (state.homeData?.system) {
+      state.homeData.system.agent_catalog = catalog;
+      state.homeData.system.agents = catalog;
+      renderSettingsInfo(state.homeData.system);
+    }
+    if (state.projectData) {
+      state.projectData.agent_catalog = catalog;
+      renderEngineSelectors(state.projectData.project, catalog);
+    }
+  }
+  if (harnessCfg) {
+    renderHarnessSettings(harnessCfg);
+  }
+}
+
+function renderOnboardingStep2() {
+  const agent = _onbAgentById(onbState.selectedId);
+  const panel = $('onb-step2-panel');
+  if (!agent || !panel) return;
+  _onbSetMsg('onb-step2-msg', '');
+  const st = _onbStatusMeta(agent);
+  const cfg = state.harnessConfig || {};
+
+  if ((agent.category || 'cli') === 'cli') {
+    const cliKey = agent.cli_key || 'dsh';
+    const cliEntry = (cfg.cli && cfg.cli[cliKey]) || {};
+    const cmdVal = cliEntry.command || agent.resolved_path || '';
+    const argsVal = Array.isArray(cliEntry.args) ? cliEntry.args.join(' ') : '';
+    const agyPolicy = cliEntry.approval_policy || 'auto_read';
+
+    const installBtnHtml = agent.can_install
+      ? `<button type="button" id="btn-onb-install" class="chip-btn chip-accent">${agent.installed ? '已检测到 · 重新配置' : `一键安装 ${escapeHtml(agent.name)}`}</button>`
+      : '';
+    const loginBoxHtml = agent.can_login
+      ? `
+        <div class="onb-action-box">
+          <div class="onb-action-head">
+            <span class="onb-action-title">第二步 · 完成一次账号登录授权</span>
+            <button type="button" id="btn-onb-login" class="chip-btn chip-accent">打开终端一键登录</button>
+          </div>
+          <div class="setting-desc">${escapeHtml(agent.login_hint || '弹出本机终端完成首次登录后回到织台点击测通即可。')}</div>
+        </div>`
+      : '';
+    const policyBoxHtml =
+      cliKey === 'antigravity'
+        ? `
+          <label class="field">
+            <span>权限审核策略（推荐默认，像 Antigravity 本体一样只读自动放行）</span>
+            <select id="onb-agy-policy">
+              <option value="auto_read" ${agyPolicy === 'auto_read' ? 'selected' : ''}>智能审核（推荐：只读自动放行，动本地文件需确认）</option>
+              <option value="manual" ${agyPolicy === 'manual' ? 'selected' : ''}>全部手动审核（每次工具调用均弹窗确认）</option>
+              <option value="auto_all" ${agyPolicy === 'auto_all' ? 'selected' : ''}>全自动放行（无人值守）</option>
+            </select>
+          </label>`
+        : '';
+    const customBoxHtml =
+      cliKey === 'custom'
+        ? `
+          <div class="onb-template-chips">
+            <span class="setting-desc">快捷模板：</span>
+            ${CUSTOM_CLI_TEMPLATES.map((t) => `<button type="button" class="chip-btn onb-tpl-btn" data-tpl-id="${t.id}">${escapeHtml(t.label)}</button>`).join('')}
+          </div>
+          <label class="field">
+            <span>参数模板（支持 {prompt} / {model} / {workspace}，留空则通过 stdin 传提问）</span>
+            <input id="onb-cli-args" type="text" value="${escapeHtml(argsVal)}" placeholder="例如：-p {prompt}" />
+          </label>`
+        : '';
+
+    panel.innerHTML = `
+      <div class="onb-banner">
+        <div>
+          <strong>${escapeHtml(agent.name || agent.id)}</strong>
+          <div class="setting-desc">${escapeHtml(agent.detail || agent.tagline || '')}</div>
+        </div>
+        <span class="onb-pill ${st.cls}">${st.text}</span>
+      </div>
+
+      <div class="onb-action-box">
+        <div class="onb-action-head">
+          <span class="onb-action-title">第一步 · 确认本机已安装命令行</span>
+          ${installBtnHtml}
+        </div>
+        <div class="setting-desc">${escapeHtml(agent.install_hint || '')}</div>
+        <label class="field">
+          <span>可执行文件路径（留空自动探测）</span>
+          <input id="onb-cli-cmd" type="text" value="${escapeHtml(cmdVal)}" placeholder="留空自动探测本机路径，或粘贴完整可执行文件路径" />
+        </label>
+        ${customBoxHtml}
+        ${policyBoxHtml}
+      </div>
+
+      ${loginBoxHtml}
+
+      <div class="onb-action-box">
+        <div class="onb-action-head">
+          <span class="onb-action-title">${agent.can_login ? '第三步' : '第二步'} · 保存配置并测通</span>
+          <button type="button" id="btn-onb-test" class="btn-primary">保存并测通此 Harness</button>
+        </div>
+        <div class="setting-desc">点击后将保存路径/策略并立即检测该 Harness 是否可正常响应。</div>
+      </div>`;
+
+    panel.querySelectorAll('.onb-tpl-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tpl = CUSTOM_CLI_TEMPLATES.find((t) => t.id === btn.dataset.tplId);
+        if (!tpl) return;
+        if ($('onb-cli-cmd')) $('onb-cli-cmd').value = tpl.command;
+        if ($('onb-cli-args')) $('onb-cli-args').value = tpl.args.join(' ');
+      });
+    });
+
+    const installBtn = $('btn-onb-install');
+    if (installBtn) {
+      installBtn.addEventListener('click', async () => {
+        installBtn.disabled = true;
+        _onbSetMsg('onb-step2-msg', `正在一键安装/配置 ${agent.name}（请稍候，最长可能需要 1~2 分钟）…`);
+        try {
+          const res = await apiSend('POST', '/api/harness/install-cli', { agent: cliKey, open_login: false });
+          _onbSyncCatalog(res.agent_catalog, res.config);
+          renderOnboardingStep2();
+          _onbSetMsg('onb-step2-msg', `✓ ${res.message || '安装配置成功'}`, 'is-ok');
+        } catch (err) {
+          _onbSetMsg('onb-step2-msg', `安装提示：${err.message}`, 'is-err');
+        } finally {
+          installBtn.disabled = false;
+        }
+      });
+    }
+
+    const loginBtn = $('btn-onb-login');
+    if (loginBtn) {
+      loginBtn.addEventListener('click', async () => {
+        loginBtn.disabled = true;
+        _onbSetMsg('onb-step2-msg', `正在打开 ${agent.name} 登录终端…`);
+        try {
+          const cmd = ($('onb-cli-cmd')?.value || '').trim();
+          if (cmd) {
+            await apiSend('POST', '/api/harness/config', { cli: { [cliKey]: { command: cmd } } });
+          }
+          const res = await apiSend('POST', '/api/harness/open-cli-login', { agent: cliKey });
+          _onbSetMsg('onb-step2-msg', `✓ ${res.message || '已打开终端，完成登录后点击下方测通'}`, 'is-ok');
+        } catch (err) {
+          _onbSetMsg('onb-step2-msg', `打开登录终端失败：${err.message}`, 'is-err');
+        } finally {
+          loginBtn.disabled = false;
+        }
+      });
+    }
+
+    const testBtn = $('btn-onb-test');
+    if (testBtn) {
+      testBtn.addEventListener('click', async () => {
+        testBtn.disabled = true;
+        _onbSetMsg('onb-step2-msg', `正在保存并探测 ${agent.name}…`);
+        try {
+          const patchEntry = { command: ($('onb-cli-cmd')?.value || '').trim() };
+          if (cliKey === 'custom' && $('onb-cli-args')) {
+            patchEntry.args = ($('onb-cli-args').value || '').trim();
+          }
+          if (cliKey === 'antigravity' && $('onb-agy-policy')) {
+            patchEntry.approval_policy = $('onb-agy-policy').value || 'auto_read';
+          }
+          const saved = await apiSend('POST', '/api/harness/config', { cli: { [cliKey]: patchEntry } });
+          _onbSyncCatalog(saved.agent_catalog, saved.harness);
+          const tested = await apiSend('POST', '/api/harness/test', { provider: cliKey });
+          _onbSyncCatalog(tested.agent_catalog, saved.harness);
+          renderOnboardingStep2();
+          _onbSetMsg(
+            'onb-step2-msg',
+            `${tested.ok ? '✓ 已就绪 · ' : '⚠ 尚未就绪 · '}${tested.detail || ''}`,
+            tested.ok ? 'is-ok' : 'is-err'
+          );
+        } catch (err) {
+          _onbSetMsg('onb-step2-msg', `探测失败：${err.message}`, 'is-err');
+        } finally {
+          testBtn.disabled = false;
+        }
+      });
+    }
+    return;
+  }
+
+  if (agent.id === 'Ollama') {
+    const ol = cfg.ollama || {};
+    panel.innerHTML = `
+      <div class="onb-banner">
+        <div>
+          <strong>Ollama 本地模型（零费用离线）</strong>
+          <div class="setting-desc">${escapeHtml(agent.detail || '')}</div>
+        </div>
+        <span class="onb-pill ${st.cls}">${st.text}</span>
+      </div>
+      <div class="onb-action-box">
+        <div class="setting-desc">${escapeHtml(agent.install_hint || '')}</div>
+        <div class="field-row">
+          <label class="field">
+            <span>Ollama 服务地址</span>
+            <input id="onb-ollama-url" type="text" value="${escapeHtml(ol.base_url || 'http://127.0.0.1:11434')}" />
+          </label>
+          <label class="field">
+            <span>默认模型</span>
+            <input id="onb-ollama-model" type="text" value="${escapeHtml(ol.default_model || agent.detected_model || 'qwen2.5:1.5b')}" />
+          </label>
+        </div>
+        <div>
+          <button type="button" id="btn-onb-test-ollama" class="btn-primary">保存并探测本机模型</button>
+        </div>
+      </div>`;
+    const btn = $('btn-onb-test-ollama');
+    if (btn) {
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        _onbSetMsg('onb-step2-msg', '正在连接本机 Ollama…');
+        try {
+          const saved = await apiSend('POST', '/api/harness/config', {
+            ollama: {
+              base_url: ($('onb-ollama-url')?.value || '').trim(),
+              default_model: ($('onb-ollama-model')?.value || '').trim(),
+            },
+          });
+          const tested = await apiSend('POST', '/api/harness/test', { provider: 'ollama' });
+          _onbSyncCatalog(tested.agent_catalog || saved.agent_catalog, saved.harness);
+          renderOnboardingStep2();
+          _onbSetMsg('onb-step2-msg', `${tested.ok ? '✓ ' : '⚠ '}${tested.detail || ''}`, tested.ok ? 'is-ok' : 'is-err');
+        } catch (err) {
+          _onbSetMsg('onb-step2-msg', `连接失败：${err.message}`, 'is-err');
+        } finally {
+          btn.disabled = false;
+        }
+      });
+    }
+    return;
+  }
+
+  // OpenAI-API (9 mainstream presets + custom)
+  const oa = cfg.openai_compat || {};
+  const presets = cfg.presets || {};
+  const presetKeys = Object.keys(presets).length
+    ? Object.keys(presets)
+    : ['deepseek', 'moonshot', 'zhipu', 'qwen', 'siliconflow', 'openai', 'gemini', 'openrouter', 'custom'];
+  const curPreset = oa.preset || 'deepseek';
+  panel.innerHTML = `
+    <div class="onb-banner">
+      <div>
+        <strong>云端兼容 API（零安装，填 Key 即用）</strong>
+        <div class="setting-desc">${escapeHtml(agent.detail || '')}</div>
+      </div>
+      <span class="onb-pill ${st.cls}">${st.text}</span>
+    </div>
+    <div class="onb-action-box">
+      <div class="field-row">
+        <label class="field">
+          <span>选择服务商预设（覆盖主流厂商）</span>
+          <select id="onb-oa-preset">
+            ${presetKeys
+              .map((k) => `<option value="${escapeHtml(k)}" ${k === curPreset ? 'selected' : ''}>${escapeHtml(presets[k]?.label || k)}</option>`)
+              .join('')}
+          </select>
+        </label>
+        <label class="field">
+          <span>默认模型</span>
+          <input id="onb-oa-model" type="text" value="${escapeHtml(oa.default_model || 'deepseek-chat')}" />
+        </label>
+      </div>
+      <label class="field">
+        <span>API Base URL</span>
+        <input id="onb-oa-url" type="text" value="${escapeHtml(oa.base_url || 'https://api.deepseek.com/v1')}" />
+      </label>
+      <label class="field">
+        <span>API Key（仅保存在本机 .local-memory，永不上传）</span>
+        <input id="onb-oa-key" type="password" autocomplete="off" placeholder="${oa.has_api_key ? `已保存（${oa.api_key_preview}），留空保持不变` : '粘贴你的 API Key（如 sk-...）'}" />
+      </label>
+      <div>
+        <button type="button" id="btn-onb-test-oa" class="btn-primary">保存并测通 API</button>
+      </div>
+    </div>`;
+
+  const presetSel = $('onb-oa-preset');
+  if (presetSel) {
+    presetSel.addEventListener('change', () => {
+      const p = presets[presetSel.value];
+      if (!p) return;
+      if ($('onb-oa-url')) $('onb-oa-url').value = p.base_url || '';
+      if ($('onb-oa-model')) $('onb-oa-model').value = p.default_model || '';
+    });
+  }
+  const btnOa = $('btn-onb-test-oa');
+  if (btnOa) {
+    btnOa.addEventListener('click', async () => {
+      btnOa.disabled = true;
+      _onbSetMsg('onb-step2-msg', '正在保存并测试 API 连通性…');
+      try {
+        const oaPatch = {
+          preset: $('onb-oa-preset')?.value || 'deepseek',
+          base_url: ($('onb-oa-url')?.value || '').trim(),
+          default_model: ($('onb-oa-model')?.value || '').trim(),
+        };
+        const rawKey = ($('onb-oa-key')?.value || '').trim();
+        if (rawKey) oaPatch.api_key = rawKey;
+        const saved = await apiSend('POST', '/api/harness/config', { openai_compat: oaPatch });
+        const tested = await apiSend('POST', '/api/harness/test', { provider: 'openai_compat' });
+        _onbSyncCatalog(tested.agent_catalog || saved.agent_catalog, saved.harness);
+        renderOnboardingStep2();
+        _onbSetMsg('onb-step2-msg', `${tested.ok ? '✓ ' : '⚠ '}${tested.detail || ''}`, tested.ok ? 'is-ok' : 'is-err');
+      } catch (err) {
+        _onbSetMsg('onb-step2-msg', `测试失败：${err.message}`, 'is-err');
+      } finally {
+        btnOa.disabled = false;
+      }
+    });
+  }
+}
+
+function modelEfforts(agent, model, preferred) {
+  const perModel = agent.model_efforts?.[model];
+  const effortOptions = agent.supports_effort
+    ? (Array.isArray(perModel) ? perModel : (agent.efforts || []))
+    : [];
+  const selectedEffort = [preferred, agent.default_efforts?.[model], agent.default_effort,
+    agent.detected_effort, effortOptions[0]].find(level => effortOptions.includes(level));
+  return { effortOptions, selectedEffort };
+}
+
+function renderOnboardingStep3() {
+  const agent = _onbAgentById(onbState.selectedId);
+  const panel = $('onb-step3-panel');
+  if (!agent || !panel) return;
+  _onbSetMsg('onb-step3-msg', '');
+  const st = _onbStatusMeta(agent);
+  const models = Array.isArray(agent.models) && agent.models.length ? agent.models : [agent.detected_model || 'default'];
+  const supportsHooks = ['Antigravity', 'Codex', 'DSH'].includes(agent.id);
+  const defaultProj = state.view === 'project' ? state.projectData?.project : state.homeData?.projects?.[0];
+  onbState.targetProjectId = defaultProj?.id;
+
+  panel.innerHTML = `
+    <div class="onb-banner">
+      <div>
+        <strong>已选择主力引擎：${escapeHtml(agent.name || agent.id)}</strong>
+        <div class="setting-desc">${escapeHtml(agent.detail || '')}</div>
+      </div>
+      <span class="onb-pill ${st.cls}">${st.text}</span>
+    </div>
+    <div class="onb-action-box">
+      <label class="field">
+        <span>默认模型</span>
+        <select id="onb-final-model">
+          ${models.map((m) => `<option value="${escapeHtml(m)}">${escapeHtml((agent.model_labels && agent.model_labels[m]) ? `${agent.model_labels[m]} (${m})` : m)}</option>`).join('')}
+        </select>
+      </label>
+      ${
+        defaultProj
+          ? `<label class="onb-check-row">
+              <input id="onb-apply-default" type="checkbox" checked />
+              <span>将 <strong>${escapeHtml(agent.name || agent.id)}</strong> 设为项目「${escapeHtml(defaultProj.name)}」的默认对话引擎</span>
+            </label>`
+          : ''
+      }
+      ${
+        defaultProj && supportsHooks
+          ? `<label class="onb-check-row">
+              <input id="onb-install-hooks" type="checkbox" />
+              <span>为「${escapeHtml(defaultProj.name)}」安装跨端记忆钩子（可选，需本机 Python 3，织台内对话可直接使用记忆）</span>
+            </label>`
+          : ''
+      }
+    </div>`;
+}
+
+async function openOnboardingModal(initialStep = 1) {
+  openModal('modal-onboarding');
+  try {
+    const res = await apiGet('/api/harness/config');
+    if (res.harness) renderHarnessSettings(res.harness);
+    if (res.agent_catalog) _onbSyncCatalog(res.agent_catalog, res.harness);
+  } catch {
+    // Use cached catalog if offline
+  }
+  setOnboardingStep(initialStep);
+}
+
+function maybeAutoOpenOnboarding(homeData) {
+  if (onbState.autoChecked) return;
+  onbState.autoChecked = true;
+  if (localStorage.getItem(ONBOARDING_STORAGE_KEY) === '1') return;
+  const catalog = homeData?.system?.agent_catalog || homeData?.system?.agents || [];
+  if (catalog.length > 0 && !catalog.some((a) => a.can_execute)) {
+    openOnboardingModal(1);
+  }
+}
+
+function wireOnboardingEvents() {
+  const openBtn = $('btn-open-onboarding');
+  if (openBtn) openBtn.addEventListener('click', () => openOnboardingModal(1));
+  const settingsBtn = $('btn-settings-onboarding');
+  if (settingsBtn) {
+    settingsBtn.addEventListener('click', () => {
+      closeModal('modal-settings');
+      openOnboardingModal(1);
+    });
+  }
+  document.querySelectorAll('#onb-stepper .onb-step').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const target = Number(btn.dataset.onbStep || 1);
+      if (target >= 1 && target <= 3) setOnboardingStep(target);
+    });
+  });
+
+  const rescanBtn = $('btn-onb-rescan');
+  if (rescanBtn) {
+    rescanBtn.addEventListener('click', async () => {
+      rescanBtn.disabled = true;
+      rescanBtn.textContent = '扫描中…';
+      try {
+        const res = await apiSend('POST', '/api/harness/test', { provider: 'all' });
+        _onbSyncCatalog(res.agent_catalog, res.harness);
+        renderOnboardingStep1();
+      } catch (err) {
+        const s = $('onb-scan-summary');
+        if (s) s.textContent = `扫描失败：${err.message}`;
+      } finally {
+        rescanBtn.disabled = false;
+        rescanBtn.textContent = '重新扫描本机';
+      }
+    });
+  }
+
+  const skipBtn = $('btn-onb-skip');
+  if (skipBtn) {
+    skipBtn.addEventListener('click', () => {
+      localStorage.setItem(ONBOARDING_STORAGE_KEY, '1');
+      closeModal('modal-onboarding');
+    });
+  }
+  const to2 = $('btn-onb-to-step2');
+  if (to2) to2.addEventListener('click', () => setOnboardingStep(2));
+  const back1 = $('btn-onb-back-step1');
+  if (back1) back1.addEventListener('click', () => setOnboardingStep(1));
+  const to3 = $('btn-onb-to-step3');
+  if (to3) to3.addEventListener('click', () => setOnboardingStep(3));
+  const back2 = $('btn-onb-back-step2');
+  if (back2) back2.addEventListener('click', () => setOnboardingStep(2));
+
+  const finishBtn = $('btn-onb-finish');
+  if (finishBtn) {
+    finishBtn.addEventListener('click', async () => {
+      const agent = _onbAgentById(onbState.selectedId);
+      const projectId = onbState.targetProjectId;
+      const applyDefault = Boolean($('onb-apply-default')?.checked);
+      const installHooks = Boolean($('onb-install-hooks')?.checked);
+      const chosenModel = $('onb-final-model')?.value || agent?.detected_model || '';
+
+      finishBtn.disabled = true;
+      _onbSetMsg('onb-step3-msg', '正在保存默认配置…');
+      try {
+        if (projectId && agent && applyDefault) {
+          await apiSend('PATCH', `/api/projects/${encodeURIComponent(projectId)}`, {
+            active_agent: agent.id,
+            active_model: chosenModel,
+            reasoning_effort: modelEfforts(agent, chosenModel).selectedEffort || '',
+          });
+        }
+        if (projectId && installHooks) {
+          await apiSend('POST', `/api/projects/${encodeURIComponent(projectId)}/install-hooks`, { dry_run: false });
+        }
+        localStorage.setItem(ONBOARDING_STORAGE_KEY, '1');
+        closeModal('modal-onboarding');
+        await loadHome();
+        if (state.view === 'project' && state.activeProjectId === projectId) {
+          await loadProjectDetail();
+        }
+      } catch (err) {
+        _onbSetMsg('onb-step3-msg', `应用配置失败：${err.message}`, 'is-err');
+      } finally {
+        finishBtn.disabled = false;
+      }
+    });
+  }
+}
+
 /* ==================== BOOT ==================== */
 async function init() {
   applyTheme(localStorage.getItem('weavedesk_theme') || 'light');
   applyCollapseLayout();
   wireEvents();
+  wireOnboardingEvents();
+  wireVoiceInputs();
   startIdeaPlaceholderCarousel();
   await loadHome();
+  maybeAutoOpenOnboarding(state.homeData);
+  document.documentElement.dataset.workspaceReady = 'true';
 }
 
 init().catch((err) => {

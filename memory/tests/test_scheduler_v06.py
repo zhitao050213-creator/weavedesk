@@ -350,6 +350,87 @@ class TestSchedule(unittest.TestCase):
         unique_picks = store.query_memory('琥珀冷库除霜周期是多久', self.raw, max_chars=2500, dynamic=True)
         self.assertTrue(unique_picks and '十四天' in json.dumps(unique_picks, ensure_ascii=False))
 
+    def test_auto_recent_five_minimal_catalog_and_exclusions(self):
+        import calendar
+        import datetime as dt
+
+        def write_at(sid, ts_iso, prompt, answer):
+            f = self.raw / (sid + '.json')
+            rows = {'u': [ts_iso, '用户', prompt], 'a': [ts_iso, '助手', answer]}
+            baseline.links.write(f, rows)
+            baseline.links.build(f, rows, {'u': 't', 'a': 't'})
+
+        # 6 recent turns within the last 2 hours + 1 stale turn from 48 hours earlier + 1 same-session turn.
+        base = dt.datetime(2026, 6, 15, 12, 0, 0, tzinfo=dt.timezone.utc)
+        now_ts = calendar.timegm(base.timetuple())
+        for idx in range(1, 7):
+            t_iso = (base - dt.timedelta(minutes=idx * 10)).strftime('%Y-%m-%dT%H:%M:%SZ')
+            write_at(f'recent_{idx}', t_iso, f'近期工作记录第{idx}条主题', f'近期详细回复正文第{idx}条。' * 12)
+        write_at(
+            'cur_sess',
+            (base - dt.timedelta(minutes=2)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            '当前会话刚说过的话',
+            '当前会话的回复内容。',
+        )
+        write_at(
+            'stale_old',
+            (base - dt.timedelta(hours=48)).strftime('%Y-%m-%dT%H:%M:%SZ'),
+            '两天前的过期话题',
+            '两天前的回复。',
+        )
+
+        # Dynamic mode: unrelated query still gets up to 5 fresh cross-session turns at minimal V0.
+        picks_dyn = store.query_memory(
+            '星云组件完全无关的新提问',
+            self.raw,
+            current_session_id='cur_sess',
+            max_chars=4500,
+            dynamic=True,
+            now_ts=now_ts,
+        )
+        uids_dyn = [entry[1][-1][1] for entry in picks_dyn]
+        self.assertEqual(uids_dyn, [f'recent_{i}#t' for i in range(1, 6)])
+        for title, parts in picks_dyn:
+            self.assertIn('近期目录', title)
+            self.assertTrue(title.endswith('· V0'))
+            self.assertNotIn('AI 回复摘录', dict(parts))
+
+        # Classic mode (CLI hooks): also receives the same 5 minimal V0 recent catalog entries.
+        picks_classic = store.query_memory(
+            '星云组件完全无关的新提问',
+            self.raw,
+            current_session_id='cur_sess',
+            max_chars=4500,
+            dynamic=False,
+            now_ts=now_ts,
+        )
+        uids_classic = [entry[1][-1][1] for entry in picks_classic]
+        self.assertEqual(uids_classic, [f'recent_{i}#t' for i in range(1, 6)])
+
+        # Lexical hit ranks FIRST at full detail; auto-recent entries stay at minimal V0 behind it.
+        picks_mix = store.query_memory(
+            '两天前的过期话题是什么',
+            self.raw,
+            current_session_id='cur_sess',
+            max_chars=4500,
+            dynamic=True,
+            now_ts=now_ts,
+        )
+        self.assertEqual(picks_mix[0][1][-1][1], 'stale_old#t')
+        self.assertIn('近期目录', picks_mix[1][0])
+        self.assertEqual(len(picks_mix), 6)
+
+        # Historical audit ('追溯') skips auto-recent catalog cleanly.
+        picks_hist = store.query_memory(
+            '追溯星云组件完全无关的早期记录',
+            self.raw,
+            current_session_id='cur_sess',
+            max_chars=4500,
+            dynamic=True,
+            now_ts=now_ts,
+        )
+        self.assertEqual(picks_hist, [])
+
 
 if __name__ == '__main__':
     unittest.main()
