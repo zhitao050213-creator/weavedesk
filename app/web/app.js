@@ -3,6 +3,17 @@
 const EFFORT_LABELS = { off: '关', low: '低', medium: '中', high: '高', xhigh: '超高', max: '最大' };
 const CUSTOM_MODEL_SENTINEL = '__ADD_CUSTOM_MODEL__';
 const COLLAPSE_STORAGE_KEY = 'weavedesk_collapse_v1';
+const FALLBACK_BUDGET_PRESETS = [
+  { id: 'compact', label: '省流' },
+  { id: 'standard', label: '标准' },
+  { id: 'detailed', label: '详尽' },
+];
+const FALLBACK_TASK_INTENTS = [
+  { id: '概览', label: '快速概览' },
+  { id: '调试', label: '开发排查' },
+  { id: '核验', label: '事实核验' },
+  { id: '续聊', label: '连续追问' },
+];
 
 const DEFAULT_COLLAPSE = {
   homeLeft: false,
@@ -27,7 +38,7 @@ const DEFAULT_COLLAPSE = {
 const STARTER_TEMPLATES = [
   {
     tpl: '软件开发',
-    title: '💻 软件研发',
+    title: '软件研发',
     tag: '研发',
     desc: '代码仓 + 分支门禁 + 架构决策防返工',
     blocker: '核心功能范围与目录分支待确认',
@@ -36,7 +47,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '毕业论文',
-    title: '🎓 毕业论文 / 科研',
+    title: '毕业论文 / 科研',
     tag: '学术',
     desc: '文献资料 + 方案演进 + 旧稿过期提醒',
     blocker: '实验方案与参考文献初稿待锁定',
@@ -45,7 +56,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '深度调研',
-    title: '📚 深度调研 / 竞品',
+    title: '深度调研 / 竞品',
     tag: '研究',
     desc: '多源资料对照 + 结论溯源与证据沉淀',
     blocker: '待整理核心资料与待验证假设',
@@ -54,7 +65,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '数据分析',
-    title: '📊 数据分析 / 实验',
+    title: '数据分析 / 实验',
     tag: '数据',
     desc: '参数版本追踪 + 指标口径与结果复盘',
     blocker: '原始数据清洗口径与核心指标待统一',
@@ -63,7 +74,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '产品设计',
-    title: '🎯 产品方案 / PRD',
+    title: '产品方案 / PRD',
     tag: '产品',
     desc: '需求边界管理 + 拍板账本与变更联动',
     blocker: '用户核心痛点与 MVP 边界待拍板',
@@ -72,7 +83,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '长文创作',
-    title: '✍️ 书籍 / 长文创作',
+    title: '书籍 / 长文创作',
     tag: '创作',
     desc: '大纲与设定置顶 + 跨章节一致性校对',
     blocker: '章节大纲与核心人设/口径尚未定稿',
@@ -81,7 +92,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '学习备考',
-    title: '🧠 个人学习 / 备考',
+    title: '个人学习 / 备考',
     tag: '学习',
     desc: '盲区定位 + 阶段复盘与热温冷复习',
     blocker: '知识盲区清单与复习节奏尚未拆解',
@@ -90,7 +101,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '会议跟进',
-    title: '🗂️ 会议纪要 / 跟进',
+    title: '会议纪要 / 跟进',
     tag: '协作',
     desc: '决议自动归档 + 待办阻塞项持续跟踪',
     blocker: '多方共识与待办负责人待确认',
@@ -99,7 +110,7 @@ const STARTER_TEMPLATES = [
   },
   {
     tpl: '通用研究',
-    title: '🧭 自由空白项目',
+    title: '自由空白项目',
     tag: '通用',
     desc: '零预设约束，按需挂载目录与多 Agent',
     blocker: '待明确项目目标与起步资料',
@@ -140,6 +151,17 @@ const state = {
   activeSessionId: '',
   focusTurnUid: '',
   debugMessages: [],
+  recallPrefs: {
+    memoryMode: 'dynamic',
+    memoryReadback: false,
+    budgetPreset: 'standard',
+    taskIntent: '',
+    viewOverrides: {},
+  },
+  intentPickerOpen: false,
+  coldDrawerOpen: false,
+  lastRecallQuery: '',
+  recallRequestSeq: 0,
 };
 
 const $ = (id) => document.getElementById(id);
@@ -165,12 +187,12 @@ function renderInlineMd(raw) {
   s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, url) => {
     if (/^file:\/\//i.test(url)) {
       const cleanRel = label.replace(/^\.?\//, '');
-      return `<span class="md-file-ref" data-md-file="${cleanRel}" title="本地文件：${cleanRel}">📄 ${label}</span>`;
+      return `<span class="md-file-ref" data-md-file="${cleanRel}" title="本地文件：${cleanRel}">${label}</span>`;
     }
     if (/^https?:\/\//i.test(url)) {
       return `<a class="md-link" href="${url}" target="_blank" rel="noopener noreferrer">${label}</a>`;
     }
-    return `<span class="md-file-ref" data-md-file="${url}" title="${url}">📄 ${label}</span>`;
+    return `<span class="md-file-ref" data-md-file="${url}" title="${url}">${label}</span>`;
   });
   // Bold & italic
   s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
@@ -322,7 +344,7 @@ function wireMarkdownFileRefs(container, slotKey = 'projRight') {
       ev.stopPropagation();
       const pid = state.activeProjectId || state.homeData?.projects?.[0]?.id || 'weavedesk';
       openProjectFileInSidebar(slotKey, pid, rel, {
-        title: `📄 ${rel}`,
+        title: `${rel}`,
         sourceLabel: '对话引用文件',
       });
     });
@@ -471,7 +493,7 @@ function applyCollapseLayout() {
   $('btn-expand-home-left').classList.toggle('hidden', !homeLeftHidden);
   $('btn-expand-home-right').classList.toggle('hidden', !homeRightHidden);
 
-  // Home independent module folds (📂 我的项目 stays permanently open!)
+  // Home independent module folds (我的项目 stays permanently open!)
   togglePair('home-kpi-section', 'home-kpi-pill', Boolean(c.homeKpi));
   const kpiBtn = $('btn-toggle-home-kpi');
   if (kpiBtn) kpiBtn.textContent = c.homeKpi ? '展开总览 ⌄' : '收起总览 ⌃';
@@ -541,7 +563,7 @@ function updateHomeCollapseHints(data) {
   $('btn-expand-home-right').classList.toggle('pill-alert', hasConflict);
 
   $('hint-homeRecent').textContent = `${recents.length} 项`;
-  $('home-kpi-pill').textContent = `▸ 📊 工作台总览（已收起）· ${ov.active_projects ?? 0} 主 ${ov.total_subprojects ?? 0} 子 · ${fmtNum(ov.total_turns ?? 0)} 轮 · ${activeRulesCnt} 规定 · ${fmtNum(calTok)} tok · 点击展开`;
+  $('home-kpi-pill').textContent = `▸ 工作台总览（已收起）· ${ov.active_projects ?? 0} 主 ${ov.total_subprojects ?? 0} 子 · ${fmtNum(ov.total_turns ?? 0)} 轮 · ${activeRulesCnt} 规定 · ${fmtNum(calTok)} tok · 点击展开`;
 }
 
 function updateProjectCollapseHints(data) {
@@ -549,23 +571,22 @@ function updateProjectCollapseHints(data) {
   const resCnt = (p.resources || []).length;
   const subCnt = (data.hierarchy?.subprojects || []).length;
   const tok = data.token_counter?.turn_tokens ?? 0;
-  const hotCnt = (data.recall?.hot || []).length;
-  const warmCnt = (data.recall?.warm || []).length;
+  const injectedCnt = (data.recall?.injected || []).length || ((data.recall?.hot || []).length + (data.recall?.warm || []).length);
   const delivs = data.deliverables || [];
   const staleDelivs = delivs.filter((d) => d.status === 'stale' || d.status === 'conflict').length;
   const hasAlerts = (p.stale_alerts || []).length > 0;
 
   $('pill-proj-left-txt').textContent = `子项(${subCnt}) · 资料(${resCnt}) · ${fmtNum(tok)} tok`;
-  $('pill-proj-right-txt').textContent = `${hotCnt}热 ${warmCnt}温 · ${delivs.length}文件`;
+  $('pill-proj-right-txt').textContent = `已注入(${injectedCnt}) · ${delivs.length}文件`;
   $('btn-expand-proj-right').classList.toggle('pill-alert', staleDelivs > 0);
 
   $('proj-res-count').textContent = String(resCnt);
   $('proj-subs-count').textContent = String(subCnt + 1);
   $('proj-tok-mini').textContent = `${fmtNum(tok)} tok`;
 
-  const todoPreview = p.next_todo ? `🎯 ${p.next_todo.slice(0, 28)}${p.next_todo.length > 28 ? '…' : ''}` : '🎯 待填写下一步';
-  const blockerPreview = p.blocker ? `🚧 ${p.blocker.slice(0, 24)}${p.blocker.length > 24 ? '…' : ''}` : '🚧 暂无卡点';
-  $('proj-progress-pill').textContent = `${hasAlerts ? '⚠️ 待处理异常 · ' : ''}${todoPreview}  |  ${blockerPreview}  · 展开 ▾`;
+  const todoPreview = p.next_todo ? `下一步：${p.next_todo.slice(0, 28)}${p.next_todo.length > 28 ? '…' : ''}` : '待填写下一步';
+  const blockerPreview = p.blocker ? `卡点：${p.blocker.slice(0, 24)}${p.blocker.length > 24 ? '…' : ''}` : '暂无卡点';
+  $('proj-progress-pill').textContent = `${hasAlerts ? '待处理异常 · ' : ''}${todoPreview}  |  ${blockerPreview}  · 展开 ▾`;
   $('proj-progress-pill').classList.toggle('pill-alert', hasAlerts);
 }
 
@@ -647,12 +668,12 @@ function renderHome(data) {
     <div class="kpi-card">
       <div class="kpi-label">项目总览</div>
       <div class="kpi-value">${ov.active_projects ?? 0} <span class="kpi-value-unit">主 · ${ov.total_subprojects ?? 0} 子</span></div>
-      <div class="kpi-sub">${ov.attention_projects ? `⚠️ ${ov.attention_projects} 项待裁定` : '主/子项目分工清晰'}</div>
+      <div class="kpi-sub">${ov.attention_projects ? `${ov.attention_projects} 项待裁定` : '主/子项目分工清晰'}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">长期记忆资产</div>
       <div class="kpi-value">${fmtNum(ov.total_turns ?? 0)} <span class="kpi-value-unit">轮</span></div>
-      <div class="kpi-sub">⭐ ${ov.total_decisions ?? 0} 决策 · 📦 ${ov.total_deliverables ?? 0} 交付</div>
+      <div class="kpi-sub">${ov.total_decisions ?? 0} 决策 · ${ov.total_deliverables ?? 0} 交付</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-label">近 8 周 Token（估算）</div>
@@ -723,19 +744,19 @@ function renderHome(data) {
             </div>
             <span class="status-pill ${stCls}">${escapeHtml(p.status_label)}</span>
           </div>
-          <div class="card-engine-pill" title="当前项目绑定的 Agent 与模型">🤖 ${escapeHtml(p.active_agent || 'Antigravity')} · ${escapeHtml(p.active_model || '默认模型')}</div>
+          <div class="card-engine-pill" title="当前项目绑定的 Agent 与模型">${escapeHtml(p.active_agent || 'Antigravity')} · ${escapeHtml(p.active_model || '默认模型')}</div>
           <div class="card-activity">
             <div class="card-activity-label">最近动过什么</div>
             <div class="card-activity-text">${escapeHtml(recentLine + recentFile)}</div>
           </div>
           ${subsHtml}
-          ${p.blocker ? `<div class="card-blocker" title="${escapeHtml(p.blocker)}">🚧 ${escapeHtml(p.blocker)}</div>` : ''}
-          ${p.next_todo ? `<div class="card-todo" title="${escapeHtml(p.next_todo)}">🎯 ${escapeHtml(p.next_todo)}</div>` : ''}
+          ${p.blocker ? `<div class="card-blocker" title="${escapeHtml(p.blocker)}">卡点：${escapeHtml(p.blocker)}</div>` : ''}
+          ${p.next_todo ? `<div class="card-todo" title="${escapeHtml(p.next_todo)}">下一步：${escapeHtml(p.next_todo)}</div>` : ''}
           <div class="card-stats">
-            <span>💬 ${p.stats.turn_count} 轮</span>
-            <span>⭐ ${p.stats.decision_count} 决策</span>
-            <span>📦 ${p.stats.deliverable_count} 文件</span>
-            <span>⚡ ${fmtNum(p.stats.estimated_tokens)} tok</span>
+            <span>${p.stats.turn_count} 轮</span>
+            <span>${p.stats.decision_count} 决策</span>
+            <span>${p.stats.deliverable_count} 文件</span>
+            <span>${fmtNum(p.stats.estimated_tokens)} tok</span>
           </div>
         </article>`;
     })
@@ -829,10 +850,10 @@ function renderHome(data) {
     });
   }
 
-  // Right B: Separated Memories (prioritizing most recent Hot Memories)
+  // Right B: Separated Memories (prioritizing most recent Hot Memories with priority color dots)
   const mems = data.memories || [];
   const hotCount = mems.filter((m) => m.memory_tier === 'hot').length;
-  $('home-memories-count').textContent = state.homeQuery ? `${mems.length} 命中` : `${hotCount} 热 / ${mems.length}`;
+  $('home-memories-count').textContent = state.homeQuery ? `${mems.length} 命中` : `${hotCount} 高优 / ${mems.length}`;
   const memEl = $('home-memories-list');
   if (!mems.length) {
     memEl.innerHTML = `<div class="empty-state">${state.homeQuery ? '未搜到相关记忆' : '暂无记忆条目'}</div>`;
@@ -840,11 +861,12 @@ function renderHome(data) {
     memEl.innerHTML = mems
       .map((m, idx) => {
         const isHot = m.memory_tier === 'hot';
-        const tierLabel = m.memory_tier_label || (isHot ? '🔴 最近热记忆' : '🟡 温记忆');
+        const prio = m.priority || (isHot ? 'red' : 'orange');
+        const tierLabel = m.memory_tier_label || (isHot ? '最近热记忆' : '温记忆');
         return `
-        <div class="memory-card ${isHot ? 'mem-hot' : ''}" data-proj="${escapeHtml(m.project_id)}" data-uid="${escapeHtml(m.turn_uid)}">
+        <div class="memory-card ${prioClass(prio)}" data-proj="${escapeHtml(m.project_id)}" data-uid="${escapeHtml(m.turn_uid)}">
           <div class="mem-top-row">
-            <span class="mem-tier-pill ${isHot ? 'tier-hot' : 'tier-warm'}">${escapeHtml(tierLabel)}</span>
+            <span class="mem-tier-pill ${prioClass(prio)}"><i class="prio-dot" aria-hidden="true"></i>${escapeHtml(tierLabel)}</span>
             <span class="mem-hot-reason" title="${escapeHtml(m.hot_reason || '')}">${escapeHtml(m.hot_reason || '')}</span>
           </div>
           <div class="mem-title">S${idx + 1} · ${escapeHtml(m.prompt_preview || m.clue || '(无标题)')}</div>
@@ -987,7 +1009,7 @@ function renderSettingsInfo(sys) {
       <div class="agent-setting-card">
         <div class="agent-setting-top">
           <strong>${escapeHtml(a.name)}</strong>
-          <span>${a.ready ? '✅ ' : '⚪ '}${escapeHtml(a.detail)}</span>
+          <span>${a.ready ? '已就绪 · ' : '未就绪 · '}${escapeHtml(a.detail)}</span>
         </div>
         <div class="agent-models-row">
           <span class="model-select-caption">可选模型：</span>
@@ -1098,7 +1120,7 @@ async function loadResourcePickerList(q = '') {
       .map(
         (f) => `
         <button type="button" class="res-picker-row ${f.mounted ? 'is-mounted' : ''}" data-pick-path="${escapeHtml(f.path)}">
-          <span>${f.mounted ? '✅ ' : '📄 '}${escapeHtml(f.path)}</span>
+          <span>${f.mounted ? '已挂载 · ' : ''}${escapeHtml(f.path)}</span>
           <span class="res-picker-meta">${f.mounted ? '已挂载' : `${fmtNum(f.size)} B · 点击挂载`}</span>
         </button>`
       )
@@ -1110,7 +1132,7 @@ async function loadResourcePickerList(q = '') {
         try {
           await mountProjectResourcePath(p);
           if (msg) {
-            msg.textContent = `✅ 已挂载并勾选：${p}`;
+            msg.textContent = `已挂载并勾选：${p}`;
             msg.className = 'harness-test-msg is-ok';
           }
           await loadResourcePickerList($('res-picker-search')?.value || '');
@@ -1149,7 +1171,7 @@ async function handleResourceFileUpload(file) {
       content,
     });
     if (msg) {
-      msg.textContent = `✅ 已导入并挂载：${res.path}`;
+      msg.textContent = `已导入并挂载：${res.path}`;
       msg.className = 'harness-test-msg is-ok';
     }
     await loadProjectDetail();
@@ -1288,11 +1310,16 @@ async function openProject(projectId, sessionId = '', turnUid = '') {
   state.activeSessionId = sessionId;
   state.focusTurnUid = turnUid;
   state.debugMessages = [];
+  state.recallPrefs.taskIntent = '';
+  state.recallPrefs.viewOverrides = {};
+  state.intentPickerOpen = false;
+  state.lastRecallQuery = '';
   state.view = 'project';
   $('view-home').classList.add('hidden');
   $('view-idea').classList.add('hidden');
   $('view-project').classList.remove('hidden');
   $('proj-recall-error').textContent = '';
+  updateSavingsHint({}, {});
   clearChatErrorActions();
   await loadComposerSession();
 }
@@ -1327,7 +1354,7 @@ function backToHome() {
 
 async function loadProjectDetail(query = '') {
   const messages = state.debugMessages;
-  const params = new URLSearchParams();
+  const params = new URLSearchParams({ history: 'project' });
   if (state.activeSessionId) params.set('session_id', state.activeSessionId);
   if (state.focusTurnUid) params.set('turn_uid', state.focusTurnUid);
   if (query) params.set('query', query);
@@ -1370,7 +1397,6 @@ function renderProjectDetail(data) {
     treeEl.innerHTML = `
       <button class="tree-row tree-main ${p.id === mainP.id ? 'active' : ''}" data-switch-id="${escapeHtml(mainP.id)}">
         <span class="tree-row-left">
-          <span>📁</span>
           <span class="tree-row-name">${escapeHtml(mainP.code || '00')} ${escapeHtml(mainP.name)}（主）</span>
         </span>
         ${mainTurns !== undefined ? `<span class="tree-row-meta">${mainTurns}轮</span>` : ''}
@@ -1414,8 +1440,9 @@ function renderProjectDetail(data) {
   $('proj-todo-text').textContent = p.next_todo || '暂未填写下一步待办';
   const alertEl = $('proj-stale-alerts');
   if (p.stale_alerts && p.stale_alerts.length) {
+    alertEl.classList.toggle('stale-only', !(data.decisions || []).some(d => d.status === 'conflict'));
     alertEl.classList.remove('hidden');
-    alertEl.textContent = `⚠️ 决策联动预警：${p.stale_alerts.join('；')}`;
+    alertEl.textContent = `决策联动预警：${p.stale_alerts.join('；')}`;
   } else {
     alertEl.classList.add('hidden');
   }
@@ -1451,24 +1478,12 @@ function renderProjectDetail(data) {
     resEl.querySelectorAll('.resource-open-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
         openProjectFileInSidebar('projLeft', p.id, btn.dataset.resPath, {
-          title: `📄 ${btn.dataset.resLabel}`,
+          title: `${btn.dataset.resLabel}`,
           sourceLabel: '项目参考资料（Resources）',
         });
       });
     });
   }
-
-  // Session dropdown
-  const sel = $('proj-session-select');
-  const sessions = data.sessions || [];
-  sel.replaceChildren(new Option('＋ 新建对话', ''));
-  if (!sessions.some(s => s.session_id === data.active_session_id)) {
-    sel.add(new Option('当前对话', data.active_session_id || ''));
-  }
-  for (const s of sessions) {
-    sel.add(new Option(`${s.source} · ${s.window_tag} · ${s.title} (${s.turn_count}轮)`, s.session_id));
-  }
-  sel.selectedIndex = Math.max(1, Array.from(sel.options).findIndex(option => option.value === data.active_session_id));
 
   // Chat stream + Debug turns
   renderChatStream(data.messages || []);
@@ -1540,8 +1555,9 @@ function syncAgentModelSelectors(agentId, modelName, effort) {
 function setComposerBusy(busy = state.composerBusy) {
   state.composerBusy = busy;
   for (const id of ['proj-agent-select', 'proj-model-select', 'proj-effort-select', 'proj-use-memory',
-    'btn-run-chat', 'btn-preview-recall', 'proj-session-select', 'btn-open-harness-settings']) {
-    $(id).disabled = Boolean(busy || state.loadingSession);
+    'btn-run-chat', 'btn-new-chat', 'btn-open-harness-settings']) {
+    const el = $(id);
+    if (el) el.disabled = Boolean(busy || state.loadingSession);
   }
 }
 
@@ -1550,6 +1566,7 @@ async function changeProjectEngine(agent, model, effort) {
   if (!project || $('btn-run-chat').disabled) return;
   const messages = state.debugMessages;
   const current = () => state.view === 'project' && state.debugMessages === messages;
+  const beforeReadback = state.recallPrefs.memoryReadback && project.active_agent === 'Ollama';
   setComposerBusy(true);
   try {
     if (model === CUSTOM_MODEL_SENTINEL) {
@@ -1586,7 +1603,73 @@ async function changeProjectEngine(agent, model, effort) {
     $('proj-recall-error').textContent = `切换失败：${err.message}`;
   } finally {
     setComposerBusy(false);
+    if (current()) {
+      renderRecallControlBar(state.projectData?.recall);
+      if (Boolean(beforeReadback) !== buildRecallParams().memory_readback) refreshRecallWithPrefs();
+    }
   }
+}
+
+function buildRecallParams() {
+  const prefs = state.recallPrefs || {};
+  const readback = prefs.memoryReadback && $('proj-agent-select')?.value === 'Ollama';
+  const overrides = {};
+  for (const [uid, lvl] of Object.entries(prefs.viewOverrides || {})) {
+    const n = Number(lvl);
+    if (uid && Number.isInteger(n) && n >= 0 && n <= 3) {
+      overrides[uid] = n;
+    }
+  }
+  return {
+    memory_readback: Boolean(readback),
+    memory_mode: !readback && prefs.memoryMode === 'classic' ? 'classic' : 'dynamic',
+    budget_preset: readback ? 'compact' : ['compact', 'standard', 'detailed'].includes(prefs.budgetPreset)
+      ? prefs.budgetPreset
+      : 'standard',
+    task_intent: typeof prefs.taskIntent === 'string' ? prefs.taskIntent : '',
+    view_overrides: overrides,
+  };
+}
+
+function getActiveRecallQuery() {
+  const inputVal = ($('proj-input-box')?.value || '').trim();
+  if (inputVal) return inputVal;
+  if (state.lastRecallQuery) return state.lastRecallQuery;
+  const allMsgs = [...(state.projectData?.messages || []), ...(state.debugMessages || [])];
+  if (state.focusTurnUid) {
+    const focused = allMsgs.find((m) => m.turn_uid === state.focusTurnUid);
+    if (focused?.prompt) return String(focused.prompt).trim();
+  }
+  const recallQuery = (state.projectData?.recall?.query || '').trim();
+  if (recallQuery) return recallQuery;
+  const lastMsg = allMsgs[allMsgs.length - 1];
+  return lastMsg?.prompt ? String(lastMsg.prompt).trim() : '';
+}
+
+function updateSavingsHint(tcOverride = null, recallOverride = null) {
+  const el = $('proj-savings-hint');
+  if (!el) return;
+  const tc = tcOverride || state.projectData?.token_counter || {};
+  const recall = recallOverride || state.projectData?.recall || {};
+  const parts = [];
+  if (tc.resumed) {
+    parts.push('延续当前对话');
+  }
+  const cacheRead = Number(tc.cache_read_tokens || 0);
+  if (cacheRead > 0) {
+    parts.push(`本轮续聊命中缓存 ${cacheRead.toLocaleString('zh-CN')} tok`);
+  }
+  const skipped = Number(recall.skipped_seen_count || 0);
+  if (skipped > 0) {
+    parts.push(`已跳过 ${skipped} 条本会话已读记忆`);
+  }
+  if (!parts.length) {
+    el.textContent = '';
+    el.classList.add('hidden');
+    return;
+  }
+  el.textContent = parts.join(' · ');
+  el.classList.remove('hidden');
 }
 
 function updateTokenCounter(tc) {
@@ -1599,13 +1682,14 @@ function updateTokenCounter(tc) {
     state.projectData.token_counter = { ...(state.projectData.token_counter || {}), ...(tc || {}) };
     updateProjectCollapseHints(state.projectData);
   }
+  updateSavingsHint(state.projectData?.token_counter || tc);
 }
 
 function renderChatStream(messages) {
   const stream = $('proj-chat-stream');
   const allMsgs = [...messages, ...state.debugMessages];
   if (!allMsgs.length) {
-    stream.innerHTML = `<div class="empty-state">该项目尚无对话记录。可以在下方输入问题，预览会召回哪些记忆。</div>`;
+    stream.innerHTML = `<div class="empty-state">该项目尚无对话。在下方输入消息开始。</div>`;
     return;
   }
 
@@ -1615,7 +1699,7 @@ function renderChatStream(messages) {
       return `
         <div class="turn-pair ${focused}" data-turn-uid="${escapeHtml(m.turn_uid)}">
           <div class="msg-row user">
-            <div class="msg-bubble" title="点击核查本轮触发的热/温/冷记忆依据">${escapeHtml(m.prompt)}</div>
+            <div class="msg-bubble" title="查看本轮记忆的入选依据">${escapeHtml(m.prompt)}</div>
             <div class="msg-meta">${escapeHtml(m.source)} · ${escapeHtml(m.window_tag || '调试')} · ${escapeHtml(fmtTime(m.created_at))} · 本轮 ${fmtNum(m.est_tokens)} tok</div>
           </div>
           <div class="msg-row ai">
@@ -1627,12 +1711,14 @@ function renderChatStream(messages) {
 
   wireMarkdownFileRefs(stream, 'projRight');
 
-  stream.querySelectorAll('.turn-pair').forEach((pair) => {
-    const uid = pair.dataset.turnUid;
+  stream.querySelectorAll('.turn-pair').forEach((pair, index) => {
+    const msg = allMsgs[index];
+    const uid = msg.turn_uid;
     pair.querySelector('.msg-row.user .msg-bubble').addEventListener('click', async () => {
-      const msg = allMsgs.find((x) => x.turn_uid === uid);
-      if (!msg || $('btn-run-chat').disabled) return;
+      if ($('btn-run-chat').disabled) return;
       state.focusTurnUid = uid;
+      state.recallPrefs.viewOverrides = {};
+      state.lastRecallQuery = msg.prompt || '';
       stream.querySelectorAll('.turn-pair').forEach((el) => el.classList.toggle('focused', el.dataset.turnUid === uid));
       const messages = state.debugMessages;
       const recall = await apiSend('POST', '/api/recall', {
@@ -1640,10 +1726,10 @@ function renderChatStream(messages) {
         query: msg.prompt,
         session_id: state.activeSessionId,
         use_memory: $('proj-use-memory').checked,
-        memory_readback: $('proj-memory-readback').checked && $('proj-agent-select').value === 'Ollama',
+        ...buildRecallParams(),
       });
       if (messages !== state.debugMessages || $('btn-run-chat').disabled || state.focusTurnUid !== uid) return;
-      renderRecallPanel(recall, { expandDetails: true });
+      renderRecallPanel(recall);
       updateTokenCounter({
         turn_tokens: msg.est_tokens,
         session_tokens: state.projectData?.token_counter?.session_tokens || msg.est_tokens,
@@ -1654,47 +1740,386 @@ function renderChatStream(messages) {
 
   // Scroll focused turn into view
   const focusedEl = stream.querySelector('.turn-pair.focused');
-  if (focusedEl) {
+  if (focusedEl && focusedEl !== stream.lastElementChild) {
     focusedEl.scrollIntoView({ block: 'nearest' });
   } else {
     stream.scrollTop = stream.scrollHeight;
   }
 }
 
-function setRecallDetailsOpen(isOpen) {
-  const scroll = $('recall-scroll');
-  const btn = $('recall-details-summary');
-  const caret = $('caret-recallDetails');
-  if (scroll) scroll.classList.toggle('hidden', !isOpen);
-  if (btn) btn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
-  if (caret) caret.classList.toggle('is-closed', !isOpen);
+/* ==================== WHITE-BOX RECALL PANEL (granular focus lens) ==================== */
+// Four priority colors replace emoji markers: red > orange > blue > green (normal / already read).
+const PRIORITY_CLASSES = ['red', 'orange', 'blue', 'green'];
+const FALLBACK_VIEW_LEVELS = [
+  { level: 0, label: '仅目录' },
+  { level: 1, label: '短摘录' },
+  { level: 2, label: '核心摘要' },
+  { level: 3, label: '详细证据' },
+];
+
+function prioClass(priority) {
+  return PRIORITY_CLASSES.includes(priority) ? `prio-${priority}` : 'prio-blue';
 }
 
-function renderRecallPanel(recall, opts = {}) {
-  if (!recall) return;
-  if (state.projectData) {
-    state.projectData.recall = recall;
-    updateProjectCollapseHints(state.projectData);
-  }
-  const b = recall.budget;
-  const terms = (recall.extracted_terms?.specific_keys || []).slice(0, 6).join('、') || '无核心实义词';
-  $('recall-meta-line').textContent = `预算 ${b.used_chars}/${b.max_chars} 字（约 ${fmtNum(b.used_tokens)} tok）· 提取词：${terms}`;
+function itemPriority(item) {
+  if (item?.priority) return item.priority;
+  return item?.tier === 'hot' ? 'red' : 'orange';
+}
 
-  // Priority Exceptions Strip: surface conflict decisions & stale deliverables FIRST with direct evidence links
+function fmtHours(hours) {
+  const h = Number(hours || 0);
+  if (h <= 0) return '';
+  if (h >= 48) return `${Math.round(h / 24)} 天`;
+  return `${Math.round(h)} 小时`;
+}
+
+function hasViewOverrides() {
+  return Object.keys(state.recallPrefs.viewOverrides || {}).length > 0;
+}
+
+function setViewOverride(uid, level, reveal = false) {
+  const n = Number(level);
+  if (!uid || !Number.isInteger(n)) return;
+  state.recallPrefs.viewOverrides[uid] = Math.max(0, Math.min(3, n));
+  refreshRecallWithPrefs(reveal ? uid : '');
+}
+
+function clearViewOverride(uid) {
+  if (!uid || !state.recallPrefs.viewOverrides) return;
+  delete state.recallPrefs.viewOverrides[uid];
+  refreshRecallWithPrefs();
+}
+
+function resetAllViewOverrides() {
+  state.recallPrefs.viewOverrides = {};
+  refreshRecallWithPrefs();
+}
+
+function recallInjectedItems(recall) {
+  if (Array.isArray(recall?.injected) && recall.injected.length) return recall.injected;
+  return [...(recall?.hot || []), ...(recall?.warm || [])];
+}
+
+function renderBudgetSpectrum(recall) {
+  const b = recall?.budget || {};
+  const max = Number(b.max_chars || 0);
+  const used = Number(b.used_chars || 0);
+  const segs =
+    max > 0
+      ? recallInjectedItems(recall)
+          .map((it) => {
+            const pct = Math.max(0.6, Math.min(100, (Number(it.used_chars || 0) / max) * 100));
+            const tip = `${it.view_label || it.slot_label || ''} · ${fmtNum(it.used_chars || 0)} 字 · ${it.prompt_preview || ''}`;
+            return `<span class="budget-seg ${prioClass(itemPriority(it))}" data-seg-uid="${escapeHtml(it.turn_uid || '')}" style="width:${pct.toFixed(2)}%" title="${escapeHtml(tip)}"></span>`;
+          })
+          .join('')
+      : '';
+  return `
+    <div class="budget-spectrum">
+      <div class="budget-spectrum-label">
+        <span>已用 <strong>${fmtNum(used)}</strong> / ${fmtNum(max)} 字</span>
+        <span>约 ${fmtNum(b.used_tokens || 0)} tok</span>
+      </div>
+      <div class="budget-track ${max > 0 && used > max ? 'is-over' : ''}" role="img" aria-label="记忆预算占用 ${used} / ${max} 字">${segs}</div>
+    </div>`;
+}
+
+function renderRecallControlBar(recall) {
+  const bar = $('recall-control-bar');
+  if (!bar) return;
+  const presets = Array.isArray(recall?.budget_presets) && recall.budget_presets.length
+    ? recall.budget_presets
+    : FALLBACK_BUDGET_PRESETS;
+  const intents = Array.isArray(recall?.available_intents) && recall.available_intents.length
+    ? recall.available_intents
+    : FALLBACK_TASK_INTENTS;
+  const canReadback = $('proj-agent-select')?.value === 'Ollama';
+  const readback = canReadback && state.recallPrefs.memoryReadback;
+  const activeMode = readback ? 'readback' : state.recallPrefs.memoryMode === 'classic' ? 'classic' : 'dynamic';
+  const activeBudget = readback ? 'compact' : state.recallPrefs.budgetPreset || 'standard';
+  const manualIntent = state.recallPrefs.taskIntent || '';
+  const detectedIntent = recall?.detected_task_intent || '';
+  const resolveIntentLabel = (id) => {
+    if (!id) return '自动识别';
+    const found = intents.find((it) => it.id === id);
+    return found?.label || id;
+  };
+  const intentText = manualIntent
+    ? `${resolveIntentLabel(manualIntent)} · 已锁定`
+    : detectedIntent
+      ? `${resolveIntentLabel(detectedIntent)} · 自动`
+      : '自动识别';
+  const tp = recall?.time_profile;
+  const halfLife = tp?.enabled ? fmtHours(tp.half_life_hours) : '';
+  const timeText = tp?.label ? `${tp.label}${halfLife ? ` · 半衰期 ${halfLife}` : ''}` : '';
+
+  const presetBtns = presets
+    .map((p) => {
+      const tipParts = [p.label || p.id];
+      if (p.max_chars) tipParts.push(`约 ${p.max_chars} 字`);
+      if (p.max_tokens) tipParts.push(`约 ${fmtNum(p.max_tokens)} tok`);
+      return `<button type="button" class="recall-seg-btn ${activeBudget === p.id ? 'active' : ''}" data-recall-budget="${escapeHtml(p.id)}" title="${escapeHtml(tipParts.join(' · '))}" ${readback ? 'disabled' : ''}>${escapeHtml(p.label || p.id)}</button>`;
+    })
+    .join('');
+
+  const intentTray = state.intentPickerOpen
+    ? `<div class="recall-intent-tray" role="group" aria-label="切换任务意图">
+        <button type="button" class="recall-intent-opt ${!manualIntent ? 'active' : ''}" data-recall-intent="">自动</button>
+        ${intents
+          .map(
+            (it) =>
+              `<button type="button" class="recall-intent-opt ${manualIntent === it.id ? 'active' : ''}" data-recall-intent="${escapeHtml(it.id)}">${escapeHtml(it.label || it.id)}</button>`
+          )
+          .join('')}
+      </div>`
+    : '';
+
+  bar.innerHTML = `
+    ${renderBudgetSpectrum(recall)}
+    <div class="recall-control-row">
+      <div class="recall-seg-group" role="group" aria-label="记忆预算档位">${presetBtns}</div>
+      <div class="recall-seg-group" role="group" aria-label="记忆模式">
+        <button type="button" class="recall-seg-btn ${activeMode === 'dynamic' ? 'active' : ''}" data-recall-mode="dynamic" title="按需缩放每条记忆的清晰度">智能缩放</button>
+        <button type="button" class="recall-seg-btn ${activeMode === 'classic' ? 'active' : ''}" data-recall-mode="classic" title="经典热 / 温 / 冷固定分层">经典分层</button>
+        ${canReadback ? `<button type="button" class="recall-seg-btn ${readback ? 'active' : ''}" data-recall-mode="readback" title="先送紧凑记忆，再由本机模型决定是否回读原文">自主回读</button>` : ''}
+      </div>
+    </div>
+    <div class="recall-intent-row">
+      <button type="button" id="btn-recall-intent-toggle" class="recall-intent-pill ${manualIntent ? 'is-manual' : ''}" aria-expanded="${state.intentPickerOpen ? 'true' : 'false'}" title="点击切换或锁定当前任务意图；时间策略随意图自动变化">
+        <span class="recall-intent-text">${escapeHtml(intentText)}</span>
+        ${timeText ? `<span class="recall-intent-time">${escapeHtml(timeText)}</span>` : ''}
+        <span class="recall-intent-caret">${state.intentPickerOpen ? '▴' : '▾'}</span>
+      </button>
+      ${hasViewOverrides() ? '<button type="button" id="btn-recall-reset" class="chip-btn recall-reset-btn" title="清除所有手动调档与拉入，交还给自动分配">恢复自动分配</button>' : ''}
+    </div>
+    ${intentTray}
+  `;
+
+  bar.querySelectorAll('[data-recall-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextMode = btn.dataset.recallMode;
+      if (activeMode === nextMode) return;
+      state.recallPrefs.memoryReadback = nextMode === 'readback';
+      if (!state.recallPrefs.memoryReadback) state.recallPrefs.memoryMode = nextMode;
+      renderRecallControlBar(state.projectData?.recall || recall);
+      refreshRecallWithPrefs();
+    });
+  });
+
+  bar.querySelectorAll('[data-recall-budget]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      const nextBudget = btn.dataset.recallBudget || 'standard';
+      if (state.recallPrefs.budgetPreset === nextBudget) return;
+      state.recallPrefs.budgetPreset = nextBudget;
+      renderRecallControlBar(state.projectData?.recall || recall);
+      refreshRecallWithPrefs();
+    });
+  });
+
+  const intentToggle = bar.querySelector('#btn-recall-intent-toggle');
+  if (intentToggle) {
+    intentToggle.addEventListener('click', () => {
+      state.intentPickerOpen = !state.intentPickerOpen;
+      renderRecallControlBar(state.projectData?.recall || recall);
+    });
+  }
+
+  bar.querySelectorAll('[data-recall-intent]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.recallPrefs.taskIntent = btn.dataset.recallIntent || '';
+      state.intentPickerOpen = false;
+      renderRecallControlBar(state.projectData?.recall || recall);
+      refreshRecallWithPrefs();
+    });
+  });
+
+  const resetBtn = bar.querySelector('#btn-recall-reset');
+  if (resetBtn) resetBtn.addEventListener('click', resetAllViewOverrides);
+
+  // Budget segments point at their cards: hover highlights, click scrolls into view.
+  bar.querySelectorAll('.budget-seg[data-seg-uid]').forEach((seg) => {
+    const findCard = () => injectedCard(seg.dataset.segUid);
+    seg.addEventListener('mouseenter', () => findCard()?.classList.add('is-linked'));
+    seg.addEventListener('mouseleave', () => findCard()?.classList.remove('is-linked'));
+    seg.addEventListener('click', () => findCard()?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }));
+  });
+}
+
+function injectedCard(uid) {
+  return Array.from($('recall-injected-group').querySelectorAll('.recall-card[data-uid]'))
+    .find(card => card.dataset.uid === uid);
+}
+
+async function refreshRecallWithPrefs(revealUid = '') {
+  if (!state.activeProjectId) return;
+  const q = getActiveRecallQuery();
+  if (!q) {
+    renderRecallControlBar(state.projectData?.recall);
+    return;
+  }
+  const reqSeq = ++state.recallRequestSeq;
+  const projectId = state.activeProjectId;
+  const sessionId = state.activeSessionId;
+  const messages = state.debugMessages;
+  const useMemory = $('proj-use-memory') ? $('proj-use-memory').checked : true;
+  const scrollEl = $('recall-scroll');
+  if (scrollEl) scrollEl.classList.add('is-updating');
+  try {
+    const recall = await apiSend('POST', '/api/recall', {
+      project_id: projectId,
+      query: q,
+      session_id: sessionId,
+      use_memory: useMemory,
+      ...buildRecallParams(),
+    });
+    if (
+      reqSeq !== state.recallRequestSeq ||
+      state.view !== 'project' ||
+      state.activeProjectId !== projectId ||
+      state.activeSessionId !== sessionId ||
+      messages !== state.debugMessages
+    ) {
+      return;
+    }
+    state.lastRecallQuery = q;
+    renderRecallPanel(recall);
+    if (revealUid) {
+      const card = injectedCard(revealUid);
+      if (card) {
+        card.scrollIntoView({ block: 'nearest' });
+        card.querySelector('.override-chip')?.focus({ preventScroll: true });
+      } else {
+        $('proj-recall-error').textContent = '该条记忆未能入选，请检查当前问题和记忆预算。';
+      }
+    }
+    if (state.projectData?.token_counter) {
+      updateTokenCounter({
+        ...state.projectData.token_counter,
+        injected_memory_tokens: recall.budget?.used_tokens || 0,
+      });
+    }
+  } catch (err) {
+    const errEl = $('proj-recall-error');
+    if (errEl && reqSeq === state.recallRequestSeq) {
+      errEl.textContent = `刷新记忆召回失败：${err.message}`;
+    }
+  } finally {
+    if (scrollEl && reqSeq === state.recallRequestSeq) {
+      scrollEl.classList.remove('is-updating');
+    }
+  }
+}
+
+function renderEvidenceBadges(badges) {
+  if (!Array.isArray(badges) || !badges.length) return '';
+  const items = badges
+    .filter((b) => b && b.text)
+    .map((b) => {
+      const text = String(b.text);
+      if (b.kind === 'path') {
+        return `<button type="button" class="evidence-badge is-path" data-evidence-path="${escapeHtml(text)}" title="点击在右侧栏打开文件：${escapeHtml(text)}">${escapeHtml(text)}</button>`;
+      }
+      return `<span class="evidence-badge is-value" title="关键数值 / 版本证据">${escapeHtml(text)}</span>`;
+    })
+    .join('');
+  return items ? `<div class="evidence-badges-row">${items}</div>` : '';
+}
+
+function renderGranularityMeter(uid, level, opts) {
+  const levels = opts.levels;
+  const cells = levels
+    .map(({ level: lv, label }) => {
+      const on = lv <= level ? 'is-on' : '';
+      if (!opts.interactive) return `<i class="gran-cell ${on}" aria-hidden="true"></i>`;
+      const blocked =
+        lv === level || (lv > level && !opts.canExpand) || (lv < level && !opts.canShrink);
+      return `<button type="button" class="gran-cell ${on}" data-set-level="${lv}" data-uid="${escapeHtml(uid)}" ${blocked ? 'disabled' : ''} title="切换为「${escapeHtml(label)}」" aria-label="切换为${escapeHtml(label)}"></button>`;
+    })
+    .join('');
+  return `<span class="gran-meter" role="group" aria-label="清晰度刻度">${cells}</span>`;
+}
+
+function renderRecallMemoryCard(item, effectiveMode, ctx) {
+  const uid = item.turn_uid || '';
+  const tier = item.tier === 'hot' ? 'hot' : 'warm';
+  const hasDynamicMeta = typeof item.view_level === 'number';
+  const curLevel = hasDynamicMeta ? Number(item.view_level) : tier === 'hot' ? 3 : 2;
+  const interactive = effectiveMode === 'dynamic' && hasDynamicMeta && Boolean(uid);
+  const canExpand = interactive && Boolean(item.can_expand);
+  const canShrink = interactive && Boolean(item.can_shrink);
+  const isManual = Boolean(interactive && Object.prototype.hasOwnProperty.call(state.recallPrefs.viewOverrides || {}, uid));
+  const levelLabel =
+    item.view_label || ctx.levels.find((l) => l.level === curLevel)?.label || (tier === 'hot' ? '热记忆' : '温记忆');
+  const snippetCls =
+    curLevel >= 3 ? 'recall-snippet is-expanded' : curLevel <= 1 ? 'recall-snippet is-compact' : 'recall-snippet';
+  const snippetText =
+    curLevel <= 0 ? '' : item.summary_preview || item.context_preview || item.answer_excerpt || '';
+  const metaParts = [
+    item.used_chars ? `${fmtNum(item.used_chars)} 字` : '',
+    fmtTime(item.created_at),
+    item.source || '',
+  ].filter(Boolean);
+
+  const whyLines = [];
+  if (item.reason) {
+    whyLines.push(`<div><span class="reason-label">入选依据</span>${escapeHtml(item.reason)}</div>`);
+  }
+  if (ctx.timeEnabled && typeof item.time_weight === 'number') {
+    whyLines.push(
+      `<div><span class="reason-label">时间权重</span>${item.time_weight.toFixed(2)}（${escapeHtml(ctx.timeLabel)}）</div>`
+    );
+  }
+  if (!interactive && item.demote_rule) {
+    whyLines.push(`<div><span class="reason-label">何时精简</span>${escapeHtml(item.demote_rule)}</div>`);
+  }
+  if (!interactive && item.archive_rule) {
+    whyLines.push(`<div><span class="reason-label">归档条件</span>${escapeHtml(item.archive_rule)}</div>`);
+  }
+
+  const zoomHtml = interactive
+    ? `<button type="button" class="recall-zoom-btn" data-set-level="${curLevel - 1}" data-uid="${escapeHtml(uid)}" ${canShrink ? '' : 'disabled'} title="精简一档，省预算" aria-label="精简一档">−</button>
+       <button type="button" class="recall-zoom-btn" data-set-level="${curLevel + 1}" data-uid="${escapeHtml(uid)}" ${canExpand ? '' : 'disabled'} title="放大一档，看更多细节" aria-label="放大一档">+</button>`
+    : '';
+
+  return `
+    <div class="recall-card ${prioClass(itemPriority(item))}" data-uid="${escapeHtml(uid)}">
+      <div class="recall-card-top">
+        <div class="recall-card-level">
+          ${renderGranularityMeter(uid, curLevel, { interactive, canExpand, canShrink, levels: ctx.levels })}
+          <span class="recall-level-text">${escapeHtml(levelLabel)}</span>
+          ${isManual ? `<button type="button" class="override-chip" data-clear-override="${escapeHtml(uid)}" title="取消手动调整，恢复自动分配">手动 ×</button>` : ''}
+        </div>
+        <span class="recall-card-meta">${escapeHtml(metaParts.join(' · '))}</span>
+      </div>
+      <div class="recall-card-title">${escapeHtml(item.prompt_preview || '(无标题)')}</div>
+      ${snippetText ? `<div class="${snippetCls}">${escapeHtml(snippetText)}</div>` : ''}
+      ${renderEvidenceBadges(item.evidence_badges)}
+      <div class="recall-card-foot">
+        <div class="recall-zoom-actions">${zoomHtml}</div>
+        <div class="recall-card-links">
+          ${whyLines.length ? '<button type="button" class="recall-why-btn" aria-expanded="false">依据</button>' : ''}
+          <span class="recall-open-link">原文 →</span>
+        </div>
+      </div>
+      ${whyLines.length ? `<div class="reason-box hidden">${whyLines.join('')}</div>` : ''}
+    </div>`;
+}
+
+function renderRecallAnchors(recall) {
+  // Exceptions first: conflict decisions and stale / conflicting deliverables.
   const alertsEl = $('recall-priority-alerts');
   const allDecs = state.projectData?.decisions || [];
   const delivs = state.projectData?.deliverables || [];
   const conflictDecs = allDecs.filter((d) => d.status === 'conflict');
   const abnormalDelivs = delivs.filter((f) => f.status === 'conflict' || f.status === 'stale');
-  const hasPriorityAlerts = conflictDecs.length > 0 || abnormalDelivs.length > 0;
-
   if (alertsEl) {
-    if (hasPriorityAlerts) {
+    if (conflictDecs.length || abnormalDelivs.length) {
       alertsEl.classList.remove('hidden');
+      alertsEl.classList.toggle('stale-only', !conflictDecs.length && abnormalDelivs.every(f => f.status === 'stale'));
       const itemsHtml = [
         ...conflictDecs.map(
           (d, idx) => `
-          <button type="button" class="priority-alert-item is-conflict" data-alert-dec="${idx}">
+          <button type="button" class="priority-alert-item prio-red" data-alert-dec="${idx}">
             <span class="priority-alert-badge">冲突待裁定</span>
             <span class="priority-alert-text">${escapeHtml(d.topic)}（${escapeHtml(d.event_id)}）</span>
             <span class="priority-alert-action">看证据 →</span>
@@ -1702,14 +2127,14 @@ function renderRecallPanel(recall, opts = {}) {
         ),
         ...abnormalDelivs.map(
           (f, idx) => `
-          <button type="button" class="priority-alert-item ${f.status === 'conflict' ? 'is-conflict' : 'is-stale'}" data-alert-file="${idx}">
+          <button type="button" class="priority-alert-item ${f.status === 'conflict' ? 'prio-red' : 'prio-orange'}" data-alert-file="${idx}">
             <span class="priority-alert-badge">${f.status === 'conflict' ? '稿件冲突' : '前提变更'}</span>
             <span class="priority-alert-text">${escapeHtml(f.path)}</span>
             <span class="priority-alert-action">复核稿件 →</span>
           </button>`
         ),
       ].join('');
-      alertsEl.innerHTML = `<div class="priority-alerts-head">⚠️ 优先处理（${conflictDecs.length + abnormalDelivs.length} 项异常）</div>${itemsHtml}`;
+      alertsEl.innerHTML = `<div class="priority-alerts-head">优先处理 · ${conflictDecs.length + abnormalDelivs.length} 项异常</div>${itemsHtml}`;
       alertsEl.querySelectorAll('[data-alert-dec]').forEach((btn) => {
         btn.addEventListener('click', () => openDecisionDrawer(conflictDecs[Number(btn.dataset.alertDec)]));
       });
@@ -1718,7 +2143,7 @@ function renderRecallPanel(recall, opts = {}) {
           const f = abnormalDelivs[Number(btn.dataset.alertFile)];
           if (!f) return;
           openProjectFileInSidebar('projRight', state.activeProjectId, f.path, {
-            title: `📦 ${f.path}`,
+            title: f.path,
             sourceLabel: f.source_label,
             statusLabel: f.status_label,
             status: f.status,
@@ -1734,149 +2159,211 @@ function renderRecallPanel(recall, opts = {}) {
     }
   }
 
-  // Pinned Global Rules Strip (explicitly shows loaded count)
-  const globalStrip = $('recall-pinned-global-rules');
+  // Anchors that never decay or truncate: global rules + formal decisions as one compact row.
+  const row = $('recall-anchor-row');
+  if (!row) return;
   const globalRules = recall.pinned_global_rules || state.projectData?.global_rules || [];
-  if (globalRules.length) {
-    globalStrip.classList.remove('hidden');
-    globalStrip.innerHTML = `⚖️ <strong>全局规定 · 已加载 ${globalRules.length} 条：</strong>${escapeHtml(
-      globalRules.map((r) => r.title).join('；')
-    )}`;
-    globalStrip.onclick = () => openAllGlobalRulesReader(globalRules);
-  } else {
-    globalStrip.classList.add('hidden');
-  }
-
-  // Pinned Project Decisions Strip
-  const pinnedEl = $('recall-pinned-decisions');
   const pinned = recall.pinned_decisions || [];
+  const chips = [];
+  if (globalRules.length) {
+    chips.push(
+      `<button type="button" class="anchor-chip prio-green" data-anchor="rules" title="${escapeHtml(globalRules.map((r) => r.title).join('；'))}"><i class="prio-dot" aria-hidden="true"></i>全局规定 ${globalRules.length} 条</button>`
+    );
+  }
   if (pinned.length) {
-    pinnedEl.classList.remove('hidden');
-    pinnedEl.innerHTML = `⭐ <strong>置顶决定 (${pinned.length}) · 永不截断：</strong>${escapeHtml(pinned.map((d) => `${d.topic}（${d.status_label}）`).join('；'))}`;
-    pinnedEl.onclick = () => openDecisionDrawer(pinned[0]);
-  } else {
-    pinnedEl.classList.add('hidden');
+    const prio = pinned.some((d) => d.status === 'conflict')
+      ? 'red'
+      : pinned.some((d) => d.status === 'pending')
+        ? 'orange'
+        : 'green';
+    chips.push(
+      `<button type="button" class="anchor-chip ${prioClass(prio)}" data-anchor="decisions" title="${escapeHtml(pinned.map((d) => `${d.topic}（${d.status_label}）`).join('；'))}"><i class="prio-dot" aria-hidden="true"></i>正式决定 ${pinned.length} 条 · 永不截断</button>`
+    );
   }
-
-  // Summary badge for expandable Hot/Warm/Cold stratification details
-  const hot = recall.hot || [];
-  const warm = recall.warm || [];
-  const cold = recall.cold_archive || { total_cold_count: 0, rules: [], samples: [] };
-  const detailsBadges = $('recall-details-badges');
-  if (detailsBadges) {
-    detailsBadges.textContent = `🔴 ${hot.length}热 · 🟡 ${warm.length}温 · ❄️ ${cold.total_cold_count}冷`;
-  }
-  const detailsFold = $('recall-details-fold');
-  if (detailsFold) {
-    if (opts.expandDetails) {
-      setRecallDetailsOpen(true);
-    } else if (hasPriorityAlerts && opts.initialLoad) {
-      setRecallDetailsOpen(false);
-    } else if (opts.initialLoad) {
-      setRecallDetailsOpen(true);
-    }
-  }
-
-  // Hot Memories (热记忆一 / 热记忆二)
-  const hotEl = $('recall-hot-group');
-  hotEl.innerHTML = `
-    <div class="tier-heading">
-      <span>🔴 热记忆（时期上下文，保留详文）</span>
-      <span>${hot.length} / 2</span>
-    </div>
-    ${
-      hot.length
-        ? hot
-            .map(
-              (h) => `
-          <div class="recall-card tier-hot" data-uid="${escapeHtml(h.turn_uid)}">
-            <div class="recall-card-top">
-              <span class="slot-badge">${escapeHtml(h.slot_label)} · ${escapeHtml(h.char_budget)}</span>
-              <span class="score-pill">得分 ${h.score}</span>
-            </div>
-            <div class="recall-snippet">${escapeHtml(h.prompt_preview)}</div>
-            <div class="reason-box">
-              <div><span class="reason-label">为何评热：</span>${escapeHtml(h.reason)}</div>
-              <div><span class="reason-label">何时降级：</span>${escapeHtml(h.demote_rule)}</div>
-            </div>
-            <div class="mem-meta">
-              <span>${escapeHtml(h.source)} · ${escapeHtml(h.window_tag)}</span>
-              <span>点击看原文 →</span>
-            </div>
-          </div>`
-            )
-            .join('')
-        : `<div class="empty-state">本轮未触发热记忆（无得分达标或续接命中）</div>`
-    }
-  `;
-
-  // Warm Memories (温记忆一 / 温记忆二 / 温记忆三)
-  const warmEl = $('recall-warm-group');
-  warmEl.innerHTML = `
-    <div class="tier-heading">
-      <span>🟡 温记忆（降级精简摘要，省 Token）</span>
-      <span>${warm.length} / 3</span>
-    </div>
-    ${
-      warm.length
-        ? warm
-            .map(
-              (w) => `
-          <div class="recall-card tier-warm" data-uid="${escapeHtml(w.turn_uid)}">
-            <div class="recall-card-top">
-              <span class="slot-badge">${escapeHtml(w.slot_label)} · ${escapeHtml(w.demote_type)}</span>
-              <span class="score-pill">得分 ${w.score}</span>
-            </div>
-            <div class="recall-snippet">${escapeHtml(w.summary_preview || w.prompt_preview)}</div>
-            <div class="reason-box">
-              <div><span class="reason-label">降级理由：</span>${escapeHtml(w.reason)}</div>
-              <div><span class="reason-label">归档条件：</span>${escapeHtml(w.archive_rule)}</div>
-            </div>
-            <div class="mem-meta">
-              <span>${escapeHtml(w.source)} · ${escapeHtml(w.window_tag)}</span>
-              <span>点击看原文 →</span>
-            </div>
-          </div>`
-            )
-            .join('')
-        : `<div class="empty-state">本轮无降级为温记忆的候选项</div>`
-    }
-  `;
-
-  // Cold Archive (Explicit archival timing, criteria & samples)
-  const coldEl = $('recall-cold-group');
-  coldEl.innerHTML = `
-    <div class="tier-heading">
-      <span>❄️ 冷记忆归档（不自动注入，按需回读）</span>
-      <span>本轮归档 ${cold.total_cold_count} 轮</span>
-    </div>
-    <div class="recall-card tier-cold recall-rules-card">
-      <div class="reason-label recall-rules-label">什么时候归档为冷记忆？（系统硬规则）</div>
-      <ul class="cold-rules-list">
-        ${(cold.rules || []).map((r) => `<li>${escapeHtml(r)}</li>`).join('')}
-      </ul>
-    </div>
-    ${(cold.samples || [])
-      .map(
-        (c) => `
-      <div class="recall-card tier-cold" data-uid="${escapeHtml(c.turn_uid)}">
-        <div class="recall-card-top">
-          <span class="slot-badge">❄️ 已归冷层 · ${escapeHtml(c.source)}</span>
-          <span class="score-pill">得分 ${c.score}</span>
-        </div>
-        <div class="recall-snippet">${escapeHtml(c.prompt_preview)}</div>
-        <div class="reason-box"><span class="reason-label">归档理由：</span>${escapeHtml(c.reason)}</div>
-      </div>`
-      )
-      .join('')}
-  `;
-
-  // Wire click to open full sanitized turn drawer
-  $('recall-scroll')
-    .querySelectorAll('.recall-card[data-uid]')
-    .forEach((card) => {
-      card.addEventListener('click', () => openTurnDrawer(state.activeProjectId, card.dataset.uid));
+  row.classList.toggle('hidden', !chips.length);
+  row.innerHTML = chips.join('');
+  const rulesChip = row.querySelector('[data-anchor="rules"]');
+  if (rulesChip) rulesChip.addEventListener('click', () => openAllGlobalRulesReader(globalRules));
+  const decChip = row.querySelector('[data-anchor="decisions"]');
+  if (decChip) {
+    decChip.addEventListener('click', () => {
+      const first = pinned.find((d) => d.status === 'conflict') || pinned.find((d) => d.status === 'pending') || pinned[0];
+      openDecisionDrawer(first);
     });
+  }
+}
+
+function renderColdDrawer(recall, effectiveMode) {
+  const el = $('recall-cold-drawer');
+  if (!el) return;
+  const cold = recall.cold_archive || {};
+  const seen = cold.skipped_seen_samples || [];
+  const cands = cold.candidate_samples || cold.samples || [];
+  const total = Number(cold.total_cold_count || 0);
+  const seenCount = Number(recall.skipped_seen_count || 0);
+  const open = Boolean(state.coldDrawerOpen);
+  const pullLevel = Number.isInteger(recall.pull_level) ? recall.pull_level : 1;
+  const summaryParts = [`未注入 ${fmtNum(total)} 轮`];
+  if (seenCount) summaryParts.push(`已读跳过 ${seenCount}`);
+  if (cands.length) summaryParts.push(`候补 ${cands.length}`);
+
+  const rowHtml = (c, kind) => `
+    <div class="cold-row ${prioClass(c.priority || (kind === 'seen' ? 'green' : 'blue'))}" data-uid="${escapeHtml(c.turn_uid || '')}">
+      <i class="prio-dot" aria-hidden="true"></i>
+      <div class="cold-row-main">
+        <div class="cold-row-title">${escapeHtml(c.prompt_preview || '(无标题)')}</div>
+        <div class="cold-row-meta">${escapeHtml([c.reason, fmtTime(c.created_at), c.source].filter(Boolean).join(' · '))}</div>
+      </div>
+      ${
+        effectiveMode === 'dynamic' && c.can_pull && c.turn_uid
+          ? `<button type="button" class="chip-btn cold-pull-btn" data-pull-uid="${escapeHtml(c.turn_uid || '')}" data-pull-level="${pullLevel}">${kind === 'seen' ? '重新载入' : '拉入本轮'}</button>`
+          : ''
+      }
+    </div>`;
+
+  el.innerHTML = `
+    <button type="button" class="recall-cold-summary" aria-expanded="${open ? 'true' : 'false'}">
+      <span class="tier-heading-title"><i class="prio-dot prio-blue" aria-hidden="true"></i>${escapeHtml(summaryParts.join(' · '))}</span>
+      <span class="fold-caret ${open ? '' : 'is-closed'}">⌄</span>
+    </button>
+    <div class="recall-cold-body ${open ? '' : 'hidden'}">
+      ${seen.length ? `<div class="cold-sub-head">已读跳过 · 本会话读过，省掉重复注入</div>${seen.map((c) => rowHtml(c, 'seen')).join('')}` : ''}
+      ${cands.length ? `<div class="cold-sub-head">高分候补 · 差一点入选</div>${cands.map((c) => rowHtml(c, 'cold')).join('')}` : ''}
+      ${!seen.length && !cands.length ? '<div class="empty-state">没有接近入选门槛的候补记忆</div>' : ''}
+      ${effectiveMode !== 'dynamic' && cands.length ? '<div class="cold-hint">切换到「智能缩放」后可一键拉入本轮</div>' : ''}
+    </div>`;
+}
+
+function renderRecallPanel(recall, opts = {}) {
+  if (!recall) return;
+  if (opts.initialLoad) {
+    if (recall.query) state.lastRecallQuery = recall.query;
+    if (!buildRecallParams().memory_readback && (recall.memory_mode === 'dynamic' || recall.memory_mode === 'classic')) {
+      state.recallPrefs.memoryMode = recall.memory_mode;
+    }
+    if (!buildRecallParams().memory_readback && ['compact', 'standard', 'detailed'].includes(recall.budget_preset)) {
+      state.recallPrefs.budgetPreset = recall.budget_preset;
+    }
+    if (typeof recall.task_intent === 'string') {
+      state.recallPrefs.taskIntent =
+        recall.detected_task_intent && recall.task_intent !== recall.detected_task_intent ? recall.task_intent : '';
+    }
+  }
+  if (state.projectData) {
+    state.projectData.recall = recall;
+    updateProjectCollapseHints(state.projectData);
+  }
+  renderRecallControlBar(recall);
+  updateSavingsHint(null, recall);
+
+  const terms = (recall.extracted_terms?.specific_keys || []).slice(0, 6).join('、') || '无核心实义词';
+  $('recall-meta-line').textContent = `本轮关键词：${terms}`;
+
+  renderRecallAnchors(recall);
+
+  const effectiveMode = recall.memory_mode || state.recallPrefs.memoryMode || 'dynamic';
+  const tp = recall.time_profile || {};
+  const ctx = {
+    levels: Array.isArray(recall.view_levels) && recall.view_levels.length ? recall.view_levels : FALLBACK_VIEW_LEVELS,
+    timeEnabled: Boolean(tp.enabled),
+    timeLabel: tp.label || '',
+  };
+  const coldRules = recall.cold_archive?.rules || [];
+  const emptyText =
+    recall.use_memory === false || !recall.query
+      ? coldRules[0] || '本轮跳过记忆召回'
+      : '本轮没有命中可注入的记忆';
+  const cardsHtml = (items) =>
+    items.length
+      ? items.map((it) => renderRecallMemoryCard(it, effectiveMode, ctx)).join('')
+      : `<div class="empty-state">${escapeHtml(emptyText)}</div>`;
+  const heading = (prio, title, count) => `
+    <div class="tier-heading">
+      <span class="tier-heading-title"><i class="prio-dot ${prioClass(prio)}" aria-hidden="true"></i>${escapeHtml(title)}</span>
+      <span>${count} 条</span>
+    </div>`;
+
+  const groupEl = $('recall-injected-group');
+  if (groupEl) {
+    if (effectiveMode === 'dynamic') {
+      const injected = recallInjectedItems(recall);
+      groupEl.innerHTML = `${heading('blue', '本轮已注入', injected.length)}${cardsHtml(injected)}`;
+    } else {
+      const hot = recall.hot || [];
+      const warm = recall.warm || [];
+      groupEl.innerHTML = `
+        ${heading('red', '热记忆 · 核心上下文', hot.length)}${cardsHtml(hot)}
+        ${warm.length ? `${heading('orange', '温记忆 · 精简摘要', warm.length)}${cardsHtml(warm)}` : ''}`;
+    }
+  }
+  renderColdDrawer(recall, effectiveMode);
+
+  const recallScroll = $('recall-scroll');
+  if (!recallScroll) return;
+
+  recallScroll.querySelectorAll('.evidence-badge.is-path[data-evidence-path]').forEach((badgeBtn) => {
+    badgeBtn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const relPath = (badgeBtn.dataset.evidencePath || '').trim();
+      if (!relPath) return;
+      openProjectFileInSidebar('projRight', state.activeProjectId, relPath, {
+        title: relPath,
+        sourceLabel: '记忆证据引用',
+      });
+    });
+  });
+
+  // Granularity cells and -/+ share one handler: write a per-turn view override.
+  recallScroll.querySelectorAll('[data-set-level][data-uid]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      if (btn.disabled) return;
+      setViewOverride(btn.dataset.uid || '', Number(btn.dataset.setLevel));
+    });
+  });
+
+  recallScroll.querySelectorAll('[data-clear-override]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      clearViewOverride(btn.dataset.clearOverride || '');
+    });
+  });
+
+  recallScroll.querySelectorAll('[data-pull-uid]').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      setViewOverride(btn.dataset.pullUid || '', Number(btn.dataset.pullLevel), true);
+    });
+  });
+
+  recallScroll.querySelectorAll('.recall-why-btn').forEach((btn) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const box = btn.closest('.recall-card')?.querySelector('.reason-box');
+      if (!box) return;
+      const nowOpen = box.classList.contains('hidden');
+      box.classList.toggle('hidden', !nowOpen);
+      btn.setAttribute('aria-expanded', nowOpen ? 'true' : 'false');
+    });
+  });
+
+  const coldSummary = recallScroll.querySelector('.recall-cold-summary');
+  if (coldSummary) {
+    coldSummary.addEventListener('click', () => {
+      state.coldDrawerOpen = !state.coldDrawerOpen;
+      const body = recallScroll.querySelector('.recall-cold-body');
+      if (body) body.classList.toggle('hidden', !state.coldDrawerOpen);
+      coldSummary.setAttribute('aria-expanded', state.coldDrawerOpen ? 'true' : 'false');
+      coldSummary.querySelector('.fold-caret')?.classList.toggle('is-closed', !state.coldDrawerOpen);
+    });
+  }
+
+  recallScroll.querySelectorAll('.recall-card[data-uid], .cold-row[data-uid]').forEach((card) => {
+    card.addEventListener('click', (ev) => {
+      if (ev.target.closest('button')) return;
+      if (card.dataset.uid) openTurnDrawer(state.activeProjectId, card.dataset.uid);
+    });
+  });
 }
 
 function renderDeliverables(files) {
@@ -1893,7 +2380,7 @@ function renderDeliverables(files) {
       return `
         <div class="deliverable-item" data-idx="${idx}">
           <div class="deliverable-top">
-            <span class="deliverable-path" title="${escapeHtml(f.path)}">📄 ${escapeHtml(f.path)}</span>
+            <span class="deliverable-path" title="${escapeHtml(f.path)}">${escapeHtml(f.path)}</span>
             <span class="dec-badge ${badgeCls}">${escapeHtml(f.status_label)}</span>
           </div>
           <div class="deliverable-meta">
@@ -1908,7 +2395,7 @@ function renderDeliverables(files) {
     item.addEventListener('click', () => {
       const f = files[Number(item.dataset.idx)];
       openProjectFileInSidebar('projRight', state.activeProjectId, f.path, {
-        title: `📦 ${f.path}`,
+        title: `${f.path}`,
         sourceLabel: f.source_label,
         statusLabel: f.status_label,
         status: f.status,
@@ -1982,9 +2469,9 @@ function closeSidebarReader(slotKey) {
   state.fullscreenReader[slotKey] = false;
   $(cfg.viewId).classList.remove(cfg.wideCls);
   const wBtn = document.querySelector(`[data-widen-reader="${slotKey}"]`);
-  if (wBtn) wBtn.textContent = '⤢ 宽屏';
+  if (wBtn) wBtn.textContent = '宽屏';
   const fBtn = document.querySelector(`[data-fullscreen-reader="${slotKey}"]`);
-  if (fBtn) fBtn.textContent = '⛶ 全屏';
+  if (fBtn) fBtn.textContent = '全屏';
 }
 
 function toggleReaderWide(slotKey) {
@@ -2005,7 +2492,7 @@ function toggleReaderFullscreen(slotKey, forceVal = null) {
   $(cfg.readerId).classList.toggle('is-fullscreen', next);
   const fBtn = document.querySelector(`[data-fullscreen-reader="${slotKey}"]`);
   if (fBtn) {
-    fBtn.textContent = next ? '⤡ 退出全屏' : '⛶ 全屏';
+    fBtn.textContent = next ? '退出全屏' : '全屏';
     if (!next && document.activeElement === fBtn) {
       fBtn.blur();
     }
@@ -2013,7 +2500,7 @@ function toggleReaderFullscreen(slotKey, forceVal = null) {
 }
 
 async function openProjectFileInSidebar(slotKey, projectId, relPath, meta = {}) {
-  const title = meta.title || `📄 ${relPath}`;
+  const title = meta.title || `${relPath}`;
   openSidebarReader(slotKey, title, '<div class="empty-state">正在读取本地文件内容…</div>');
   try {
     const f = await apiGet(`/api/file?project_id=${encodeURIComponent(projectId)}&path=${encodeURIComponent(relPath)}`);
@@ -2031,12 +2518,12 @@ async function openProjectFileInSidebar(slotKey, projectId, relPath, meta = {}) 
 
     const modeTabs = isMarkdown
       ? `<div class="reader-mode-switch" role="tablist">
-           <button type="button" class="reader-mode-btn active" data-reader-mode="preview">📖 预览</button>
+           <button type="button" class="reader-mode-btn active" data-reader-mode="preview">预览</button>
            <button type="button" class="reader-mode-btn" data-reader-mode="source">&lt;/&gt; 源码</button>
          </div>`
       : '';
     const jumpAction = meta.linkedTurnUid
-      ? `<button type="button" class="chip-btn chip-accent" id="btn-jump-file-turn">🔍 查看产出原对话</button>`
+      ? `<button type="button" class="chip-btn chip-accent" id="btn-jump-file-turn">查看产出原对话</button>`
       : '';
     const toolbar = modeTabs || jumpAction ? `<div class="reader-toolbar">${modeTabs}${jumpAction}</div>` : '';
     const truncNote = f.truncated
@@ -2088,14 +2575,14 @@ function openGlobalRuleModal(rule = null) {
   const form = $('form-global-rule');
   form.reset();
   if (rule) {
-    $('modal-global-rule-title').textContent = `✏️ 修改全局规定 · ${rule.id}`;
+    $('modal-global-rule-title').textContent = `修改全局规定 · ${rule.id}`;
     $('btn-global-rule-submit').textContent = '保存修改';
     form.elements.rule_id.value = rule.id;
     form.elements.title.value = rule.title || '';
     form.elements.content.value = rule.content || '';
     form.elements.enabled.checked = rule.enabled !== false;
   } else {
-    $('modal-global-rule-title').textContent = '⚖️ 添加全局规定';
+    $('modal-global-rule-title').textContent = '添加全局规定';
     $('btn-global-rule-submit').textContent = '保存并全局生效';
     form.elements.rule_id.value = '';
     form.elements.enabled.checked = true;
@@ -2107,15 +2594,15 @@ function openGlobalRuleReader(rule) {
   if (!rule) return;
   const enabled = rule.enabled !== false;
   const html = `
-    <div class="detail-block"><strong>标题：</strong>${escapeHtml(rule.title)}\n<strong>编号：</strong>${escapeHtml(rule.id)}\n<strong>生效范围：</strong>所有项目 · 所有对话必遵守（永不截断）\n<strong>状态：</strong>${enabled ? '✅ 全局生效中' : '⚪ 已停用'}\n<strong>更新时间：</strong>${escapeHtml(rule.updated_at || rule.created_at || '')}</div>
+    <div class="detail-block"><strong>标题：</strong>${escapeHtml(rule.title)}\n<strong>编号：</strong>${escapeHtml(rule.id)}\n<strong>生效范围：</strong>所有项目 · 所有对话必遵守（永不截断）\n<strong>状态：</strong>${enabled ? '全局生效中' : '已停用'}\n<strong>更新时间：</strong>${escapeHtml(rule.updated_at || rule.created_at || '')}</div>
     <div class="detail-block"><strong>规定正文：</strong>\n${escapeHtml(rule.content)}</div>
     <div class="drawer-actions">
-      <button id="reader-rule-edit" class="btn-primary">✏️ 修改规定</button>
-      <button id="reader-rule-toggle" class="btn-secondary">${enabled ? '⏸ 暂停生效' : '▶ 重新启用'}</button>
-      <button id="reader-rule-delete" class="btn-danger">🗑 删除</button>
+      <button id="reader-rule-edit" class="btn-primary">修改规定</button>
+      <button id="reader-rule-toggle" class="btn-secondary">${enabled ? '暂停生效' : '重新启用'}</button>
+      <button id="reader-rule-delete" class="btn-danger">删除</button>
     </div>
   `;
-  const bodyEl = openSidebarReader(activeRightSlot(), `⚖️ 全局规定 · ${rule.id}`, html);
+  const bodyEl = openSidebarReader(activeRightSlot(), `全局规定 · ${rule.id}`, html);
   bodyEl.querySelector('#reader-rule-edit').addEventListener('click', () => {
     closeSidebarReader(activeRightSlot());
     openGlobalRuleModal(rule);
@@ -2142,7 +2629,7 @@ function openAllGlobalRulesReader(rules) {
     .join('');
   openSidebarReader(
     activeRightSlot(),
-    `⚖️ 全局规定 (${(rules || []).length})`,
+    `全局规定 (${(rules || []).length})`,
     `<div class="reader-meta-bar"><span>作用域：所有项目、所有子项目、所有对话自动置顶遵守</span></div>${blocks || '<div class="empty-state">暂无全局规定</div>'}`
   );
 }
@@ -2167,7 +2654,7 @@ function openDecisionModal(mode = 'create', dec = null, defaultProjectId = '') {
 
   if (mode === 'edit' && dec) {
     const isActive = dec.status === 'active' && dec.kind === 'confirmed';
-    $('modal-decision-title').textContent = isActive ? `✏️ 修改决策 · ${dec.event_id}` : `✅ 确认并修订建议 · ${dec.event_id}`;
+    $('modal-decision-title').textContent = isActive ? `修改决策 · ${dec.event_id}` : `确认并修订建议 · ${dec.event_id}`;
     $('btn-decision-submit').textContent = isActive ? '保存新版本（自动替代旧版）' : '确认并生效';
     projSel.disabled = true;
     topicInput.value = dec.topic || '';
@@ -2178,7 +2665,7 @@ function openDecisionModal(mode = 'create', dec = null, defaultProjectId = '') {
       ? `将生成新的用户确认记录替代 ${dec.event_id}，旧版自动归入历史可追溯；若旧版绑定了稿件，将自动标为 stale 提醒复核。`
       : `将把你的修订内容正式登记为「现行」用户决策，并写入本地原话证据通过 V0.5 硬核验。`;
   } else {
-    $('modal-decision-title').textContent = '⭐ 添加重要决策';
+    $('modal-decision-title').textContent = '添加重要决策';
     $('btn-decision-submit').textContent = '保存并生效';
     projSel.disabled = false;
     topicInput.readOnly = false;
@@ -2203,9 +2690,9 @@ function openDecisionDrawer(dec) {
 
   const actionsHtml = canEdit
     ? `<div class="drawer-actions">
-        <button id="drawer-dec-edit" class="btn-primary">${dec.status === 'pending' ? '✅ 修改并拍板生效' : '✏️ 修改此决策'}</button>
-        ${isActiveConfirmed ? '<button id="drawer-dec-bind" class="btn-secondary">📎 绑定受影响稿件</button>' : ''}
-        ${isActiveConfirmed ? '<button id="drawer-dec-retract" class="btn-danger">🚫 撤回此决策</button>' : ''}
+        <button id="drawer-dec-edit" class="btn-primary">${dec.status === 'pending' ? '修改并拍板生效' : '修改此决策'}</button>
+        ${isActiveConfirmed ? '<button id="drawer-dec-bind" class="btn-secondary">绑定受影响稿件</button>' : ''}
+        ${isActiveConfirmed ? '<button id="drawer-dec-retract" class="btn-danger">撤回此决策</button>' : ''}
       </div>`
     : '';
 
@@ -2216,7 +2703,7 @@ function openDecisionDrawer(dec) {
     ${deps ? `<div class="detail-block"><strong>绑定稿件依赖：</strong>\n${escapeHtml(deps)}</div>` : ''}
     ${actionsHtml}
   `;
-  openGenericDrawer(`⭐ 重要决策 · ${dec.event_id}`, html);
+  openGenericDrawer(`重要决策 · ${dec.event_id}`, html);
 
   const editBtn = $('drawer-dec-edit');
   if (editBtn) {
@@ -2236,7 +2723,7 @@ function openDecisionDrawer(dec) {
         // ignore autocomplete lookup errors
       }
       const ref = await openQuickInputModal({
-        title: `📎 绑定受影响稿件 · ${dec.event_id}`,
+        title: `绑定受影响稿件 · ${dec.event_id}`,
         label: '项目相对路径 *',
         placeholder: '例如 docs/method.md（可从下拉提示选择）',
         hint: '绑定后，若此决策日后被修订或撤回，该稿件将自动亮起 stale 预警提醒复核。',
@@ -2260,7 +2747,7 @@ function openDecisionDrawer(dec) {
   if (retractBtn) {
     retractBtn.addEventListener('click', async () => {
       const reason = await openQuickInputModal({
-        title: `🚫 撤回决定 · ${dec.event_id}`,
+        title: `撤回决定 · ${dec.event_id}`,
         label: `撤回「${dec.topic}」的理由（至少 4 个字）*`,
         defaultValue: `撤回决定 ${dec.event_id}，暂不设替代`,
         minLength: 4,
@@ -2305,7 +2792,7 @@ async function openTurnDrawer(projectId, turnUid) {
       : '';
     const tlHtml = (data.timeline || []).length
       ? `<div class="detail-block"><strong>前后时间线（±2 轮）：</strong>\n${(data.timeline || [])
-          .map((t) => `${t.is_anchor ? '👉 ' : '   '}[${t.created_at}] ${t.prompt_preview}`)
+          .map((t) => `${t.is_anchor ? '> ' : '  '}[${t.created_at}] ${t.prompt_preview}`)
           .join('\n')}</div>`
       : '';
     const html = `
@@ -2405,7 +2892,7 @@ function wireEvents() {
     btn.addEventListener('click', () => {
       toggleReaderWide(btn.dataset.widenReader);
       const isWide = state.wideReader[btn.dataset.widenReader];
-      btn.textContent = isWide ? '⤡ 还原' : '⤢ 宽屏';
+      btn.textContent = isWide ? '还原' : '宽屏';
     });
   });
   document.querySelectorAll('[data-fullscreen-reader]').forEach((btn) => {
@@ -2555,12 +3042,12 @@ function wireEvents() {
         const res = await apiSend('POST', '/api/harness/test', { provider });
         if (msgEl) {
           const lat = res.latency_ms !== undefined ? `（${res.latency_ms}ms）` : '';
-          msgEl.textContent = `${res.ok ? '✅ ' : '⚠️ '}${res.detail || ''}${lat}`;
+          msgEl.textContent = `${res.ok ? '正常 · ' : '异常 · '}${res.detail || ''}${lat}`;
           msgEl.className = `harness-test-msg ${res.ok ? 'is-ok' : 'is-err'}`;
         }
       } catch (err) {
         if (msgEl) {
-          msgEl.textContent = `❌ 检测失败：${err.message}`;
+          msgEl.textContent = `检测失败：${err.message}`;
           msgEl.className = 'harness-test-msg is-err';
         }
       } finally {
@@ -2605,7 +3092,7 @@ function wireEvents() {
           apiSend('POST', '/api/harness/test', { provider: 'antigravity' }),
         ]);
         const summary = results
-          .map((r) => `${r.ok ? '✅' : '⚪'} ${r.detail}`)
+          .map((r) => `${r.ok ? '可用 · ' : '未检测到 · '}${r.detail}`)
           .join(' ｜ ');
         const anyOk = results.some((r) => r.ok);
         if (msgEl) {
@@ -2614,7 +3101,7 @@ function wireEvents() {
         }
       } catch (err) {
         if (msgEl) {
-          msgEl.textContent = `❌ 探测失败：${err.message}`;
+          msgEl.textContent = `探测失败：${err.message}`;
           msgEl.className = 'harness-test-msg is-err';
         }
       } finally {
@@ -2908,7 +3395,7 @@ function wireEvents() {
         await mountProjectResourcePath(val);
         inp.value = '';
         if (msg) {
-          msg.textContent = `✅ 已挂载：${val}`;
+          msg.textContent = `已挂载：${val}`;
           msg.className = 'harness-test-msg is-ok';
         }
         await loadResourcePickerList($('res-picker-search')?.value || '');
@@ -2981,12 +3468,12 @@ function wireEvents() {
           }
         }
         if (msgEl) {
-          msgEl.textContent = `✅ 已为项目安装并保护记忆钩子（${res.project_root}）`;
+          msgEl.textContent = `已为项目安装并保护记忆钩子（${res.project_root}）`;
           msgEl.className = 'harness-test-msg is-ok';
         }
       } catch (err) {
         if (msgEl) {
-          msgEl.textContent = `❌ 安装失败：${err.message}`;
+          msgEl.textContent = `安装失败：${err.message}`;
           msgEl.className = 'harness-test-msg is-err';
         }
       } finally {
@@ -2995,46 +3482,58 @@ function wireEvents() {
     });
   }
 
-  // Switch session
-  $('proj-session-select').addEventListener('change', (ev) => {
+  $('btn-new-chat').addEventListener('click', () => {
     $('proj-input-box').value = '';
     $('proj-recall-error').textContent = '';
     clearChatErrorActions();
-    state.activeSessionId = ev.target.value || newClientSessionId();
+    state.activeSessionId = newClientSessionId();
     state.focusTurnUid = '';
     state.debugMessages = [];
+    state.recallPrefs.viewOverrides = {};
+    state.intentPickerOpen = false;
+    state.lastRecallQuery = '';
+    updateSavingsHint({}, {});
     loadComposerSession();
   });
 
-  const recallDetailsBtn = $('recall-details-summary');
-  if (recallDetailsBtn) {
-    recallDetailsBtn.addEventListener('click', () => {
-      const scroll = $('recall-scroll');
-      setRecallDetailsOpen(scroll ? scroll.classList.contains('hidden') : true);
-    });
-  }
-
-  // Recall rules explanation drawer
+  // Recall rules explanation drawer (reflects active dynamic or classic rules from backend)
   $('btn-recall-rules').addEventListener('click', () => {
+    const recall = state.projectData?.recall;
+    const mode = recall?.memory_mode || state.recallPrefs.memoryMode || 'dynamic';
+    const rules = recall?.cold_archive?.rules || [];
     const r = state.homeData?.system?.memory_rules;
-    if (!r) {
-      openGenericDrawer('热 / 温 / 冷记忆分级、降级与归档机制', '记忆规则暂未加载。');
-      return;
-    }
+    const legend = recall?.priority_legend || {
+      red: '最高优先',
+      orange: '重要',
+      blue: '参考',
+      green: '正常 · 已读',
+    };
+    const legendHtml = ['red', 'orange', 'blue', 'green']
+      .map(
+        (k) =>
+          `<span class="rules-legend-item ${prioClass(k)}"><i class="prio-dot" aria-hidden="true"></i>${escapeHtml(legend[k] || k)}</span>`
+      )
+      .join('');
+    const modeTitle = mode === 'dynamic' ? '当前模式：智能缩放（粒计算动态调度）' : '当前模式：经典分层（热 / 温 / 冷）';
+    const listHtml = rules.length
+      ? `<ul class="rules-plain-list">${rules.map((line) => `<li>${escapeHtml(line)}</li>`).join('')}</ul>`
+      : r
+        ? `<ul class="rules-plain-list">
+            <li>热记忆阈值 ≥ ${r.hot_min}，最多保留前 ${r.hot_periods} 个活跃时期（首条 ≤ ${r.primary_answer_cap} 字，次条 ≤ ${r.hot_answer_cap} 字）</li>
+            <li>温记忆阈值 ${r.warm_min} ~ ${r.hot_min}，压缩为 ≤ ${r.warm_summary_cap} 字精简摘要</li>
+            <li>低于 ${r.warm_min} 或超出 ${r.context_limit} 字预算自动归冷层，原件永久保留在本地索引中</li>
+          </ul>`
+        : '<div class="empty-state">记忆规则暂未加载。</div>';
     openGenericDrawer(
-      '热 / 温 / 冷记忆分级、降级与归档机制',
-      `<div class="detail-block"><strong>1. 🔴 什么时候评为热记忆（保留完整上下文）？</strong>
-• 得分 ≥ ${r.hot_min}，或同一时期命中 ≥ ${r.hot_hits} 个核心实义词，或触发「刚才/继续」时间续接。
-• 仅保留最相关的前 ${r.hot_periods} 个活跃时期（首条 ≤ ${r.primary_answer_cap} 字，次条 ≤ ${r.hot_answer_cap} 字）。
-
-<strong>2. 🟡 谁会被降级为温记忆（压缩为 ≤ ${r.warm_summary_cap} 字摘要）？</strong>
-• <strong>相关性降级</strong>：得分介于 ${r.warm_min} ~ ${r.hot_min} 之间，只需轻量摘要提示。
-• <strong>名额挤出降级</strong>：虽达到热记忆分数，但排在前 ${r.hot_periods} 个最热时期之后，为省 Token 自动降级为温摘要。
-
-<strong>3. ❄️ 什么时候归档至冷记忆（不自动注入）？</strong>
-• 得分低于 ${r.warm_min} 或未命中当前核心实义词；
-• 超出本轮召回上限或超出 ${r.context_limit} 字上下文预算。
-• <strong>安全保障</strong>：归档绝不删除原件，所有冷记忆永久留在 SQLite 索引中，随时可点击按需回读全文与前后时间线。</div>`
+      '记忆调度与分级规则',
+      `<div class="detail-block">
+        <strong>${escapeHtml(modeTitle)}</strong>
+        ${listHtml}
+        <div class="rules-legend-block">
+          <strong>优先级色标说明</strong>
+          <div class="rules-legend-row">${legendHtml}</div>
+        </div>
+      </div>`
     );
   });
 
@@ -3046,77 +3545,11 @@ function wireEvents() {
     ));
   }
 
-  // Preview the context assembled for a question.
-  $('proj-input-form').addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const box = $('proj-input-box');
-    const originalInput = box.value;
-    const q = originalInput.trim();
-    const button = $('btn-preview-recall');
-    const error = $('proj-recall-error');
-    if (!q || button.disabled) return;
-    const projectId = state.activeProjectId;
-    const sessionId = state.activeSessionId;
-    const messages = state.debugMessages;
-    const isCurrentSession = () => state.view === 'project'
-      && state.activeSessionId === sessionId && state.debugMessages === messages;
-    const agent = $('proj-agent-select').value;
-    const model = $('proj-model-select').value;
-    const agentObj = (state.agentCatalog || []).find((a) => a.id === agent);
-    const effort = $('proj-effort-select').value;
-    const effortTxt = effort ? ` · 推理:${EFFORT_LABELS[effort] || effort}` : '';
-    const engineLabel = `${agentObj?.name || agent} / ${model}${effortTxt}`;
-    const useMemory = $('proj-use-memory').checked;
-    error.textContent = '';
-    clearChatErrorActions();
-    setComposerBusy(true);
-    let recall;
-    try {
-      recall = await apiSend('POST', '/api/recall', {
-        project_id: projectId,
-        query: q,
-        session_id: sessionId,
-        use_memory: useMemory,
-        memory_readback: $('proj-memory-readback').checked && $('proj-agent-select').value === 'Ollama',
-      });
-    } catch (err) {
-      if (isCurrentSession()) {
-        error.textContent = `预览失败，请重试。 ${err.message}`;
-      }
-      return;
-    } finally {
-      setComposerBusy(false);
-    }
-    if (!isCurrentSession()) return;
-    if (box.value === originalInput) box.value = '';
-    const uid = `debug-${Date.now()}`;
-    const injectedTok = recall.budget?.used_tokens || 0;
-    const qTok = recall.query_tokens;
-    const grCount = (recall.pinned_global_rules || []).length;
-    const reply = `记忆召回预览 · 已加载 ${grCount} 条全局规定，命中 ${(recall.hot || []).length} 条热记忆、${(recall.warm || []).length} 条温记忆。\n本次上下文共 ${recall.budget?.used_chars ?? 0} 字，约 ${injectedTok} Token。可在右侧查看命中条目及召回依据。`;
-    state.debugMessages.push({
-      turn_uid: uid,
-      source: engineLabel,
-      window_tag: '召回预览',
-      created_at: new Date().toISOString().slice(0, 19),
-      prompt: q,
-      answer: reply,
-      est_tokens: qTok + injectedTok,
-    });
-    state.focusTurnUid = uid;
-    renderChatStream(state.projectData?.messages || []);
-    renderRecallPanel(recall, { expandDetails: true });
-    updateTokenCounter({
-      turn_tokens: qTok + injectedTok,
-      session_tokens: (state.projectData?.token_counter?.session_tokens || 0) + qTok + injectedTok,
-      injected_memory_tokens: injectedTok,
-    });
-  });
-
-  // Real model execution via Harness SSE Streaming + Stop Generation
+  // Real model execution via Harness SSE Streaming + Stop Generation (Enter submits directly)
   let activeChatAbort = null;
   const runChatBtn = $('btn-run-chat');
   const stopChatBtn = $('btn-stop-chat');
+  const projInputForm = $('proj-input-form');
   if (stopChatBtn) {
     stopChatBtn.addEventListener('click', () => {
       if (!activeChatAbort) return;
@@ -3125,8 +3558,9 @@ function wireEvents() {
       activeChatAbort.abort();
     });
   }
-  if (runChatBtn) {
-    runChatBtn.addEventListener('click', async () => {
+  if (projInputForm && runChatBtn) {
+    projInputForm.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
       const box = $('proj-input-box');
       const originalInput = box.value;
       const q = originalInput.trim();
@@ -3193,6 +3627,14 @@ function wireEvents() {
       let cancelled = false;
       let disconnected = false;
 
+      // A late preview must not replace the execution's recall panel.
+      state.recallRequestSeq += 1;
+      $('recall-scroll').classList.remove('is-updating');
+      if (q !== state.lastRecallQuery) {
+        state.recallPrefs.viewOverrides = {};
+      }
+      state.lastRecallQuery = q;
+
       try {
         const resp = await fetch('/api/chat/stream', {
           method: 'POST',
@@ -3205,8 +3647,8 @@ function wireEvents() {
             model,
             reasoning_effort: effort,
             use_memory: useMemory,
-            memory_readback: $('proj-memory-readback').checked && $('proj-agent-select').value === 'Ollama',
             persist: true,
+            ...buildRecallParams(),
           }),
           signal: controller.signal,
         });
@@ -3243,7 +3685,7 @@ function wireEvents() {
           } else if (evName === 'meta') {
             if (current()) runChatBtn.textContent = '等待响应…';
             if (statusNode) statusNode.textContent = `已加载 ${(payload.recall?.pinned_global_rules || []).length} 条全局规定，等待 ${agent} 响应…`;
-            if (current() && payload.recall) renderRecallPanel(payload.recall, { expandDetails: true });
+            if (current() && payload.recall) renderRecallPanel(payload.recall);
           } else if (evName === 'reasoning') {
             if (!accText) {
               if (current()) runChatBtn.textContent = '推理中…';
@@ -3339,8 +3781,9 @@ function wireEvents() {
         runChatBtn.textContent = origLabel;
       }
       if (!current()) return;
+      state.recallPrefs.viewOverrides = {};
       if (donePayload.recall) {
-        renderRecallPanel(donePayload.recall, { expandDetails: true });
+        renderRecallPanel(donePayload.recall);
       }
       if (donePayload.token_counter) {
         updateTokenCounter({
@@ -3348,6 +3791,8 @@ function wireEvents() {
           session_tokens: state.projectData?.token_counter?.session_tokens || donePayload.token_counter.turn_tokens || 0,
           injected_memory_tokens: donePayload.token_counter.injected_memory_tokens || 0,
           exact: Boolean(donePayload.token_counter.exact),
+          resumed: Boolean(donePayload.token_counter.resumed),
+          cache_read_tokens: Number(donePayload.token_counter.cache_read_tokens || 0),
         });
       }
     });
@@ -3358,7 +3803,7 @@ async function runOneClickInstallAntigravityCli(msgEl, btnEl, { onDone } = {}) {
   const origLabel = btnEl ? btnEl.textContent : '';
   if (btnEl) {
     btnEl.disabled = true;
-    btnEl.textContent = '⏳ 正在安装 agy…';
+    btnEl.textContent = '正在安装 agy…';
   }
   if (msgEl) {
     msgEl.textContent = '正在下载并运行 Antigravity CLI 官方安装脚本，预计需 10～60 秒…';
@@ -3383,14 +3828,14 @@ async function runOneClickInstallAntigravityCli(msgEl, btnEl, { onDone } = {}) {
       }
     }
     if (msgEl) {
-      msgEl.textContent = `✅ ${res.message}`;
+      msgEl.textContent = `${res.message}`;
       msgEl.className = 'harness-test-msg is-ok';
     }
     if (typeof onDone === 'function') onDone(res);
     return res;
   } catch (err) {
     if (msgEl) {
-      msgEl.textContent = `❌ 安装失败：${err.message}`;
+      msgEl.textContent = `安装失败：${err.message}`;
       msgEl.className = 'harness-test-msg is-err';
     }
     return null;
@@ -3407,12 +3852,12 @@ async function runOpenAntigravityCliLogin(msgEl, btnEl) {
   try {
     const res = await apiSend('POST', '/api/harness/open-cli-login', { agent: 'antigravity' });
     if (msgEl) {
-      msgEl.textContent = `🔑 ${res.message}`;
+      msgEl.textContent = `${res.message}`;
       msgEl.className = 'harness-test-msg is-ok';
     }
   } catch (err) {
     if (msgEl) {
-      msgEl.textContent = `❌ ${err.message}`;
+      msgEl.textContent = `${err.message}`;
       msgEl.className = 'harness-test-msg is-err';
     }
   } finally {
@@ -3448,7 +3893,7 @@ function renderChatErrorActions(agent, errCode, errMsg) {
     const switchBtn = document.createElement('button');
     switchBtn.type = 'button';
     switchBtn.className = 'chip-btn chip-accent';
-    switchBtn.textContent = `🚀 一键改用 ${fallback.label || fallback.name}`;
+    switchBtn.textContent = `一键改用 ${fallback.label || fallback.name}`;
     switchBtn.addEventListener('click', () => changeProjectEngine(fallback.id));
     box.appendChild(switchBtn);
   }
@@ -3457,7 +3902,7 @@ function renderChatErrorActions(agent, errCode, errMsg) {
     const installBtn = document.createElement('button');
     installBtn.type = 'button';
     installBtn.className = 'chip-btn';
-    installBtn.textContent = '⚡ 一键安装并配置 Antigravity CLI';
+    installBtn.textContent = '一键安装并配置 Antigravity CLI';
     installBtn.addEventListener('click', () => {
       const errNode = $('proj-recall-error');
       runOneClickInstallAntigravityCli(errNode, installBtn, {
@@ -3467,7 +3912,7 @@ function renderChatErrorActions(agent, errCode, errMsg) {
             const loginBtn = document.createElement('button');
             loginBtn.type = 'button';
             loginBtn.className = 'chip-btn chip-accent';
-            loginBtn.textContent = '🔑 打开终端完成首次登录';
+            loginBtn.textContent = '打开终端完成首次登录';
             loginBtn.addEventListener('click', () => runOpenAntigravityCliLogin(errNode, loginBtn));
             box.appendChild(loginBtn);
           }
@@ -3480,7 +3925,7 @@ function renderChatErrorActions(agent, errCode, errMsg) {
   const cfgBtn = document.createElement('button');
   cfgBtn.type = 'button';
   cfgBtn.className = 'chip-btn';
-  cfgBtn.textContent = '🔌 打开 API 配置';
+  cfgBtn.textContent = '打开 API 配置';
   cfgBtn.addEventListener('click', () => {
     $('btn-open-harness-settings')?.click();
   });

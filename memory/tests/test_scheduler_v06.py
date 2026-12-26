@@ -196,6 +196,160 @@ class TestSchedule(unittest.TestCase):
         for scenario in (baseline.test_generic, baseline.test_entity, baseline.test_fallback):
             scenario(self.raw / scenario.__name__ / 'raw')
 
+    def test_v064_task_override_and_view_overrides(self):
+        body = '金雀信标架构记录。' + '详细说明段落。' * 220 + '天线高度为三米，路径在 src/beacon/core.py。'
+        write(self.raw, 'beacon_v064', '金雀信标维护', body)
+        query = '概览金雀信标天线高度'
+
+        auto_trace = store.explain_recall(query, self.raw, max_chars=cfg.BUDGET_PRESETS['detailed'], dynamic=True)
+        self.assertEqual(auto_trace.detected_task_intent, '概览')
+        self.assertEqual(auto_trace.task_intent, '概览')
+        self.assertEqual(auto_trace.entry_meta['beacon_v064#t']['view_level'], 2)
+        self.assertEqual(auto_trace.entry_meta['beacon_v064#t']['view_label'], '核心摘要')
+
+        debug_trace = store.explain_recall(
+            query, self.raw, max_chars=cfg.BUDGET_PRESETS['detailed'], dynamic=True, task_override='调试'
+        )
+        self.assertEqual(debug_trace.detected_task_intent, '概览')
+        self.assertEqual(debug_trace.task_intent, '调试')
+        self.assertEqual(debug_trace.entry_meta['beacon_v064#t']['view_level'], 3)
+        self.assertEqual(debug_trace.entry_meta['beacon_v064#t']['view_label'], '详细证据')
+        self.assertTrue(debug_trace.entry_meta['beacon_v064#t']['can_shrink'])
+
+        shrunk_trace = store.explain_recall(
+            query, self.raw, max_chars=cfg.BUDGET_PRESETS['standard'], dynamic=True,
+            view_overrides={'beacon_v064#t': 0},
+        )
+        self.assertEqual(shrunk_trace.entry_meta['beacon_v064#t']['view_level'], 0)
+        self.assertEqual(shrunk_trace.entry_meta['beacon_v064#t']['view_label'], '仅目录')
+        self.assertTrue(shrunk_trace.entry_meta['beacon_v064#t']['can_expand'])
+        self.assertFalse(shrunk_trace.entry_meta['beacon_v064#t']['can_shrink'])
+        shrunk_picks = store.query_memory(
+            query, self.raw, max_chars=cfg.BUDGET_PRESETS['standard'], dynamic=True,
+            view_overrides={'beacon_v064#t': 0},
+        )
+        self.assertEqual([e for _, _, e, _, _ in shrunk_trace.selected], shrunk_picks)
+
+        expanded_trace = store.explain_recall(
+            query, self.raw, max_chars=cfg.BUDGET_PRESETS['standard'], dynamic=True,
+            view_overrides={'beacon_v064#t': 3},
+        )
+        self.assertEqual(expanded_trace.entry_meta['beacon_v064#t']['view_level'], 3)
+        self.assertLessEqual(expanded_trace.used_chars, cfg.BUDGET_PRESETS['standard'])
+
+    def test_v064_seen_turn_dedup_and_upgrade(self):
+        body1 = '青铜水闸巡检日志。' + '水位巡查记录。' * 160 + '闸门开启高度为 45 cm。'
+        body2 = '青铜水闸备用泵配置：默认开启二号泵。'
+        write(self.raw, 'sluice1', '青铜水闸巡检', body1)
+        write(self.raw, 'sluice2', '青铜水闸备用泵', body2)
+
+        # In overview mode, sluice1#t caps at V2. Marking it seen at V2 skips it.
+        skipped = store.explain_recall(
+            '概览青铜水闸巡检与备用泵',
+            self.raw,
+            max_chars=cfg.BUDGET_PRESETS['standard'],
+            dynamic=True,
+            seen_turn_levels={'sluice1#t': 2},
+        )
+        self.assertEqual(skipped.skipped_seen_count, 1)
+        self.assertEqual(skipped.rejected.get('sluice1#t'), '本会话已读，已跳过')
+        selected_uids = [row['turn_uid'] for row, _, _, _, _ in skipped.selected]
+        self.assertNotIn('sluice1#t', selected_uids)
+        self.assertIn('sluice2#t', selected_uids)
+
+        # If previously seen only at V1 and current task allows V3, it upgrades instead of skipping.
+        upgraded = store.explain_recall(
+            '排查青铜水闸巡检故障',
+            self.raw,
+            max_chars=cfg.BUDGET_PRESETS['detailed'],
+            dynamic=True,
+            seen_turn_levels={'sluice1#t': 1},
+        )
+        self.assertEqual(upgraded.skipped_seen_count, 0)
+        self.assertGreater(upgraded.entry_meta['sluice1#t']['view_level'], 1)
+
+        # Explicit view_overrides bypasses seen-skip so user can re-expand manually.
+        forced = store.explain_recall(
+            '概览青铜水闸巡检与备用泵',
+            self.raw,
+            max_chars=cfg.BUDGET_PRESETS['standard'],
+            dynamic=True,
+            seen_turn_levels={'sluice1#t': 2},
+            view_overrides={'sluice1#t': 2},
+        )
+        self.assertEqual(forced.skipped_seen_count, 0)
+        self.assertIn('sluice1#t', forced.entry_meta)
+
+    def test_v064_top3_evidence_badges_and_budget(self):
+        padding = '星轨调度器巡检常规记录。' * 70
+        for idx in range(1, 5):
+            body = (
+                f'星轨调度器模块{idx}记录。' + padding
+                + f'\n入口脚本在 src/orbit/mod_{idx}.py，重复引用 src/orbit/mod_{idx}.py。\n'
+                + f'P95 耗时为 {idx}2.5 ms，当前发布版本为 v2.{idx}.0。\n'
+            )
+            write(self.raw, f'orbit{idx}', f'星轨调度器模块{idx}路径与耗时', body)
+
+        query = '核实星轨调度器各模块的文件路径、耗时和版本'
+        trace = store.explain_recall(query, self.raw, max_chars=cfg.BUDGET_PRESETS['detailed'], dynamic=True)
+        self.assertLessEqual(trace.used_chars, cfg.BUDGET_PRESETS['detailed'])
+        self.assertGreaterEqual(len(trace.selected), 3)
+        for rank_idx, (row, _, _, _, _) in enumerate(trace.selected):
+            uid = row['turn_uid']
+            badges = trace.entry_meta[uid]['evidence_badges']
+            if rank_idx < 3:
+                self.assertGreaterEqual(len(badges), 1)
+                self.assertLessEqual(len(badges), cfg.EVIDENCE_BADGE_LIMIT)
+                texts = [b['text'] for b in badges]
+                self.assertEqual(len(texts), len(set(texts)))
+                self.assertTrue(all(b['kind'] in ('path', 'value') for b in badges))
+            else:
+                self.assertEqual(badges, [])
+
+    def test_task_aware_time_decay_and_trace_preservation(self):
+        def write_at(sid, ts_iso, prompt, answer):
+            f = self.raw / (sid + '.json')
+            rows = {'u': [ts_iso, '用户', prompt], 'a': [ts_iso, '助手', answer]}
+            baseline.links.write(f, rows)
+            baseline.links.build(f, rows, {'u': 't', 'a': 't'})
+
+        # Old brainstorm repeats keywords more times; recent turn has the concise current design.
+        write_at(
+            'old_v1', '2026-03-01T10:00:00Z',
+            '云雀网关架构早期设想',
+            '云雀网关架构采用单线程轮询。云雀网关架构说明，云雀网关架构讨论。',
+        )
+        write_at(
+            'new_v2', '2026-03-06T10:00:00Z',
+            '云雀网关架构调整',
+            '云雀网关架构改为异步双通道。',
+        )
+        write_at(
+            'unique_old', '2026-02-15T08:00:00Z',
+            '琥珀冷库除霜周期',
+            '琥珀冷库每十四天自动除霜一次。',
+        )
+
+        # Present/design query prioritizes the recent architecture over verbose 5-day-old brainstorm.
+        now_picks = store.query_memory('现在的云雀网关架构是怎么设计的', self.raw, max_chars=2500, dynamic=True)
+        self.assertEqual(now_picks[0][1][-1][1], 'new_v2#t')
+        self.assertIn('异步双通道', json.dumps(now_picks[0], ensure_ascii=False))
+
+        # Historical lookback ('追溯') disables time decay so the denser origin turn ranks first.
+        hist_picks = store.query_memory('追溯最早云雀网关架构是怎么设想的', self.raw, max_chars=2500, dynamic=True)
+        self.assertEqual(hist_picks[0][1][-1][1], 'old_v1#t')
+
+        # Manual task_override='追溯' in explain_recall and query_memory must agree and disable decay.
+        override_trace = store.explain_recall(
+            '云雀网关架构方案', self.raw, max_chars=2500, dynamic=True, task_override='追溯'
+        )
+        self.assertEqual(override_trace.time_alpha, 0.0)
+        self.assertEqual(override_trace.selected[0][0]['turn_uid'], 'old_v1#t')
+
+        # Unique old memory with no newer competitor still passes eligibility thresholds cleanly.
+        unique_picks = store.query_memory('琥珀冷库除霜周期是多久', self.raw, max_chars=2500, dynamic=True)
+        self.assertTrue(unique_picks and '十四天' in json.dumps(unique_picks, ensure_ascii=False))
+
 
 if __name__ == '__main__':
     unittest.main()

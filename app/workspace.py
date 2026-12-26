@@ -14,6 +14,7 @@ import re
 import sqlite3
 import sys
 import threading
+import time
 import urllib.request
 import uuid
 from contextlib import closing, redirect_stdout
@@ -32,6 +33,7 @@ import decisions  # noqa: E402
 import links  # noqa: E402
 import paths  # noqa: E402
 import readback  # noqa: E402
+import scheduler  # noqa: E402
 import store  # noqa: E402
 from harness import HarnessError, HarnessManager, OPENAI_PRESETS, RunRequest, estimate_tokens  # noqa: E402
 
@@ -269,6 +271,10 @@ class AppWorkspace:
         self.data_dir = Path(data_dir).resolve() if data_dir else (self.repo_root / '.local-memory').resolve()
         self.state_file = Path(state_file).resolve() if state_file else (self.data_dir / 'app_state.json')
         self.harness = HarnessManager(self.data_dir)
+        self._catalog_lock = threading.Lock()
+        self._catalog_cache: tuple[str, float, list[dict]] | None = None
+        self._catalog_refreshing = False
+        self._project_tokens_cache: dict[str, tuple[int, int, int]] = {}
         self._ensure_state()
 
     def _discover_window_subprojects(self, main_proj: dict) -> list[dict]:
@@ -749,7 +755,8 @@ class AppWorkspace:
                     is_hot = hot_score >= 4.5 and substance >= 2.0
                     hot_item = dict(item)
                     hot_item['memory_tier'] = 'hot' if is_hot else 'warm'
-                    hot_item['memory_tier_label'] = '🔴 最近热记忆' if is_hot else '🟡 温记忆'
+                    hot_item['memory_tier_label'] = '最近热记忆' if is_hot else '温记忆'
+                    hot_item['priority'] = cfg.TIER_PRIORITY['hot' if is_hot else 'warm']
                     hot_item['hot_score'] = hot_score
                     hot_item['hot_reason'] = ' · '.join([recency_tag] + reasons[:2]) if reasons else recency_tag
                     hot_item['_ts'] = ts_val
@@ -909,8 +916,41 @@ class AppWorkspace:
             'weeks': weeks,
         }
 
-    def _build_agent_catalog(self, state: dict | None = None) -> list[dict]:
+    def _catalog_cache_key(self, st: dict) -> str:
+        cfg_file = self.data_dir / 'harness_config.json'
+        try:
+            cfg_mtime = cfg_file.stat().st_mtime_ns
+        except OSError:
+            cfg_mtime = 0
+        custom = st.get('custom_models') if isinstance(st.get('custom_models'), dict) else {}
+        return f'{cfg_mtime}:{json.dumps(custom, sort_keys=True, ensure_ascii=False)}'
+
+    def _build_agent_catalog(self, state: dict | None = None, *, force: bool = False) -> list[dict]:
         st = state if state is not None else self._load_state()
+        cache_key = self._catalog_cache_key(st)
+        now = time.monotonic()
+        if not force:
+            with self._catalog_lock:
+                hit = self._catalog_cache
+                if hit and hit[0] == cache_key:
+                    cached_at, cached_items = hit[1], hit[2]
+                    if now - cached_at < 60.0:
+                        return [dict(item) for item in cached_items]
+                    if not self._catalog_refreshing:
+                        self._catalog_refreshing = True
+
+                        def _bg_refresh() -> None:
+                            try:
+                                self._build_agent_catalog(force=True)
+                            except Exception:
+                                pass
+                            finally:
+                                with self._catalog_lock:
+                                    self._catalog_refreshing = False
+
+                        threading.Thread(target=_bg_refresh, daemon=True).start()
+                    return [dict(item) for item in cached_items]
+
         custom = st.get('custom_models') if isinstance(st.get('custom_models'), dict) else {}
         codex_model, codex_effort = _detect_codex_model()
         h_pub = self.harness.get_public_config()
@@ -945,7 +985,7 @@ class AppWorkspace:
         cx_hook = (self.repo_root / '.codex' / 'hooks.json').is_file()
         dsh_has_dir = bool(dsh_dir and dsh_dir.is_dir())
 
-        return [
+        result = [
             {
                 'id': 'Antigravity',
                 'name': 'Antigravity',
@@ -1023,6 +1063,9 @@ class AppWorkspace:
                 'models': oa_models,
             },
         ]
+        with self._catalog_lock:
+            self._catalog_cache = (cache_key, time.monotonic(), [dict(item) for item in result])
+        return result
 
     def add_custom_model(self, agent: str, model: str) -> list[dict]:
         ag = (agent or '').strip()
@@ -1070,6 +1113,11 @@ class AppWorkspace:
                 'primary_answer_cap': cfg.PRIMARY_ANSWER,
                 'hot_answer_cap': cfg.HOT_ANSWER,
                 'warm_summary_cap': cfg.WARM_SUMMARY,
+                'default_memory_mode': cfg.DEFAULT_MEMORY_MODE,
+                'default_budget_preset': cfg.DEFAULT_BUDGET_PRESET,
+                'budget_presets': self._budget_presets_payload(),
+                'available_intents': self._available_intents_payload(),
+                'view_level_labels': {str(k): v for k, v in cfg.VIEW_LEVEL_LABELS.items()},
             },
         }
 
@@ -1168,7 +1216,8 @@ class AppWorkspace:
                                 hit['turn_uid'], estimate_tokens(hit.get('prompt_preview', ''))
                             )
                             hit['memory_tier'] = 'hot' if idx_h < 3 else 'warm'
-                            hit['memory_tier_label'] = '🔴 检索热命中' if idx_h < 3 else '🟡 检索温命中'
+                            hit['memory_tier_label'] = '检索热命中' if idx_h < 3 else '检索温命中'
+                            hit['priority'] = cfg.TIER_PRIORITY['hot' if idx_h < 3 else 'warm']
                             hit['hot_reason'] = f'关键词「{q_clean}」匹配'
                             searched_memories.append(hit)
 
@@ -1268,13 +1317,176 @@ class AppWorkspace:
             'system': self._system_status(state),
         }
 
+    @staticmethod
+    def _estimate_budget_tokens(max_chars: int) -> int:
+        return estimate_tokens('中' * max(0, int(max_chars)))
+
+    @classmethod
+    def _available_intents_payload(cls) -> list[dict]:
+        return [
+            {'id': key, 'label': cfg.TASK_INTENT_LABELS.get(key, key)}
+            for key in cfg.TASK_VIEWS
+        ]
+
+    @classmethod
+    def _budget_presets_payload(cls) -> list[dict]:
+        return [
+            {
+                'id': preset_id,
+                'label': cfg.BUDGET_PRESET_LABELS.get(preset_id, preset_id),
+                'max_chars': int(max_chars),
+                'max_tokens': cls._estimate_budget_tokens(max_chars),
+            }
+            for preset_id, max_chars in cfg.BUDGET_PRESETS.items()
+        ]
+
+    @staticmethod
+    def _normalize_memory_mode(memory_mode: str = '') -> str:
+        mode = str(memory_mode or '').strip().lower()
+        if mode == 'classic':
+            return 'classic'
+        return cfg.DEFAULT_MEMORY_MODE
+
+    @staticmethod
+    def _normalize_budget_preset(budget_preset: str = '') -> tuple[str, int]:
+        preset = str(budget_preset or '').strip().lower()
+        if preset in cfg.BUDGET_PRESETS:
+            return preset, int(cfg.BUDGET_PRESETS[preset])
+        default_id = cfg.DEFAULT_BUDGET_PRESET
+        return default_id, int(cfg.BUDGET_PRESETS[default_id])
+
+    @staticmethod
+    def _normalize_task_intent(task_intent: str = '') -> str:
+        intent = str(task_intent or '').strip()
+        return intent if intent in cfg.TASK_VIEWS else ''
+
+    @staticmethod
+    def _normalize_view_overrides(raw_overrides) -> dict[str, int]:
+        if isinstance(raw_overrides, str):
+            raw_text = raw_overrides.strip()
+            if not raw_text:
+                return {}
+            try:
+                raw_overrides = json.loads(raw_text)
+            except Exception:
+                return {}
+        if not isinstance(raw_overrides, dict):
+            return {}
+        max_level = len(cfg.VIEW_LIMITS) - 1
+        cleaned: dict[str, int] = {}
+        for raw_uid, raw_level in raw_overrides.items():
+            uid = str(raw_uid or '').strip()
+            if not uid:
+                continue
+            try:
+                level = int(raw_level)
+            except (TypeError, ValueError):
+                continue
+            cleaned[uid] = max(0, min(max_level, level))
+        return cleaned
+
+    @staticmethod
+    def _is_wd_session(session_id: str) -> bool:
+        return bool(re.fullmatch(r'wd-[a-zA-Z0-9._-]{3,80}', (session_id or '').strip()))
+
+    def _load_session_seen_levels(self, project: dict, session_id: str) -> dict[str, int]:
+        sid = (session_id or '').strip()
+        if not self._is_wd_session(sid):
+            return {}
+        raw_dir = _raw_dir_for_project(project)
+        raw_file = raw_dir / f'{sid}.json'
+        seen_file = raw_dir.parent / 'cli_sessions' / f'{sid}.seen.json'
+        if not raw_file.is_file() or not seen_file.is_file():
+            return {}
+        saved = _safe_read_json(seen_file, {})
+        if not isinstance(saved, dict):
+            return {}
+        try:
+            current_mtime = raw_file.stat().st_mtime_ns
+        except OSError:
+            return {}
+        if (
+            saved.get('session_id') != sid
+            or saved.get('project_id') != project.get('id')
+            or saved.get('mtime') != current_mtime
+        ):
+            return {}
+        raw_seen = saved.get('seen')
+        if not isinstance(raw_seen, dict):
+            return {}
+        out: dict[str, int] = {}
+        for uid, level in raw_seen.items():
+            key = str(uid or '').strip()
+            if not key:
+                continue
+            try:
+                out[key] = int(level)
+            except (TypeError, ValueError):
+                continue
+        return out
+
+    def _record_session_seen_levels(self, project: dict, session_id: str, recall: dict) -> None:
+        sid = (session_id or '').strip()
+        if not self._is_wd_session(sid) or not isinstance(recall, dict):
+            return
+        raw_dir = _raw_dir_for_project(project)
+        raw_file = raw_dir / f'{sid}.json'
+        if not raw_file.is_file():
+            return
+        seen_file = raw_dir.parent / 'cli_sessions' / f'{sid}.seen.json'
+        lock_file = raw_dir.parent / '.bridge.lock'
+        with paths.file_lock(lock_file):
+            existing: dict[str, int] = {}
+            saved = _safe_read_json(seen_file, {})
+            if (
+                isinstance(saved, dict)
+                and saved.get('session_id') == sid
+                and saved.get('project_id') == project.get('id')
+                and isinstance(saved.get('seen'), dict)
+            ):
+                for uid, level in saved['seen'].items():
+                    key = str(uid or '').strip()
+                    if not key:
+                        continue
+                    try:
+                        existing[key] = int(level)
+                    except (TypeError, ValueError):
+                        continue
+            for item in (recall.get('hot') or []) + (recall.get('warm') or []):
+                uid = str(item.get('turn_uid') or '').strip()
+                if not uid:
+                    continue
+                try:
+                    level = int(item.get('view_level'))
+                except (TypeError, ValueError):
+                    continue
+                if level > existing.get(uid, -1):
+                    existing[uid] = level
+            try:
+                mtime = raw_file.stat().st_mtime_ns
+            except OSError:
+                return
+            _write_json_atomic(
+                seen_file,
+                {
+                    'session_id': sid,
+                    'project_id': project.get('id'),
+                    'mtime': mtime,
+                    'seen': existing,
+                },
+            )
+
     def explain_recall(
         self,
         project_id: str,
         query: str,
         current_session_id: str = '',
         use_memory: bool = True,
-        *, memory_readback: bool = False,
+        *,
+        memory_mode: str = '',
+        budget_preset: str = '',
+        task_intent: str = '',
+        view_overrides: dict | str | None = None,
     ) -> dict:
         """Adapt the engine's selected turns to the desktop preview contract."""
         state, project = self._find_project(project_id)
@@ -1282,28 +1494,49 @@ class AppWorkspace:
         q_stripped = (query or '').strip()
         active_global_rules = self._active_global_rules(state)
 
-        base_rules = [
-            f'得分低于温阈值（< {cfg.WARM_MIN}）或未命中任何实义关键词 → 自动归档至冷层，不注入上下文',
-            f'超出热时期上限（前 {cfg.HOT_PERIODS} 个时期）但得分达标 → 降级为温记忆摘要（≤ {cfg.WARM_SUMMARY} 字）',
-            f'超出本轮召回名额（最多 {cfg.RANKED_LIMIT} 轮精排）或超出 {cfg.CONTEXT_LIMIT} 字总预算 → 归档至冷层',
-            '归档不删除任何原件：所有冷记忆均保留在 SQLite 索引中，可随时按需点击展开原文与前后时间线',
-        ]
+        mode = self._normalize_memory_mode(memory_mode)
+        preset_id, max_chars = self._normalize_budget_preset(budget_preset)
+        intent_override = self._normalize_task_intent(task_intent)
+        overrides = self._normalize_view_overrides(view_overrides)
+        detected_intent = scheduler.task_type(q_stripped) if q_stripped else '通用'
+        effective_intent = intent_override or detected_intent
+
+        base_rules = self._recall_rules(mode, max_chars)
 
         payload = {
             'query': q_stripped,
             'query_tokens': estimate_tokens(q_stripped),
             'use_memory': use_memory,
+            'memory_mode': mode,
+            'budget_preset': preset_id,
+            'task_intent': effective_intent,
+            'detected_task_intent': detected_intent,
+            'available_intents': self._available_intents_payload(),
+            'budget_presets': self._budget_presets_payload(),
+            'skipped_seen_count': 0,
+            'priority_legend': dict(cfg.PRIORITY_LABELS),
+            'view_levels': [{'level': lv, 'label': name} for lv, name in sorted(cfg.VIEW_LEVEL_LABELS.items())],
+            'pull_level': cfg.RECALL_PULL_LEVEL,
+            'time_profile': self._time_profile_payload(0.0, 0.0),
             'extracted_terms': {'all_keys': [], 'specific_keys': [], 'is_recent': False},
-            'budget': {'used_chars': 0, 'max_chars': cfg.CONTEXT_LIMIT, 'used_tokens': 0},
+            'budget': {
+                'used_chars': 0,
+                'max_chars': max_chars,
+                'used_tokens': 0,
+                'max_tokens': self._estimate_budget_tokens(max_chars),
+            },
             'pinned_global_rules': active_global_rules,
             'pinned_decisions': [],
             'hot': [],
             'warm': [],
+            'injected': [],
             'cold_archive': {
                 'total_cold_count': 0,
                 'scanned_candidates': 0,
                 'rules': base_rules,
                 'samples': [],
+                'candidate_samples': [],
+                'skipped_seen_samples': [],
             },
         }
 
@@ -1321,13 +1554,23 @@ class AppWorkspace:
         if not raw_dir.is_dir() and not paths.db_path_for(raw_dir).is_file():
             return payload
 
+        seen_levels = self._load_session_seen_levels(project, current_session_id) if mode == 'dynamic' else None
         trace = store.explain_recall(
-            q_stripped, raw_dir, current_session_id,
-            max_chars=cfg.READBACK_INITIAL_CHARS if memory_readback else cfg.CONTEXT_LIMIT,
-            dynamic=True if memory_readback else None,
+            q_stripped,
+            raw_dir,
+            current_session_id,
+            max_chars=max_chars,
+            dynamic=(mode == 'dynamic'),
+            task_override=intent_override or None,
+            view_overrides=overrides or None,
+            seen_turn_levels=seen_levels,
         )
-        if memory_readback:
-            payload['budget']['max_chars'] = cfg.READBACK_INITIAL_CHARS
+        payload['task_intent'] = trace.task_intent or effective_intent
+        payload['detected_task_intent'] = trace.detected_task_intent or detected_intent
+        payload['skipped_seen_count'] = int(trace.skipped_seen_count or 0)
+        payload['time_profile'] = self._time_profile_payload(
+            float(trace.time_alpha or 0.0), float(trace.time_half_life_hours or 0.0)
+        )
         payload['extracted_terms'] = {
             'all_keys': trace.keys[:20],
             'specific_keys': trace.specific_keys[:16],
@@ -1335,7 +1578,7 @@ class AppWorkspace:
         }
         selected = set()
         context = []
-        for row, origin, (title, parts), size, view in trace.selected:
+        for rank, (row, origin, (title, parts), size, view) in enumerate(trace.selected):
             uid = row['turn_uid']
             selected.add(uid)
             hot = origin == '热'
@@ -1350,11 +1593,48 @@ class AppWorkspace:
             reason = '同窗或最近对话续接' if uid == trace.recent_uid else origin
             if matched:
                 reason += f' · 命中词：{"、".join(matched[:6])}'
+            meta = trace.entry_meta.get(uid) if isinstance(trace.entry_meta, dict) else None
+            if meta:
+                view_level = int(meta.get('view_level', 0))
+                view_label = str(meta.get('view_label') or cfg.VIEW_LEVEL_LABELS.get(view_level, f'V{view_level}'))
+                can_expand = bool(meta.get('can_expand', False))
+                can_shrink = bool(meta.get('can_shrink', False))
+                raw_badges = list(meta.get('evidence_badges') or [])
+            else:
+                view_level = 3 if hot else 2
+                view_label = cfg.VIEW_LEVEL_LABELS.get(view_level, f'V{view_level}')
+                can_expand = False
+                can_shrink = False
+                raw_badges = []
+            proj_root_posix = Path(project['root']).resolve().as_posix().rstrip('/')
+            evidence_badges = []
+            seen_badge_keys = set()
+            for badge in raw_badges:
+                b_kind = str(badge.get('kind') or '').strip()
+                b_text = str(badge.get('text') or '').strip()
+                if b_kind == 'path' and b_text:
+                    cleaned = re.sub(r'^file:///', '', b_text, flags=re.I).replace('\\', '/')
+                    cleaned = re.sub(r'#L\d+(?:-L\d+)?$', '', cleaned)
+                    cleaned = re.sub(r':\d+(?::\d+)?$', '', cleaned)
+                    if cleaned.lower().startswith(proj_root_posix.lower() + '/'):
+                        cleaned = cleaned[len(proj_root_posix) + 1:]
+                    b_text = cleaned.lstrip('/') or b_text
+                key_pair = (b_kind, b_text.lower())
+                if b_text and key_pair not in seen_badge_keys:
+                    seen_badge_keys.add(key_pair)
+                    evidence_badges.append({'kind': b_kind, 'text': b_text})
             if view:
-                reason += f' · {view}'
+                friendly_view = re.sub(r'\bV([0-3])\b', lambda m: cfg.VIEW_LEVEL_LABELS.get(int(m.group(1)), m.group(0)), str(view))
+                reason += f' · {friendly_view}'
             item = {
                 'slot_label': f'{label}记忆{ordinal}',
                 'tier': tier,
+                'rank': rank,
+                'priority': (
+                    cfg.VIEW_LEVEL_PRIORITY.get(view_level, 'blue') if mode == 'dynamic'
+                    else cfg.TIER_PRIORITY.get(tier, 'blue')
+                ),
+                'time_weight': round(float(trace.time_weights.get(uid, 1.0)), 2),
                 'turn_uid': uid,
                 'session_id': row['session_id'],
                 'created_at': (row['created_at'] or '')[:19],
@@ -1366,6 +1646,11 @@ class AppWorkspace:
                 'matched_terms': matched[:6],
                 'used_chars': size,
                 'reason': reason,
+                'view_level': view_level,
+                'view_label': view_label,
+                'can_expand': can_expand,
+                'can_shrink': can_shrink,
+                'evidence_badges': evidence_badges,
             }
             excerpt = '\n'.join(
                 value for key, value in parts
@@ -1388,6 +1673,7 @@ class AppWorkspace:
                     archive_rule='超出本轮召回名额或字符预算时归档',
                 )
             items.append(item)
+            payload['injected'].append(item)
 
         payload['budget'].update(used_chars=trace.used_chars, used_tokens=estimate_tokens(''.join(context)))
         cold = payload['cold_archive']
@@ -1397,18 +1683,63 @@ class AppWorkspace:
             uid = row['turn_uid']
             if uid in selected:
                 continue
-            cold['samples'].append({
+            reason = trace.rejected.get(uid, '未入选本轮召回')
+            is_seen = reason == cfg.RECALL_SEEN_REASON
+            bucket = cold['skipped_seen_samples'] if is_seen else cold['candidate_samples']
+            if len(bucket) >= cfg.RECALL_CANDIDATE_SAMPLES:
+                if (len(cold['skipped_seen_samples']) >= cfg.RECALL_CANDIDATE_SAMPLES
+                        and len(cold['candidate_samples']) >= cfg.RECALL_CANDIDATE_SAMPLES):
+                    break
+                continue
+            bucket.append({
                 'turn_uid': uid,
                 'created_at': (row['created_at'] or '')[:19],
                 'source': row['source'] or 'Unknown',
                 'window_tag': row['window_tag'] or '通用',
                 'prompt_preview': (row['prompt_clean'] or '').strip().replace('\n', ' ')[:95],
                 'score': round(score, 2),
-                'reason': trace.rejected.get(uid, '未入选本轮召回'),
+                'time_weight': round(float(trace.time_weights.get(uid, 1.0)), 2),
+                'reason': reason,
+                'priority': cfg.TIER_PRIORITY['seen' if is_seen else 'cold'],
+                # Only scheduler candidates honor view_overrides; classic mode has no pull-in.
+                'can_pull': mode == 'dynamic' and reason in cfg.RECALL_PULLABLE_REASONS,
             })
-            if len(cold['samples']) >= 4:
-                break
+        cold['samples'] = cold['candidate_samples'][:4]
         return payload
+
+    @staticmethod
+    def _time_profile_payload(alpha: float, half_life_hours: float) -> dict:
+        label = next(
+            (name for floor, name in cfg.TIME_PROFILE_LABELS if alpha >= floor),
+            cfg.TIME_PROFILE_LABELS[-1][1],
+        )
+        return {
+            'alpha': round(alpha, 2),
+            'half_life_hours': round(half_life_hours, 1),
+            'label': label,
+            'enabled': bool(cfg.TIME_DECAY_ENABLED and alpha > 0),
+        }
+
+    @staticmethod
+    def _recall_rules(mode: str, max_chars: int) -> list:
+        """Plain-language rules for the active recall path, derived from memory config."""
+        if mode == 'dynamic':
+            labels = cfg.VIEW_LEVEL_LABELS
+            limits = cfg.VIEW_LIMITS
+            ladder = ' → '.join(f'{labels[i]}（约 {limits[i]} 字）' for i in range(len(limits)))
+            return [
+                f'每轮从最多 {cfg.SCHEDULER_CANDIDATES} 条相关候选中挑选，最多注入 {cfg.SCHEDULER_MAX_ITEMS} 条，总量不超过 {max_chars} 字',
+                f'每条记忆按清晰度分 4 档：{ladder}，按每字收益逐档放大',
+                '同一会话已经读过且无法提供更多细节的记忆会跳过，计入「已读跳过」',
+                '时间权重随任务意图变化：开发与接续偏重近期，追溯与核验保护早期原话；准入门槛仍按原始相关度判定',
+                '未注入不等于删除：所有原件保留在本地索引，可随时回读或一键拉入本轮',
+            ]
+        return [
+            f'得分低于温阈值（< {cfg.WARM_MIN}）或未命中任何实义关键词 → 归档至冷层，不注入上下文',
+            f'超出热时期上限（前 {cfg.HOT_PERIODS} 个时期）但得分达标 → 降级为温记忆摘要（≤ {cfg.WARM_SUMMARY} 字）',
+            f'超出本轮召回名额（最多 {cfg.RANKED_LIMIT} 轮精排）或超出 {max_chars} 字总预算 → 归档至冷层',
+            '归档不删除任何原件：所有冷记忆均保留在 SQLite 索引中，可随时按需点击展开原文与前后时间线',
+        ]
 
     def get_project_detail(
         self,
@@ -1416,6 +1747,12 @@ class AppWorkspace:
         session_id: str = '',
         turn_uid: str = '',
         query: str = '',
+        *,
+        memory_mode: str = '',
+        budget_preset: str = '',
+        task_intent: str = '',
+        view_overrides: dict | str | None = None,
+        project_history: bool = False,
     ) -> dict:
         state, project = self._find_project(project_id)
         raw_dir, conn = self._open_memory(project)
@@ -1487,16 +1824,27 @@ class AppWorkspace:
                     active_sid = sessions_out[0]['session_id']
 
                 measured_map = self._measured_usage_map(state)
-                if active_sid:
+                if active_sid or project_history:
+                    if project_history:
+                        scope = "session_id != 'ui-user-decisions'"
+                        params = ()
+                        if wt_filter:
+                            scope += ' AND window_tag = ?'
+                            params = (wt_filter,)
+                        order = 'ts, session_id, turn_seq'
+                    else:
+                        scope = 'session_id = ?'
+                        params = (active_sid,)
+                        order = 'turn_seq'
                     t_rows = conn.execute(
-                        """
-                        SELECT turn_uid, turn_seq, created_at, source, window_tag,
+                        f"""
+                        SELECT turn_uid, session_id, turn_seq, created_at, source, window_tag,
                                prompt_clean, answer_clean, clue, summary
                         FROM turns
-                        WHERE session_id = ? AND category = 'normal'
-                        ORDER BY turn_seq ASC
+                        WHERE category = 'normal' AND {scope}
+                        ORDER BY {order}
                         """,
-                        (active_sid,),
+                        params,
                     ).fetchall()
                     for tr in t_rows:
                         m_use = measured_map.get(tr['turn_uid'])
@@ -1514,6 +1862,7 @@ class AppWorkspace:
                         messages_out.append(
                             {
                                 'turn_uid': tr['turn_uid'],
+                                'session_id': tr['session_id'],
                                 'turn_seq': tr['turn_seq'],
                                 'created_at': (tr['created_at'] or '')[:19],
                                 'source': tr['source'] or 'Unknown',
@@ -1530,16 +1879,27 @@ class AppWorkspace:
                             }
                         )
 
-                project_rows = conn.execute(
-                    "SELECT turn_uid, prompt_clean, answer_clean FROM turns WHERE category = 'normal'"
-                )
-                project_total_tokens = 0
-                for row in project_rows:
-                    m_use = measured_map.get(row['turn_uid'])
-                    if m_use and m_use.get('exact') and isinstance(m_use.get('total_tokens'), int):
-                        project_total_tokens += int(m_use['total_tokens'])
-                    else:
-                        project_total_tokens += estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
+                db_file = paths.db_path_for(raw_dir)
+                try:
+                    db_mtime = db_file.stat().st_mtime_ns
+                except OSError:
+                    db_mtime = 0
+                tok_cache_key = str(db_file)
+                cached_tok = self._project_tokens_cache.get(tok_cache_key)
+                if cached_tok and cached_tok[0] == db_mtime and cached_tok[1] == len(measured_map):
+                    project_total_tokens = cached_tok[2]
+                else:
+                    project_rows = conn.execute(
+                        "SELECT turn_uid, prompt_clean, answer_clean FROM turns WHERE category = 'normal'"
+                    )
+                    project_total_tokens = 0
+                    for row in project_rows:
+                        m_use = measured_map.get(row['turn_uid'])
+                        if m_use and m_use.get('exact') and isinstance(m_use.get('total_tokens'), int):
+                            project_total_tokens += int(m_use['total_tokens'])
+                        else:
+                            project_total_tokens += estimate_tokens(row['prompt_clean']) + estimate_tokens(row['answer_clean'])
+                    self._project_tokens_cache[tok_cache_key] = (db_mtime, len(measured_map), project_total_tokens)
             finally:
                 conn.close()
 
@@ -1571,7 +1931,16 @@ class AppWorkspace:
         if not eval_query and selected_turn:
             eval_query = selected_turn['prompt']
 
-        recall = self.explain_recall(project['id'], eval_query, current_session_id=active_sid, use_memory=True)
+        recall = self.explain_recall(
+            project['id'],
+            eval_query,
+            current_session_id=active_sid,
+            use_memory=True,
+            memory_mode=memory_mode,
+            budget_preset=budget_preset,
+            task_intent=task_intent,
+            view_overrides=view_overrides,
+        )
 
         stale_alerts = []
         for d in decs:
@@ -1583,7 +1952,7 @@ class AppWorkspace:
 
         base_status = project.get('status', 'active')
         effective_status = 'attention' if stale_alerts else base_status
-        session_tokens = sum(m['est_tokens'] for m in messages_out)
+        session_tokens = sum(m['est_tokens'] for m in messages_out if m['session_id'] == active_sid)
         turn_tokens = selected_turn['est_tokens'] if selected_turn else 0
 
         # Build Main <-> Sub-project hierarchy for 1-click switching inside Workspace
@@ -2078,7 +2447,7 @@ class AppWorkspace:
         pub = self.harness.update_config(payload)
         return {
             'harness': pub,
-            'agent_catalog': self._build_agent_catalog(),
+            'agent_catalog': self._build_agent_catalog(force=True),
         }
 
     def test_harness_connection(self, provider: str, payload: dict | None = None) -> dict:
@@ -2284,6 +2653,7 @@ class AppWorkspace:
         if enabled:
             req.memory_reader = readback.MemoryReader(
                 _raw_dir_for_project(project), [m['turn_uid'] for m in req.recalled_memories],
+                query=req.prompt,
             )
             for item in req.recalled_memories:
                 item['tier'] += ' · turn_uid=' + item['turn_uid']
@@ -2302,10 +2672,22 @@ class AppWorkspace:
         session_id = str(payload.get('session_id') or '').strip()
         use_memory = bool(payload.get('use_memory', True))
         persist = bool(payload.get('persist', True))
-
+        memory_mode = str(payload.get('memory_mode') or '')
+        budget_preset = str(payload.get('budget_preset') or '')
+        task_intent = str(payload.get('task_intent') or '')
+        view_overrides = payload.get('view_overrides')
         readback_enabled = self._prepare_memory_reader(payload, agent, prompt, use_memory)
-        recall = self.explain_recall(project_id, prompt, current_session_id=session_id,
-                                    use_memory=use_memory, memory_readback=readback_enabled)
+
+        recall = self.explain_recall(
+            project_id,
+            prompt,
+            current_session_id=session_id,
+            use_memory=use_memory,
+            memory_mode='dynamic' if readback_enabled else memory_mode,
+            budget_preset='compact' if readback_enabled else budget_preset,
+            task_intent=task_intent,
+            view_overrides=view_overrides,
+        )
         recalled_memories: list[dict] = []
         if use_memory:
             for item in recall.get('hot') or []:
@@ -2355,6 +2737,8 @@ class AppWorkspace:
             )
             if usage_dict.get('exact'):
                 self._record_measured_usage(turn_uid, usage_dict, result.agent, result.model)
+            if use_memory and recall.get('memory_mode') == 'dynamic':
+                self._record_session_seen_levels(project, saved_session_id, recall)
 
         return self._format_chat_turn_response(
             project=project,
@@ -2453,10 +2837,22 @@ class AppWorkspace:
         session_id = str(payload.get('session_id') or '').strip()
         use_memory = bool(payload.get('use_memory', True))
         persist = bool(payload.get('persist', True))
-
+        memory_mode = str(payload.get('memory_mode') or '')
+        budget_preset = str(payload.get('budget_preset') or '')
+        task_intent = str(payload.get('task_intent') or '')
+        view_overrides = payload.get('view_overrides')
         readback_enabled = self._prepare_memory_reader(payload, agent, prompt, use_memory)
-        recall = self.explain_recall(project_id, prompt, current_session_id=session_id,
-                                    use_memory=use_memory, memory_readback=readback_enabled)
+
+        recall = self.explain_recall(
+            project_id,
+            prompt,
+            current_session_id=session_id,
+            use_memory=use_memory,
+            memory_mode='dynamic' if readback_enabled else memory_mode,
+            budget_preset='compact' if readback_enabled else budget_preset,
+            task_intent=task_intent,
+            view_overrides=view_overrides,
+        )
         recalled_memories: list[dict] = []
         if use_memory:
             for item in recall.get('hot') or []:
@@ -2533,6 +2929,8 @@ class AppWorkspace:
                     saved_session_id, turn_uid = archived
                     if usage_dict.get('exact'):
                         self._record_measured_usage(turn_uid, usage_dict, result.agent, result.model)
+                    if use_memory and recall.get('memory_mode') == 'dynamic':
+                        self._record_session_seen_levels(project, saved_session_id, recall)
                 done_payload = self._format_chat_turn_response(
                     project=project,
                     prompt=prompt,
@@ -2804,7 +3202,7 @@ class AppWorkspace:
         cfg_cmd = str((pub_cfg.get('cli') or {}).get('antigravity', {}).get('command') or '').strip()
         exe = discover_cli_binary(AntigravityCLIAdapter.binary_candidates, cfg_cmd)
         if not exe:
-            raise HarnessError('尚未安装 Antigravity CLI，请先点击「⚡ 一键安装并自动配置」。', code='cli_not_found')
+            raise HarnessError('尚未安装 Antigravity CLI，请先点击「一键安装并自动配置」。', code='cli_not_found')
         try:
             self._spawn_interactive_cli_terminal(exe, 'Antigravity CLI 登录')
         except OSError as exc:

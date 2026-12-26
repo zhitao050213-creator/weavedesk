@@ -28,13 +28,15 @@
 
 ---
 
-## V0.6.1～V0.6.3 动态调度实验
+## V0.6.1～V0.6.4 动态调度与工作台对接
 
 在 `src/config.py` 将 `DYNAMIC_CONTEXT_ENABLED` 设为 `True`，下一次启动钩子时生效。默认值 `False` 使用 V0.5。Python 调用可用 `store.query_memory(q, raw_dir, dynamic=True, max_chars=800)` 单次覆盖。诊断选项 `include_non_normal=True` 走旧路径。桌面分块搜索、整轮搜索及桌面端的旧召回模拟各自独立。
 
 - V0.6.1 复用 FTS5 和全表精排、同窗接续、实体过滤与可选语义补充，推迟字符筛选，候选上限 16。
 - V0.6.2 在脱敏轮次上即时生成 V0 索引、V1 短摘录、V2 摘要或摘录和 V3 证据。V1 是原文片段。V4 用 `python3 memory/src/store.py get "<turn_uid>"` 回读。涉及精确参数、表格或结论时，先按“原件定位”回读完整原件。无须迁移本地库。
 - V0.6.3 根据任务类型限制主次视图，按合并排名、归一化词法分数和新增查询词分配预算。同内容问答及后续反馈去重，最多 8 条。普通历史按 `json.dumps(picks, ensure_ascii=False)` 的字符数计费，含标签、定位和转义。置顶决定和固定注入提示另计。跨任务状态与项目知识节点属于后续阶段。
+- V0.6.4 在 `src/config.py` 集中维护三档预算预设（`BUDGET_PRESETS`：`compact=800` / `standard=2500` / `detailed=4500`）、意图中文标签（`TASK_INTENT_LABELS`）与清晰度标签（`VIEW_LEVEL_LABELS`）。`scheduler.plan_context` 与 `store.explain_recall` / `store.query_memory` 支持可选 `task_override`（手动指定意图）、`view_overrides`（单条记忆按 V0–V3 放大或缩小并受总预算约束）与 `seen_turn_levels`（同会话已读去重，未升级且未显式覆写时跳过并计入 `skipped_seen_count`）。路径与数值证据提取扩展覆盖前 3 条入选候选并输出去重的 `evidence_badges`（每条最多 4 枚）。工作台后端 API（`/api/recall`、`/api/chat/run`、`/api/chat/stream`、`GET /api/projects/<id>`）默认使用 `memory_mode='dynamic'` 与 `budget_preset='standard'`，同时保留 `memory_mode='classic'` 兼容路径。
+- **意图感知动态时间权重**（`TIME_DECAY_ENABLED = True`）：以当前记忆库最新正常轮次时间戳为基准，按任务意图在 `TASK_TIME_WEIGHTS` 中动态分配时间影响占比 $\alpha$ 与半衰期 $H$（`w_time = (1 - α) + α · 0.5^(Δt / H)`）：`接续/开发/设计/通用/调试` 赋予中高时间权重（含“现在/目前/当前/最新”等现状词时自动启用 `PRESENT_TIME_BOOST`），让最新演进优先压过早期冗长讨论；`追溯`（$\alpha=0$）与 `核验`（$\alpha=0.10, H=336\text{h}$）自动关闭或放缓衰减以保护早期原件；资格门槛（`WARM_MIN`/`HOT_MIN`）仍基于原始词法分判定，确保无新记录替代的唯一旧知识不会因时间久远而漏召回，FTS5 粗召回同步补齐最近 `RECENT_MATCH_LIMIT = 24` 条匹配种子。正式决定账本不受时间衰减影响。
 
 在仓库根目录运行 `python3 -B tests/test_memory.py` 做回归，运行 `python3 -B -X utf8 memory/tests/benchmark_context.py` 做配对回放。后者创建临时虚构项目，禁用可选语义模型，每个预算各预热一遍再交替计时五遍。输出依次包含普通历史字符数、含提示的总字符数、命中证据数和预期证据数。命中按注入文字包含指定答案片段统计，未调用主模型。若问题与答案措辞不同且关键内容在长文中间，首尾摘录可能漏掉答案。
 
@@ -77,6 +79,10 @@ memory/
 ---
 
 ## V0.5 使用与验证
+
+工作台的「自主回读」试验复用 `search_index`、`get_timeline` 和 `get_entry`。首轮采用紧凑档，后续由本机 Ollama 模型按需读取当前项目。工具只能打开目录中已有的轮次编号，长答复按 `next_offset` 分页。回读调用和内容上限见 `src/config.py`。模型可直接结束，无须用满额度。
+
+长回答的首次 `get` 可省略偏移量。它会先对齐查询中的原文线索，再复用路径、数值和词法摘录。若仍需原文，显式传入偏移量即可分页，包括从 0 读起。
 
 在 WeaveDesk 根目录运行下列命令。测试使用临时目录和虚构资料。第二条命令进入模块目录，后文命令从该目录运行。
 
@@ -216,8 +222,6 @@ dsh plugin --profile desktop add @deepseek-ai/dsh-hooks-codex@0.3.0-rc.5 @deepse
 ---
 
 ## 三层渐进式只读回查 CLI（按需深挖原件）
-
-工作台可选的自主回读复用同一套 `search_index`、`get_timeline`、`get_entry`。初始预算、调用次数和分页上限集中在 `src/config.py`。
 
 当自动注入的热记忆被截断（附带 `原件定位`）或需要追溯旧方案的来龙去脉时，可直接按“目录 → 时间线 → 单条原文”三步精准读取：
 

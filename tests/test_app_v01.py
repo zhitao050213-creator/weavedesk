@@ -117,6 +117,30 @@ class AppV01Test(unittest.TestCase):
         self.srv.server_close()
         self.tmp.cleanup()
 
+    def test_project_history_interleaves_sessions_without_changing_send_context(self):
+        transcript = {
+            '1': ['2026-12-21T08:00:00Z', '用户', '检查虚构项目的传感器'],
+            '2': ['2026-12-21T08:00:05Z', '助手', '已经完成检查。'],
+        }
+        raw_file = self.raw_dir / 'agy-history.json'
+        raw_file.write_text(json.dumps(transcript, ensure_ascii=False), encoding='utf8')
+        links.build(raw_file, transcript)
+        store.sync_index(self.raw_dir)
+
+        endpoint = f'{self.base}/api/projects/weavedesk'
+        _, detail = _http_json(f'{endpoint}?history=project&session_id=agy-demo')
+        messages = detail['messages']
+        self.assertEqual([turn['session_id'] for turn in messages], [
+            'agy-demo', 'agy-history', 'agy-demo', 'agy-demo',
+        ])
+        self.assertEqual(detail['active_session_id'], 'agy-demo')
+        _, scoped = _http_json(f'{endpoint}?session_id=agy-demo')
+        self.assertEqual(detail['token_counter']['session_tokens'], scoped['token_counter']['session_tokens'])
+        _, fresh = _http_json(f'{endpoint}?history=project&session_id=wd-fresh')
+        self.assertEqual(fresh['active_session_id'], 'wd-fresh')
+        self.assertEqual(fresh['messages'], messages)
+        self.assertEqual(fresh['token_counter']['session_tokens'], 0)
+
     def test_home_separates_decisions_and_memories_and_shows_project_status(self):
         code, home = _http_json(f'{self.base}/api/home')
         self.assertEqual(code, 200)
@@ -708,6 +732,176 @@ class AppV01Test(unittest.TestCase):
             self.assertEqual(stream_seen[-1].native_session_id, 'native-stream-99')
             self.assertTrue(ev2[-1]['token_counter']['resumed'])
             self.assertEqual(ev2[-1]['token_counter']['cache_read_tokens'], 5000)
+
+    def test_v064_recall_controls_and_session_seen_dedup(self):
+        from harness import RunResult, UsageStats
+
+        # Add a longer fictional turn containing path & value evidence
+        long_pad = '系统基线巡检说明。' * 140
+        extra_session = {
+            '1': ['2026-12-23T12:00:00Z', '用户', '请记录实验方案B的压测脚本路径与耗时。'],
+            '2': [
+                '2026-12-23T12:00:12Z',
+                '助手',
+                '实验方案B压测记录：' + long_pad + '\n脚本位于 scripts/bench_v064.py，P95 耗时 42.8 ms，版本 v0.6.4。',
+            ],
+        }
+        extra_file = self.raw_dir / 'agy-bench.json'
+        extra_file.write_text(json.dumps(extra_session, ensure_ascii=False), encoding='utf-8')
+        links.build(extra_file, extra_session)
+        store.sync_index(self.raw_dir)
+
+        query = '概览实验方案B压测脚本的文件路径、耗时和版本'
+        # 1. Default dynamic mode + standard preset exposes all V0.6.4 metadata
+        code, dyn = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={'project_id': 'weavedesk', 'query': query},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(dyn['memory_mode'], 'dynamic')
+        self.assertEqual(dyn['budget_preset'], 'standard')
+        self.assertEqual(dyn['budget']['max_chars'], 2500)
+        self.assertGreater(dyn['budget']['max_tokens'], 0)
+        self.assertEqual(dyn['detected_task_intent'], '概览')
+        self.assertEqual(dyn['task_intent'], '概览')
+        self.assertEqual(dyn['skipped_seen_count'], 0)
+        self.assertGreaterEqual(len(dyn['available_intents']), 8)
+        self.assertEqual([p['id'] for p in dyn['budget_presets']], ['compact', 'standard', 'detailed'])
+        all_items = dyn['hot'] + dyn['warm']
+        bench_item = next(it for it in all_items if it['turn_uid'] == 'agy-bench#1')
+        self.assertIn(bench_item['view_level'], (0, 1, 2, 3))
+        self.assertTrue(bench_item['view_label'])
+        self.assertIsInstance(bench_item['can_expand'], bool)
+        self.assertIsInstance(bench_item['can_shrink'], bool)
+        badge_texts = [b['text'] for b in bench_item['evidence_badges']]
+        self.assertTrue(any('scripts/bench_v064.py' in t for t in badge_texts))
+        self.assertLessEqual(len(bench_item['evidence_badges']), 4)
+
+        # 2. Switching budget_preset & memory_mode='classic'
+        code, compact = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={'project_id': 'weavedesk', 'query': query, 'budget_preset': 'compact'},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(compact['budget_preset'], 'compact')
+        self.assertEqual(compact['budget']['max_chars'], 800)
+        self.assertLessEqual(compact['budget']['used_chars'], 800)
+
+        code, classic = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={'project_id': 'weavedesk', 'query': query, 'memory_mode': 'classic', 'budget_preset': 'detailed'},
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(classic['memory_mode'], 'classic')
+        self.assertEqual(classic['budget']['max_chars'], 4500)
+        self.assertFalse((classic['hot'] + classic['warm'])[0]['can_expand'])
+
+        # 3. Intent override & per-turn view shrink/expand via POST /api/recall and GET /api/projects/<id>
+        code, shrunk = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'query': query,
+                'task_intent': '调试',
+                'view_overrides': {'agy-bench#1': 0},
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(shrunk['detected_task_intent'], '概览')
+        self.assertEqual(shrunk['task_intent'], '调试')
+        shrunk_bench = next(it for it in shrunk['hot'] + shrunk['warm'] if it['turn_uid'] == 'agy-bench#1')
+        self.assertEqual(shrunk_bench['view_level'], 0)
+        self.assertEqual(shrunk_bench['view_label'], '仅目录')
+        self.assertTrue(shrunk_bench['can_expand'])
+        self.assertFalse(shrunk_bench['can_shrink'])
+
+        qs = urllib.parse.urlencode({
+            'query': query,
+            'budget_preset': 'detailed',
+            'task_intent': '调试',
+            'view_overrides': json.dumps({'agy-bench#1': 3}),
+        })
+        code, detail = _http_json(f'{self.base}/api/projects/weavedesk?{qs}')
+        self.assertEqual(code, 200)
+        self.assertEqual(detail['recall']['task_intent'], '调试')
+        self.assertEqual(detail['recall']['budget_preset'], 'detailed')
+        exp_bench = next(it for it in detail['recall']['hot'] + detail['recall']['warm'] if it['turn_uid'] == 'agy-bench#1')
+        self.assertEqual(exp_bench['view_level'], 3)
+        self.assertEqual(exp_bench['view_label'], '详细证据')
+
+        # 4. Same-session seen deduplication after a persisted chat turn, isolated across sessions
+        def fake_run(req):
+            return RunResult(
+                answer='已核对压测脚本与耗时。',
+                agent=req.agent,
+                model=req.model or 'deepseek-flash',
+                provider='ollama',
+                usage=UsageStats(input_tokens=120, output_tokens=20, total_tokens=140, exact=True),
+            )
+
+        with patch('harness.registry.HarnessManager.run', side_effect=fake_run):
+            code, turn1 = _http_json(
+                f'{self.base}/api/chat/run',
+                method='POST',
+                payload={
+                    'project_id': 'weavedesk',
+                    'session_id': 'wd-v064-seen',
+                    'agent': 'Ollama',
+                    'prompt': query,
+                    'budget_preset': 'standard',
+                },
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(turn1['session_id'], 'wd-v064-seen')
+
+        # Next recall in the SAME session skips already-seen turns at <= seen view_level
+        code, same_sess = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'session_id': 'wd-v064-seen',
+                'query': query,
+                'budget_preset': 'standard',
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertGreaterEqual(same_sess['skipped_seen_count'], 1)
+        self.assertNotIn('agy-bench#1', [it['turn_uid'] for it in same_sess['hot'] + same_sess['warm']])
+
+        # Explicit view_overrides in the same session re-expands it
+        code, same_override = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'session_id': 'wd-v064-seen',
+                'query': query,
+                'budget_preset': 'standard',
+                'view_overrides': {'agy-bench#1': 3},
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertIn('agy-bench#1', [it['turn_uid'] for it in same_override['hot'] + same_override['warm']])
+
+        # A brand-new session is isolated and sees zero skipped turns
+        code, new_sess = _http_json(
+            f'{self.base}/api/recall',
+            method='POST',
+            payload={
+                'project_id': 'weavedesk',
+                'session_id': 'wd-v064-other',
+                'query': query,
+                'budget_preset': 'standard',
+            },
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(new_sess['skipped_seen_count'], 0)
+        self.assertIn('agy-bench#1', [it['turn_uid'] for it in new_sess['hot'] + new_sess['warm']])
 
 
 if __name__ == '__main__':

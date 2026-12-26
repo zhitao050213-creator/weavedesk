@@ -1,4 +1,5 @@
 """Plan a single injection without persisting user queries or derived views."""
+import json
 import re
 import os
 from dataclasses import dataclass, field
@@ -11,18 +12,7 @@ import store
 
 
 def task_type(query):
-    for name, pattern in (
-        ('核验', '原话|核实|核验|是否同意|确认过|精确参数'),
-        ('调试', '调试|报错|排查|故障|异常|失败'),
-        ('追溯', '当时|追溯|为什么|来龙去脉|历史'),
-        ('接续', store.RECENT_CUE_RE),
-        ('概览', '概览|介绍|概括|总结|全貌'),
-        ('开发', '实现|开发|修改|编写|修复'),
-        ('设计', '设计|规划|架构'),
-    ):
-        if re.search(pattern, query):
-            return name
-    return '通用'
+    return store.detect_task_intent(query)
 
 
 @dataclass
@@ -31,6 +21,13 @@ class ContextPlan:
     entries: list = field(default_factory=list)
     used_chars: int = 0
     reasons: dict = field(default_factory=dict)
+    detected_task: str = ''
+    skipped_seen_count: int = 0
+    entry_meta: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not self.detected_task:
+            self.detected_task = self.task
 
 
 @dataclass
@@ -38,14 +35,60 @@ class Choice:
     uid: str
     priority: float
     views: list
+    row: object = None
+    files: list = field(default_factory=list)
     selected: int = 0
+    locked: bool = False
+    min_index: int = 0
 
     @property
     def current(self):
         return self.views[self.selected]
 
 
-def _choices(conn, candidates, query, plan):
+def _normalize_view_overrides(view_overrides):
+    overrides = {}
+    if not isinstance(view_overrides, dict):
+        return overrides
+    max_level = len(cfg.VIEW_LIMITS) - 1
+    for raw_uid, raw_level in view_overrides.items():
+        uid = str(raw_uid or '').strip()
+        if not uid:
+            continue
+        try:
+            level = int(raw_level)
+        except (TypeError, ValueError):
+            continue
+        overrides[uid] = max(0, min(max_level, level))
+    return overrides
+
+
+def _normalize_seen_levels(seen_turn_levels):
+    seen = {}
+    if not isinstance(seen_turn_levels, dict):
+        return seen
+    for raw_uid, raw_level in seen_turn_levels.items():
+        uid = str(raw_uid or '').strip()
+        if not uid:
+            continue
+        try:
+            seen[uid] = int(raw_level)
+        except (TypeError, ValueError):
+            continue
+    return seen
+
+
+def _view_index_for_level(views, target_level):
+    chosen = 0
+    for idx, view in enumerate(views):
+        if view.level <= target_level:
+            chosen = idx
+        else:
+            break
+    return chosen
+
+
+def _choices(conn, candidates, query, plan, view_overrides=None):
     keys = list(store.extract_terms(query, drop_stop=True))
     primary, supporting = cfg.TASK_VIEWS[plan.task]
     seen = set()
@@ -69,22 +112,70 @@ def _choices(conn, candidates, query, plan):
                 previous = None
         files = [store.redact(path) for path in associations.files(conn, uid)[:cfg.EDGE_LIMIT]]
         target = primary if not choices else supporting
+        if view_overrides and uid in view_overrides:
+            target = max(target, view_overrides[uid])
         views = granularity.build_views(row, origin, keys, target, files, previous,
                                         query, plan.task in ('概览', '通用'))
         # Fused rank includes recency, explicit labels and optional semantic hits.
         priority = 1 / (rank + 1)
         if score:
             priority += score / peak
-        choices.append(Choice(uid, priority, views))
+        choices.append(Choice(uid, priority, views, row=row, files=files))
     return choices
 
 
-def plan_context(conn, candidates, query, budget):
-    plan = ContextPlan(task_type(query))
-    pool = _choices(conn, candidates, query, plan)
+def plan_context(conn, candidates, query, budget, *, task_override=None, view_overrides=None, seen_turn_levels=None):
+    detected = task_type(query)
+    override_task = str(task_override or '').strip()
+    effective_task = override_task if override_task in cfg.TASK_VIEWS else detected
+    plan = ContextPlan(effective_task, detected_task=detected)
+
+    overrides = _normalize_view_overrides(view_overrides)
+    seen_levels = _normalize_seen_levels(seen_turn_levels)
+
+    pool = _choices(conn, candidates, query, plan, view_overrides=overrides)
     primary = pool[0] if pool else None
+
+    # Deduplicate turns already seen in this session unless they can upgrade or are explicitly overridden.
+    filtered_pool = []
+    for choice in pool:
+        if choice.uid in seen_levels and choice.uid not in overrides:
+            seen_lv = seen_levels[choice.uid]
+            min_idx = next((idx for idx, view in enumerate(choice.views) if view.level > seen_lv), None)
+            if min_idx is None:
+                plan.skipped_seen_count += 1
+                plan.reasons[choice.uid] = cfg.RECALL_SEEN_REASON
+                continue
+            choice.min_index = min_idx
+            choice.selected = min_idx
+        filtered_pool.append(choice)
+    pool = filtered_pool
+
     selected = []
     covered = set()
+
+    # Honor explicit per-turn view overrides first while still respecting the total budget.
+    if overrides:
+        override_choices = [choice for choice in pool if choice.uid in overrides]
+        for choice in override_choices:
+            if len(selected) >= cfg.SCHEDULER_MAX_ITEMS:
+                break
+            pool.remove(choice)
+            available = budget - plan.used_chars
+            want_idx = _view_index_for_level(choice.views, overrides[choice.uid])
+            chosen_idx = next(
+                (idx for idx in range(want_idx, -1, -1) if choice.views[idx].cost <= available),
+                None,
+            )
+            if chosen_idx is None:
+                plan.reasons[choice.uid] = '预算不足'
+                continue
+            choice.selected = chosen_idx
+            choice.locked = True
+            selected.append(choice)
+            plan.used_chars += choice.current.cost
+            covered.update(choice.current.coverage)
+
     # Prefer a short answer over a bare index, and diversify query coverage.
     while pool and len(selected) < cfg.SCHEDULER_MAX_ITEMS:
         def merit(choice):
@@ -94,10 +185,16 @@ def plan_context(conn, candidates, query, budget):
         choice = max(pool, key=merit) if selected else pool[0]
         pool.remove(choice)
         available = budget - plan.used_chars
-        if choice.current.cost > available:
-            plan.reasons[choice.uid] = '预算不足'
+        base_idx = choice.min_index
+        if choice.views[base_idx].cost > available:
+            if base_idx > 0:
+                plan.skipped_seen_count += 1
+                plan.reasons[choice.uid] = cfg.RECALL_SEEN_REASON
+            else:
+                plan.reasons[choice.uid] = '预算不足'
             continue
-        if len(choice.views) > 1 and choice.views[1].cost <= available:
+        choice.selected = base_idx
+        if base_idx == 0 and len(choice.views) > 1 and choice.views[1].cost <= available:
             choice.selected = 1
         selected.append(choice)
         plan.used_chars += choice.current.cost
@@ -109,6 +206,8 @@ def plan_context(conn, candidates, query, budget):
     while True:
         upgrades = []
         for choice in selected:
+            if choice.locked:
+                continue
             index = choice.selected + 1
             if index >= len(choice.views):
                 continue
@@ -125,19 +224,44 @@ def plan_context(conn, candidates, query, budget):
         _, delta, choice = max(upgrades, key=lambda item: item[0])
         choice.selected += 1
         plan.used_chars += delta
-    for choice in selected:
+
+    max_level = len(cfg.VIEW_LIMITS) - 1
+    for rank_idx, choice in enumerate(selected):
         entry = choice.current.entry
-        if choice is primary and os.getenv(cfg.PASSAGE_MODEL_ENV):
+        row = choice.row
+        if rank_idx < cfg.EVIDENCE_TOP_K and row is not None:
+            entry, cost = granularity.supplement_path_value_evidence(
+                entry, row, query, budget - plan.used_chars,
+            )
+            plan.used_chars += cost
+        if choice is primary and os.getenv(cfg.PASSAGE_MODEL_ENV) and row is not None:
             keys = list(store.extract_terms(query, drop_stop=True))
             entry, cost = granularity.add_passage_evidence(
-                entry, candidates[0][0], keys, query, budget - plan.used_chars,
+                entry, row, keys, query, budget - plan.used_chars,
             )
             plan.used_chars += cost
-        if choice is primary:
+        if choice is primary and row is not None:
             entry, cost = question_model.add_evidence(
-                entry, candidates[0][0]['answer_clean'], query, budget - plan.used_chars,
+                entry, row['answer_clean'], query, budget - plan.used_chars,
             )
             plan.used_chars += cost
-        plan.reasons[choice.uid] = f'V{choice.current.level} · {choice.current.cost} 字'
+        view_level = choice.current.level
+        entry_cost = len(json.dumps(entry, ensure_ascii=False)) + 2
+        badges = (
+            granularity.extract_evidence_badges(row, entry[1], query, files=choice.files)
+            if (rank_idx < cfg.EVIDENCE_TOP_K and row is not None)
+            else []
+        )
+        can_expand = view_level < max_level and (view_level == 0 or not choice.current.complete)
+        can_shrink = view_level > 0
+        plan.entry_meta[choice.uid] = {
+            'view_level': view_level,
+            'view_label': cfg.VIEW_LEVEL_LABELS.get(view_level, f'V{view_level}'),
+            'can_expand': can_expand,
+            'can_shrink': can_shrink,
+            'evidence_badges': badges,
+            'cost': entry_cost,
+        }
+        plan.reasons[choice.uid] = f'V{view_level} · {entry_cost} 字'
         plan.entries.append(entry)
     return plan

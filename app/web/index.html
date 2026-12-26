@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>WeaveDesk（织台）— 本地多智能体协作工作台</title>
-  <link rel="stylesheet" href="/styles.css?v=26" />
+  <link rel="stylesheet" href="/styles.css?v=34" />
 </head>
 <body>
   <div id="app" class="app-shell">
@@ -69,7 +69,6 @@
 
         <div class="left-footer">
           <button id="btn-open-settings" class="settings-btn">
-            <span class="icon">⚙</span>
             <span>设置</span>
           </button>
           <span id="home-sync-pill" class="sync-pill">同步检查中…</span>
@@ -103,19 +102,19 @@
           <div class="kpi-section-head">
             <button type="button" class="tree-fold-trigger kpi-fold-trigger" data-collapse="homeKpi" aria-controls="home-kpi-strip" aria-expanded="true" title="点击收起或展开下方 4 张数据总览卡片">
               <span class="fold-caret" id="caret-homeKpi">⌄</span>
-              <span class="section-title">📊 工作台总览</span>
+              <span class="section-title">工作台总览</span>
               <span class="kpi-scope-hint">项目 · 记忆 · Token · 同步</span>
             </button>
             <button type="button" id="btn-toggle-home-kpi" class="chip-btn kpi-collapse-btn" data-collapse="homeKpi" aria-controls="home-kpi-strip" title="收起下方 4 张总览卡片">收起总览 ⌃</button>
           </div>
           <div id="home-kpi-strip" class="kpi-strip"></div>
         </section>
-        <button id="home-kpi-pill" class="inline-hint-pill hidden" data-expand="homeKpi" aria-controls="home-kpi-section" title="点击展开工作台总览（4 张统计卡片）">▸ 📊 工作台总览 · 点击展开</button>
+        <button id="home-kpi-pill" class="inline-hint-pill hidden" data-expand="homeKpi" aria-controls="home-kpi-section" title="点击展开工作台总览（4 张统计卡片）">▸ 工作台总览 · 点击展开</button>
 
         <!-- 2. Projects Section (ALWAYS VISIBLE, never collapsed) -->
         <div class="center-section projects-pinned-section">
           <div class="center-section-head">
-            <h2 class="section-title">📂 我的项目</h2>
+            <h2 class="section-title">我的项目</h2>
             <div id="home-status-filters" class="filter-pills">
               <button class="filter-pill active" data-filter="all">全部</button>
               <button class="filter-pill" data-filter="active">进行中</button>
@@ -130,7 +129,7 @@
         <section id="home-idea-hub" class="idea-hub-card">
           <div class="idea-hub-head">
             <div class="idea-hub-title-row">
-              <span class="idea-hub-title">✨ 你有什么新想法？</span>
+              <span class="idea-hub-title">你有什么新想法？</span>
               <span id="home-idea-badge" class="idea-hub-badge">零门槛 · 说句大白话就能开始</span>
             </div>
             <button type="button" id="btn-new-idea" class="chip-btn chip-accent">打开立项页 →</button>
@@ -158,10 +157,10 @@
           <div class="idea-quick-row">
             <span class="idea-quick-label">不知道怎么开口？点一句试试：</span>
             <div class="idea-quick-chips" id="home-idea-quick-chips">
-              <button type="button" class="idea-chip" data-idea-prompt="我想整理毕业论文的参考文献，梳理研究问题并搭出论文实验章节大纲">🎓 整理毕业论文文献</button>
-              <button type="button" class="idea-chip" data-idea-prompt="我想开发一个轻量本地小工具，先帮我明确 MVP 最小闭环和开发步骤">💻 做一个本地效率工具</button>
-              <button type="button" class="idea-chip" data-idea-prompt="我想对几个竞品做一次深度调研，梳理对比维度并沉淀证据结论">📚 做一份竞品深度调研</button>
-              <button type="button" class="idea-chip" data-idea-prompt="我想写一篇长文/一本书，先锁定核心论点、章节大纲和统一口径">✍️ 规划长文/书籍大纲</button>
+              <button type="button" class="idea-chip" data-idea-prompt="我想整理毕业论文的参考文献，梳理研究问题并搭出论文实验章节大纲">整理毕业论文文献</button>
+              <button type="button" class="idea-chip" data-idea-prompt="我想开发一个轻量本地小工具，先帮我明确 MVP 最小闭环和开发步骤">做一个本地效率工具</button>
+              <button type="button" class="idea-chip" data-idea-prompt="我想对几个竞品做一次深度调研，梳理对比维度并沉淀证据结论">做一份竞品深度调研</button>
+              <button type="button" class="idea-chip" data-idea-prompt="我想写一篇长文/一本书，先锁定核心论点、章节大纲和统一口径">规划长文/书籍大纲</button>
             </div>
           </div>
 
@@ -170,7 +169,7 @@
             <div class="idea-tpl-bar">
               <button type="button" class="tree-fold-trigger idea-tpl-trigger" data-collapse="homeTpl" title="收起/展开快速起步模板">
                 <span class="fold-caret" id="caret-homeTpl">⌄</span>
-                <span class="idea-tpl-title">⚡ 快速起步模板</span>
+                <span class="idea-tpl-title">快速起步模板</span>
                 <span class="count-badge">9 套场景</span>
                 <span class="idea-tpl-hint">选一个场景描述想法，或直接填写建项表单</span>
               </button>
@@ -204,7 +203,7 @@
             <div class="block-header">
               <button class="tree-fold-trigger" data-collapse="homeDec" title="单独收起/展开全局规定">
                 <span class="fold-caret" id="caret-homeDec">⌄</span>
-                <span class="section-title">⚖️ 全局规定</span>
+                <span class="section-title">全局规定</span>
                 <span class="global-scope-hint">全项目必遵守</span>
                 <span id="home-decisions-count" class="count-badge">0</span>
               </button>
@@ -218,7 +217,7 @@
             <div class="block-header">
               <button class="tree-fold-trigger" data-collapse="homeMem" title="单独收起/展开记忆库">
                 <span class="fold-caret" id="caret-homeMem">⌄</span>
-                <span class="section-title">🧠 记忆库</span>
+                <span class="section-title">记忆库</span>
                 <span class="mem-mode-hint">优先最近热记忆</span>
               </button>
               <span id="home-memories-count" class="count-badge">0</span>
@@ -232,8 +231,8 @@
           <div class="reader-head">
             <button class="reader-back-btn" data-close-reader="homeRight" title="返回列表">← 返回</button>
             <div class="header-actions">
-              <button class="chip-btn" data-widen-reader="homeRight" title="切换侧栏宽屏阅读">⤢ 宽屏</button>
-              <button class="chip-btn" data-fullscreen-reader="homeRight" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
+              <button class="chip-btn" data-widen-reader="homeRight" title="切换侧栏宽屏阅读">宽屏</button>
+              <button class="chip-btn" data-fullscreen-reader="homeRight" title="全屏沉浸阅读（Esc 退出）">全屏</button>
               <button class="icon-pane-btn" data-collapse="homeRight" title="收起右侧栏">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
               </button>
@@ -327,8 +326,8 @@
           <div class="reader-head">
             <button class="reader-back-btn" data-close-reader="projLeft" title="返回资料与子项">← 返回</button>
             <div class="header-actions">
-              <button class="chip-btn" data-widen-reader="projLeft" title="切换左侧栏宽屏阅读">⤢ 宽屏</button>
-              <button class="chip-btn" data-fullscreen-reader="projLeft" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
+              <button class="chip-btn" data-widen-reader="projLeft" title="切换左侧栏宽屏阅读">宽屏</button>
+              <button class="chip-btn" data-fullscreen-reader="projLeft" title="全屏沉浸阅读（Esc 退出）">全屏</button>
               <button class="icon-pane-btn" data-collapse="projLeft" title="收起左侧栏">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/></svg>
               </button>
@@ -364,11 +363,11 @@
         <div id="proj-progress-banner" class="progress-banner">
           <div class="progress-grid">
             <div class="progress-item todo-item todo-primary">
-              <span class="progress-tag tag-todo">🎯 下一步待办</span>
+              <span class="progress-tag tag-todo">下一步待办</span>
               <span id="proj-todo-text" class="progress-text">待填写</span>
             </div>
             <div class="progress-item blocker-item">
-              <span class="progress-tag tag-blocker">🚧 当前卡点</span>
+              <span class="progress-tag tag-blocker">当前卡点</span>
               <span id="proj-blocker-text" class="progress-text">暂无卡点</span>
             </div>
           </div>
@@ -378,17 +377,18 @@
             <button type="button" id="btn-toggle-proj-progress" class="chip-btn" data-collapse="projProgress" title="收起此进度条">收起 ⌃</button>
           </div>
         </div>
-        <button id="proj-progress-pill" class="inline-hint-pill hidden" data-expand="projProgress">▸ 🎯 下一步 & 🚧 卡点 · 点击展开</button>
+        <button id="proj-progress-pill" class="inline-hint-pill hidden" data-expand="projProgress">▸ 下一步 & 卡点 · 点击展开</button>
 
         <!-- Session Switcher -->
         <div class="session-bar">
-          <label for="proj-session-select" class="session-label">对话记录：</label>
-          <select id="proj-session-select" class="session-select"></select>
-          <span class="session-tip">点击任意用户提问可实时核查右侧热/温/冷记忆依据</span>
+          <button type="button" id="btn-new-chat" class="chip-btn" title="开始新的上下文，历史消息仍可向上滚动查看">＋ 新建对话</button>
         </div>
 
         <!-- Chat Stream -->
         <div id="proj-chat-stream" class="chat-stream"></div>
+
+        <!-- Lightweight Token-Saving & Session Continuation Hint -->
+        <div id="proj-savings-hint" class="composer-savings-hint hidden" role="status" aria-live="polite"></div>
 
         <!-- Bottom Input Bar -->
         <div class="composer-wrap">
@@ -410,24 +410,19 @@
               <input id="proj-use-memory" type="checkbox" checked />
               <span>带记忆</span>
             </label>
-              <label class="memory-toggle" title="仅本机 Ollama，模型按需回读历史">
-                <input id="proj-memory-readback" type="checkbox" />
-                <span>自主回读</span>
-              </label>
-            <button type="button" id="btn-open-harness-settings" class="chip-btn" title="配置本地 Ollama 或 OpenAI 兼容 API">🔌 API 配置</button>
+            <button type="button" id="btn-open-harness-settings" class="chip-btn" title="配置本地 Ollama 或 OpenAI 兼容 API">API 配置</button>
           </div>
           <form id="proj-input-form" class="composer-form">
             <input
               id="proj-input-box"
               type="text"
               class="composer-input"
-              placeholder="输入问题：可先「预览记忆召回」核对上下文，或点「发送执行」调用真实模型…"
+              placeholder="输入你的问题，按回车直接发送…"
               aria-label="输入问题"
               autocomplete="off"
             />
-            <button type="submit" id="btn-preview-recall" class="composer-preview">预览记忆召回</button>
-            <button type="button" id="btn-run-chat" class="composer-send">发送执行</button>
-            <button type="button" id="btn-stop-chat" class="composer-stop hidden" title="断开输出连接，后台取消需要服务端确认">⏹ 停止</button>
+            <button type="submit" id="btn-run-chat" class="composer-send">发送</button>
+            <button type="button" id="btn-stop-chat" class="composer-stop hidden" title="断开输出连接，后台取消需要服务端确认">停止</button>
           </form>
           <p id="proj-recall-error" class="form-error" role="alert"></p>
           <div id="proj-error-actions" class="composer-error-actions hidden"></div>
@@ -444,7 +439,7 @@
                 <span class="fold-caret" id="caret-projRecall">⌄</span>
                 <div>
                   <div class="section-title">白盒记忆召回</div>
-                  <div id="recall-meta-line" class="recall-meta-line">预算 0 / 4500 字</div>
+                  <div id="recall-meta-line" class="recall-meta-line">本轮关键词：—</div>
                 </div>
               </button>
               <div class="header-actions">
@@ -457,19 +452,12 @@
             </div>
 
             <div id="proj-recall-body" class="tree-section-body grow-body">
+              <div id="recall-control-bar" class="recall-control-bar"></div>
               <div id="recall-priority-alerts" class="priority-alerts-box hidden"></div>
-              <div id="recall-pinned-global-rules" class="pinned-global-strip hidden"></div>
-              <div id="recall-pinned-decisions" class="pinned-strip hidden"></div>
-              <div id="recall-details-fold" class="recall-details-fold">
-                <button type="button" id="recall-details-summary" class="recall-details-summary" aria-expanded="true">
-                  <span><span class="fold-caret" id="caret-recallDetails">⌄</span> 🔍 记忆分层与评分详情</span>
-                  <span id="recall-details-badges" class="recall-details-badges">0热 · 0温 · 0冷</span>
-                </button>
-                <div id="recall-scroll" class="scroll-list recall-scroll">
-                  <div id="recall-hot-group" class="tier-group"></div>
-                  <div id="recall-warm-group" class="tier-group"></div>
-                  <div id="recall-cold-group" class="tier-group"></div>
-                </div>
+              <div id="recall-anchor-row" class="recall-anchor-row hidden"></div>
+              <div id="recall-scroll" class="scroll-list recall-scroll">
+                <div id="recall-injected-group" class="tier-group"></div>
+                <div id="recall-cold-drawer" class="recall-cold-drawer"></div>
               </div>
             </div>
           </div>
@@ -479,7 +467,7 @@
             <div class="block-header">
               <button class="tree-fold-trigger" data-collapse="projDeliv" title="单独收起/展开已交付文件">
                 <span class="fold-caret" id="caret-projDeliv">⌄</span>
-                <span class="section-title">📦 已交付文件</span>
+                <span class="section-title">已交付文件</span>
                 <span id="proj-deliverables-count" class="count-badge">0</span>
               </button>
             </div>
@@ -494,8 +482,8 @@
           <div class="reader-head">
             <button class="reader-back-btn" data-close-reader="projRight" title="返回记忆与交付">← 返回</button>
             <div class="header-actions">
-              <button class="chip-btn" data-widen-reader="projRight" title="切换右侧栏宽屏阅读">⤢ 宽屏</button>
-              <button class="chip-btn" data-fullscreen-reader="projRight" title="全屏沉浸阅读（Esc 退出）">⛶ 全屏</button>
+              <button class="chip-btn" data-widen-reader="projRight" title="切换右侧栏宽屏阅读">宽屏</button>
+              <button class="chip-btn" data-fullscreen-reader="projRight" title="全屏沉浸阅读（Esc 退出）">全屏</button>
               <button class="icon-pane-btn" data-collapse="projRight" title="收起右侧栏">
                 <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4"><rect x="1.5" y="2.5" width="13" height="11" rx="2"/><line x1="10" y1="2.5" x2="10" y2="13.5"/></svg>
               </button>
@@ -512,7 +500,7 @@
       <div class="idea-shell">
         <div class="idea-topbar">
           <button id="btn-idea-back" class="back-btn">← 返回首页</button>
-          <div class="idea-heading">✨ 你有什么新想法？</div>
+          <div class="idea-heading">你有什么新想法？</div>
           <span class="idea-subhint">描述想法，编辑草稿，确认后创建项目</span>
         </div>
 
@@ -521,7 +509,7 @@
           <div class="idea-tpl-bar">
             <button type="button" class="tree-fold-trigger idea-tpl-trigger" data-collapse="ideaTpl" title="收起/展开快速起步模板">
               <span class="fold-caret" id="caret-ideaTpl">⌄</span>
-              <span class="idea-tpl-title">⚡ 快速起步模板</span>
+              <span class="idea-tpl-title">快速起步模板</span>
               <span class="count-badge">9 套场景</span>
               <span class="idea-tpl-hint">选一个场景描述想法，或直接填写建项表单</span>
             </button>
@@ -537,10 +525,10 @@
         <div id="idea-starter-chips" class="idea-starter-bar">
           <span class="idea-quick-label">点一句直接填入：</span>
           <div class="idea-quick-chips">
-            <button type="button" class="idea-chip" data-idea-fill="我想整理毕业论文的参考文献，梳理研究问题并搭出论文实验章节大纲">🎓 整理毕业论文文献</button>
-            <button type="button" class="idea-chip" data-idea-fill="我想开发一个自动整理每周笔记和复盘待办的本地工具">💻 做本地复盘工具</button>
-            <button type="button" class="idea-chip" data-idea-fill="我想做一份竞品深度调研报告，对比 5 个同类产品的核心交互">📚 做竞品深度调研</button>
-            <button type="button" class="idea-chip" data-idea-fill="我想把最近几次会议的决议、负责人和阻塞项整理成长期跟进项目">🗂️ 整理会议跟进项目</button>
+            <button type="button" class="idea-chip" data-idea-fill="我想整理毕业论文的参考文献，梳理研究问题并搭出论文实验章节大纲">整理毕业论文文献</button>
+            <button type="button" class="idea-chip" data-idea-fill="我想开发一个自动整理每周笔记和复盘待办的本地工具">做本地复盘工具</button>
+            <button type="button" class="idea-chip" data-idea-fill="我想做一份竞品深度调研报告，对比 5 个同类产品的核心交互">做竞品深度调研</button>
+            <button type="button" class="idea-chip" data-idea-fill="我想把最近几次会议的决议、负责人和阻塞项整理成长期跟进项目">整理会议跟进项目</button>
           </div>
         </div>
 
@@ -591,7 +579,7 @@
   <div id="modal-settings" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>⚙ 设置与系统状态</h3>
+        <h3>设置与系统状态</h3>
         <button class="modal-close" data-close="modal-settings">×</button>
       </div>
       <div class="modal-body">
@@ -601,13 +589,13 @@
             <div class="setting-desc">默认明亮浅色纸张风格，可随时切换深色护眼模式</div>
           </div>
           <div class="theme-switch">
-            <button id="btn-theme-light" class="seg-btn active">☀ 浅色</button>
-            <button id="btn-theme-dark" class="seg-btn">🌙 深色</button>
+            <button id="btn-theme-light" class="seg-btn active">浅色</button>
+            <button id="btn-theme-dark" class="seg-btn">深色</button>
           </div>
         </div>
 
         <div class="setting-section">
-          <div class="setting-title">🔌 模型与 API 接入（Harness · 仅存本机，永不进 Git）</div>
+          <div class="setting-title">模型与 API 接入（Harness · 仅存本机，永不进 Git）</div>
           <form id="form-harness-config" class="harness-config-box form-stack">
             <div class="harness-subcard">
               <div class="harness-subhead">
@@ -664,10 +652,10 @@
 
             <div class="harness-subcard">
               <div class="harness-subhead">
-                <strong>🖥️ 本地 CLI Agent 接入（Codex / DSH / Antigravity）</strong>
+                <strong>本地 CLI Agent 接入（Codex / DSH / Antigravity）</strong>
                 <div class="header-actions">
-                  <button type="button" id="btn-install-agy-cli" class="chip-btn chip-accent" title="自动下载官方脚本安装 agy 并自动写入路径">⚡ 一键安装 Antigravity CLI</button>
-                  <button type="button" id="btn-login-agy-cli" class="chip-btn" title="弹出终端运行 agy 完成首次账号授权">🔑 终端登录 agy</button>
+                  <button type="button" id="btn-install-agy-cli" class="chip-btn chip-accent" title="自动下载官方脚本安装 agy 并自动写入路径">一键安装 Antigravity CLI</button>
+                  <button type="button" id="btn-login-agy-cli" class="chip-btn" title="弹出终端运行 agy 完成首次账号授权">终端登录 agy</button>
                   <button type="button" id="btn-test-cli" class="chip-btn">探测本机 CLI</button>
                 </div>
               </div>
@@ -705,7 +693,7 @@
         <div class="setting-section">
           <div class="setting-title-row">
             <div class="setting-title">本机 Agent 与多端同步检测</div>
-            <button type="button" id="btn-install-project-hooks" class="chip-btn chip-accent" title="为当前项目一键写入 .agents/hooks.json 与 .codex/hooks.json">🪝 一键安装项目记忆钩子</button>
+            <button type="button" id="btn-install-project-hooks" class="chip-btn chip-accent" title="为当前项目一键写入 .agents/hooks.json 与 .codex/hooks.json">一键安装项目记忆钩子</button>
           </div>
           <div id="harness-hooks-msg" class="harness-test-msg"></div>
           <div id="settings-agents-list" class="status-list"></div>
@@ -802,11 +790,11 @@
           </select>
         </label>
         <label class="field">
-          <span>🚧 当前卡在哪</span>
+          <span>当前卡在哪</span>
           <textarea name="blocker" rows="2" placeholder="写清当前阻塞点或待决策事项…"></textarea>
         </label>
         <label class="field">
-          <span>🎯 下一步待办</span>
+          <span>下一步待办</span>
           <textarea name="next_todo" rows="2" placeholder="写清接下来最优先的一步…"></textarea>
         </label>
         <div class="modal-actions">
@@ -821,7 +809,7 @@
   <div id="modal-global-rule" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-head">
-        <h3 id="modal-global-rule-title">⚖️ 添加全局规定</h3>
+        <h3 id="modal-global-rule-title">添加全局规定</h3>
         <button class="modal-close" data-close="modal-global-rule">×</button>
       </div>
       <form id="form-global-rule" class="modal-body form-stack">
@@ -850,7 +838,7 @@
   <div id="modal-decision" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-head">
-        <h3 id="modal-decision-title">⭐ 添加重要决策</h3>
+        <h3 id="modal-decision-title">添加重要决策</h3>
         <button class="modal-close" data-close="modal-decision">×</button>
       </div>
       <form id="form-decision" class="modal-body form-stack">
@@ -887,7 +875,7 @@
   <div id="modal-add-resource" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-head">
-        <h3>📎 挂载或上传参考资料</h3>
+        <h3>挂载或上传参考资料</h3>
         <button class="modal-close" data-close="modal-add-resource">×</button>
       </div>
       <div class="modal-body form-stack">
@@ -942,6 +930,6 @@
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script src="/app.js?v=27"></script>
+  <script src="/app.js?v=32"></script>
 </body>
 </html>

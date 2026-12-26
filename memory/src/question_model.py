@@ -65,14 +65,18 @@ def _candidates(answer, query, known):
         best.items(), key=lambda item: item[1][0], reverse=True)[:cfg.QUESTION_CANDIDATE_LIMIT]]
 
 
-def _clues(query, candidates):
+def query_clues(query):
     clues = re.findall(r'「([^」]+)」', query)
     listed = re.search(r'(?:核对|核实|核验)[^。！？\n：:]{0,24}[：:]([^。！？\n]+)', query)
     if listed:
         clues.extend(part.strip() for part in re.split(r'[；;]', listed[1]) if part.strip())
+    return [clue for clue in clues[:4] if 3 <= len(clue) <= 100]
+
+
+def _clues(query, candidates):
     return [{'text': clue, 'exact_ids': [i for i, (_, text) in enumerate(candidates)
                                         if clue in text]}
-            for clue in clues[:4] if 3 <= len(clue) <= 100]
+            for clue in query_clues(query)]
 
 
 def _request(query, known, candidates):

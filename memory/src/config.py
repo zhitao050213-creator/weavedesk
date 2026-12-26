@@ -25,6 +25,7 @@ DEFAULT_AVG = 200.0
 SMALL_CORPUS = 5
 IDF_FLOOR = 0.9
 COARSE_LIMIT = 100
+RECENT_MATCH_LIMIT = 24
 MATCH_TERMS = 40
 SIBLING_SEEDS = 40
 RECENT_LIMIT = 4
@@ -53,13 +54,33 @@ SECOND_HOT_MIN = 2.8
 HOT_PERIODS = 2
 WARM_PERIODS = 2
 RANKED_LIMIT = 3
+PERIOD_COHERENCE_BONUS = 0.05
+
+# Task-aware dynamic time decay: (time_share alpha in [0, 1], half_life_hours)
+# w_time(age_hours) = (1 - alpha) + alpha * (0.5 ** (age_hours / half_life_hours))
+TIME_DECAY_ENABLED = True
+PRESENT_CUE_PATTERN = r'现在|目前|当前|最新|当下|如今|现行'
+PRESENT_TIME_BOOST = (0.78, 24.0)
+TASK_TIME_WEIGHTS = {
+    '接续': (0.80, 18.0),
+    '开发': (0.70, 36.0),
+    '设计': (0.66, 42.0),
+    '通用': (0.66, 24.0),
+    '调试': (0.56, 48.0),
+    '概览': (0.50, 72.0),
+    '核验': (0.10, 336.0),
+    '追溯': (0.00, 720.0),
+}
 
 # Context and compact previews
 CONTEXT_LIMIT = 4500
-READBACK_INITIAL_CHARS = 800
-READBACK_MAX_CALLS = 5
-READBACK_PAGE_CHARS = 2400
-READBACK_TOTAL_CHARS = 12000
+READBACK_MAX_CALLS = 3
+READBACK_FOCUSED_CHARS = 1000
+READBACK_ANCHOR_CHARS = 180
+READBACK_PAGE_CHARS = 1800
+READBACK_TOTAL_CHARS = 6000
+READBACK_SEARCH_LIMIT = 5
+READBACK_NUM_CTX = 6144
 DYNAMIC_CONTEXT_ENABLED = False
 SCHEDULER_CANDIDATES = 16
 SCHEDULER_MAX_ITEMS = 8
@@ -96,6 +117,53 @@ TASK_VIEWS = {
     '调试': (3, 3), '追溯': (3, 3), '核验': (3, 2),
     '接续': (3, 1), '通用': (2, 1),
 }
+BUDGET_PRESETS = {
+    'compact': 800,
+    'standard': 2500,
+    'detailed': 4500,
+}
+BUDGET_PRESET_LABELS = {
+    'compact': '省流',
+    'standard': '标准',
+    'detailed': '详细',
+}
+DEFAULT_BUDGET_PRESET = 'standard'
+DEFAULT_MEMORY_MODE = 'dynamic'
+TASK_INTENT_LABELS = {
+    '概览': '快速概览',
+    '设计': '方案设计',
+    '开发': '编码开发',
+    '调试': '问题调试',
+    '追溯': '历史追溯',
+    '核验': '事实核验',
+    '接续': '续接上次',
+    '通用': '通用检索',
+}
+VIEW_LEVEL_LABELS = {
+    0: '仅目录',
+    1: '短摘录',
+    2: '核心摘要',
+    3: '详细证据',
+}
+EVIDENCE_TOP_K = 3
+EVIDENCE_BADGE_LIMIT = 4
+# Desktop recall panel: four priority colors replace emoji markers.
+# red > orange > blue > green (green = normal / already read / no action needed).
+PRIORITY_LABELS = {
+    'red': '最高优先',
+    'orange': '重要',
+    'blue': '参考',
+    'green': '正常 · 已读',
+}
+VIEW_LEVEL_PRIORITY = {3: 'red', 2: 'orange', 1: 'blue', 0: 'blue'}
+TIER_PRIORITY = {'hot': 'red', 'warm': 'orange', 'cold': 'blue', 'seen': 'green'}
+# Time-share alpha thresholds (descending) mapped to plain-language strategy labels.
+TIME_PROFILE_LABELS = ((0.5, '偏重近期'), (0.15, '兼顾新旧'), (0.0, '新旧平等'))
+# View level used when the user pulls a cold candidate or a skipped seen turn back in.
+RECALL_PULL_LEVEL = 1
+RECALL_CANDIDATE_SAMPLES = 5
+RECALL_PULLABLE_REASONS = ('预算不足', '条数上限', '本会话已读，已跳过')
+RECALL_SEEN_REASON = '本会话已读，已跳过'
 PRIMARY_PROMPT = 800
 PRIMARY_ANSWER = 2500
 HOT_PROMPT = 500

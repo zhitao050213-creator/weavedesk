@@ -105,6 +105,70 @@ class MemoryReadbackTest(unittest.TestCase):
                          {'calls': 1, 'attempts': 2, 'by_tool': {'search': 1}})
         self.assertEqual(result['usage']['total_tokens'], 180)
 
+    def test_focused_read_keeps_matching_table_rows_and_explicit_page(self):
+        path = self.raw / 'archive.json'
+        padding = '合成校准日志按日期存档。' * 400
+        body = padding + '\n| 平均耗时 | 36.18 ms | 35.48 ms |\n'
+        body += padding + '\n使用同一批 66 轮虚构历史。\n' + padding
+        rows = {'u1': ['2025-02-01T00:00:00Z', '用户', '琉璃雷达性能记录'],
+                'a1': ['2025-02-01T00:00:01Z', '助手', body]}
+        links.write(path, rows)
+        links.build(path, rows, {'u1': 't1', 'a1': 't1'})
+        uid = 'archive#t1'
+        reader = MemoryReader(self.raw, [uid], query='核对两处信息：| 平均耗时 |；使用同一批')
+        focused = reader.call('get', {'turn_uid': uid})
+        self.assertIn('| 平均耗时 | 36.18 ms | 35.48 ms |', focused['answer'])
+        self.assertIn('66 轮', focused['answer'])
+        self.assertTrue(focused['focused'])
+        self.assertEqual(focused['next_offset'], 0)
+        self.assertLess(len(focused['answer']), cfg.READBACK_PAGE_CHARS)
+        page = reader.call('get', {'turn_uid': uid, 'offset': 0})
+        self.assertEqual(page['answer'], body[:cfg.READBACK_PAGE_CHARS])
+        self.assertEqual(page['next_offset'], cfg.READBACK_PAGE_CHARS)
+
+    def test_first_get_with_zero_offset_still_focuses_and_covers_multiple_fact_lines(self):
+        path = self.raw / 'multi.json'
+        padding = '常规巡检说明与归档记录。' * 250
+        body = (
+            padding
+            + '\n| 方案 B 同义词库 | 第一条准确率 93.75% | 前三条找回率 100% |\n'
+            + padding
+            + '\n本次实验模型体积为 23 MiB。\n'
+            + padding
+        )
+        rows = {'u1': ['2025-02-01T00:00:00Z', '用户', '同义词库实测报告'],
+                'a1': ['2025-02-01T00:00:01Z', '助手', body]}
+        links.write(path, rows)
+        links.build(path, rows, {'u1': 't1', 'a1': 't1'})
+        uid = 'multi#t1'
+        reader = MemoryReader(self.raw, [uid], query='方案 B 同义词库准确率和模型体积分别是多少？')
+        first = reader.call('get', {'turn_uid': uid, 'offset': 0})
+        self.assertTrue(first['focused'])
+        self.assertIn('93.75%', first['answer'])
+        self.assertIn('23 MiB', first['answer'])
+        second = reader.call('get', {'turn_uid': uid, 'offset': 0})
+        self.assertNotIn('focused', second)
+        self.assertEqual(second['answer'], body[:cfg.READBACK_PAGE_CHARS])
+
+    def test_readback_sets_num_ctx_and_avoids_invalid_missing_arg_roundtrip(self):
+        seen_opts = []
+
+        def exchange(adapter, payload, timeout, model):
+            seen_opts.append(dict(payload.get('options') or {}))
+            if 'format' in payload:
+                # Model emits get without turn_uid but with an answer -> should stop without calling reader.
+                return self.reply(name='get', args={'answer': '共执行十七轮。'})
+            return self.reply('共执行十七轮。')
+
+        with patch.object(OllamaAdapter, '_exchange', exchange):
+            result = self.ws.run_chat_turn({
+                'agent': 'Ollama', 'prompt': '查琉璃雷达结论',
+                'memory_readback': True, 'persist': False,
+            })
+        self.assertEqual(result['turn']['answer'], '共执行十七轮。')
+        self.assertEqual(result['result']['raw_meta']['memory_readback']['calls'], 0)
+        self.assertEqual(seen_opts[0].get('num_ctx'), cfg.READBACK_NUM_CTX)
+
 
 if __name__ == '__main__':
     unittest.main()

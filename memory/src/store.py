@@ -138,6 +138,51 @@ WEAK_GENERIC_TERMS = set(
 
 RECENT_CUE_RE = re.compile(r'接着|接续|继续|上次|上一步|刚才|交接')
 REVERSE_CUE_RE = re.compile(r'上一轮|刚才|你说|反馈|不对|改成|确认|同意|就用|错了')
+PRESENT_CUE_RE = re.compile(cfg.PRESENT_CUE_PATTERN)
+TASK_PATTERNS = (
+    ('核验', re.compile(r'原话|核实|核验|是否同意|确认过|精确参数')),
+    ('调试', re.compile(r'调试|报错|排查|故障|异常|失败')),
+    ('追溯', re.compile(r'当时|追溯|为什么|来龙去脉|历史|最早|最初|早期|起初')),
+    ('接续', RECENT_CUE_RE),
+    ('概览', re.compile(r'概览|介绍|概括|总结|全貌')),
+    ('开发', re.compile(r'实现|开发|修改|编写|修复')),
+    ('设计', re.compile(r'设计|规划|架构')),
+)
+
+
+def detect_task_intent(query: str) -> str:
+    q = query or ''
+    for name, pattern in TASK_PATTERNS:
+        if pattern.search(q):
+            return name
+    return '通用'
+
+
+def resolve_time_profile(query: str, task: str = '', *, manual_override: bool = False) -> tuple[float, float]:
+    if not cfg.TIME_DECAY_ENABLED:
+        return 0.0, 0.0
+    effective = task if task in cfg.TASK_TIME_WEIGHTS else detect_task_intent(query)
+    alpha, half_life = cfg.TASK_TIME_WEIGHTS.get(effective, (0.68, 42.0))
+    if not manual_override and effective not in ('追溯', '核验') and PRESENT_CUE_RE.search(query or ''):
+        boost_alpha, boost_hl = cfg.PRESENT_TIME_BOOST
+        alpha = max(alpha, boost_alpha)
+        half_life = min(half_life, boost_hl) if half_life > 0 else boost_hl
+    return float(alpha), float(half_life)
+
+
+def compute_time_weight(ts: float, anchor_ts: float, alpha: float, half_life_hours: float) -> float:
+    if (
+        not cfg.TIME_DECAY_ENABLED
+        or alpha <= 0.0
+        or half_life_hours <= 0.0
+        or not ts
+        or not anchor_ts
+        or ts <= 0.0
+        or anchor_ts <= ts
+    ):
+        return 1.0
+    age_hours = (anchor_ts - ts) / 3600.0
+    return (1.0 - alpha) + alpha * (0.5 ** (age_hours / half_life_hours))
 
 
 def is_opt_out(prompt: str) -> bool:
@@ -858,15 +903,25 @@ def _document(row):
 def _score_and_stratify(
     valid_rows, documents, *, q_stripped, current_window, keys, specific_keys,
     avg_len, idf, period_sizes, picks, try_add, defer=False, trace=None,
+    anchor_ts=0.0, task_intent='', manual_task_override=False,
 ):
     """FTS uses corpus statistics and full period sizes, fallback uses eligible rows."""
     norm_q = normalize_text(q_stripped)
+    alpha, half_life = resolve_time_profile(q_stripped, task_intent, manual_override=manual_task_override)
+    if trace is not None:
+        trace.time_alpha = alpha
+        trace.time_half_life_hours = half_life
+
+    raw_scores = []
     turn_scores = []
+    time_weights = []
     turn_hit_keys = []
     for r, (tc, doc_len) in zip(valid_rows, documents):
         matched = [k for k in keys if k in tc]
         if not matched:
+            raw_scores.append(0.0)
             turn_scores.append(0.0)
+            time_weights.append(1.0)
             turn_hit_keys.append(set())
             continue
         matched_specific = [k for k in matched if k not in WEAK_GENERIC_TERMS]
@@ -897,13 +952,18 @@ def _score_and_stratify(
             if idf.get(matched_specific[0], 0.0) < cfg.SINGLE_IDF_MIN:
                 score = 0.0
 
-        turn_scores.append(score)
+        tw = compute_time_weight(float(r['ts'] or 0.0), anchor_ts, alpha, half_life) if score > 0 else 1.0
+        raw_scores.append(score)
+        time_weights.append(tw)
+        turn_scores.append(score * tw)
         turn_hit_keys.append(set(matched))
 
     if trace is not None:
-        for row, score, matched in zip(valid_rows, turn_scores, turn_hit_keys):
+        for row, score, tw, matched in zip(valid_rows, turn_scores, time_weights, turn_hit_keys):
             if matched and not is_opt_out(row['prompt_raw']):
-                trace.scores[row['turn_uid']] = (row, score, sorted(matched))
+                uid = row['turn_uid']
+                trace.scores[uid] = (row, score, sorted(matched))
+                trace.time_weights[uid] = tw
 
     period_turns = collections.defaultdict(list)
     for idx, r in enumerate(valid_rows):
@@ -912,23 +972,24 @@ def _score_and_stratify(
     hot_periods = []
     warm_periods = []
     for pid, idxs in period_turns.items():
-        pos_idxs = [i for i in idxs if turn_scores[i] > 0]
+        pos_idxs = [i for i in idxs if raw_scores[i] > 0]
         if not pos_idxs:
             continue
+        best_raw_score = max(raw_scores[i] for i in pos_idxs)
         best_turn_score = max(turn_scores[i] for i in pos_idxs)
         p_len = max(len(idxs), period_sizes.get(pid, len(idxs)))
         p_score = sum(turn_scores[i] for i in pos_idxs) / math.sqrt(p_len)
         union_hits = set().union(*(turn_hit_keys[i] for i in pos_idxs))
         specific_hits = [k for k in union_hits if k not in WEAK_GENERIC_TERMS]
-        if best_turn_score < cfg.WARM_MIN:
+        if best_raw_score < cfg.WARM_MIN:
             if trace is not None:
                 for i in pos_idxs:
                     trace.rejected[valid_rows[i]['turn_uid']] = f'时期最高分低于温记忆阈值 {cfg.WARM_MIN}'
             continue
         is_hot = (
-            best_turn_score >= cfg.HOT_MIN
+            best_raw_score >= cfg.HOT_MIN
             or len(specific_hits) >= cfg.HOT_HITS
-            or (len(specific_keys) == 1 and len(specific_hits) == 1 and best_turn_score >= cfg.SINGLE_HOT_MIN)
+            or (len(specific_keys) == 1 and len(specific_hits) == 1 and best_raw_score >= cfg.SINGLE_HOT_MIN)
         )
         entry = (p_score, best_turn_score, pid, pos_idxs)
         if is_hot:
@@ -941,12 +1002,18 @@ def _score_and_stratify(
 
     if defer:
         for level, periods in [('热', hot_periods), ('温', warm_periods)]:
+            ranked_pool = []
             for _, _, _, indices in periods:
-                for i in sorted(indices, key=lambda i: (-turn_scores[i], valid_rows[i]['turn_uid'])):
-                    if len(picks) >= cfg.SCHEDULER_CANDIDATES:
-                        return picks
-                    if turn_scores[i] >= cfg.WARM_MIN:
-                        try_add(valid_rows[i], level, keys, turn_scores[i])
+                eligible = [i for i in indices if raw_scores[i] >= cfg.WARM_MIN]
+                coherence = 1.0 + cfg.PERIOD_COHERENCE_BONUS * min(3, max(0, len(eligible) - 1))
+                for i in eligible:
+                    eff_score = turn_scores[i] * coherence
+                    ranked_pool.append((-eff_score, -turn_scores[i], valid_rows[i]['turn_uid'], i, eff_score))
+            ranked_pool.sort()
+            for _, _, _, i, eff_score in ranked_pool:
+                if len(picks) >= cfg.SCHEDULER_CANDIDATES:
+                    return picks
+                try_add(valid_rows[i], level, keys, eff_score)
         return picks
 
     base_count = len(picks)
@@ -958,7 +1025,7 @@ def _score_and_stratify(
         if (
             hot_added == 1
             and len(ranked_turns) > 1
-            and turn_scores[ranked_turns[1]] >= cfg.SECOND_HOT_MIN
+            and raw_scores[ranked_turns[1]] >= cfg.SECOND_HOT_MIN
             and (len(picks) - base_count) < cfg.RANKED_LIMIT
         ):
             try_add(valid_rows[ranked_turns[1]], '热', keys)
@@ -996,6 +1063,8 @@ def _query_memory_fts5(
     picks: list,
     coarse_limit: int = cfg.COARSE_LIMIT,
     trace=None,
+    task_intent: str = '',
+    manual_task_override: bool = False,
 ) -> list:
     """Two-stage FTS5 funnel:
     Stage 1: SQLite FTS5 bm25() coarse retrieval + fts5vocab exact global DF + sibling period completion.
@@ -1067,7 +1136,7 @@ def _query_memory_fts5(
     ranked_specific = sorted(specific_keys, key=lambda k: idf.get(k, 0.0), reverse=True)
     match_expr = ' OR '.join(_quote_fts_term(k) for k in ranked_specific[:cfg.MATCH_TERMS])
 
-    cand_rows = conn.execute(
+    cand_rows = list(conn.execute(
         """
         SELECT t.*
         FROM turns_fts
@@ -1078,11 +1147,30 @@ def _query_memory_fts5(
         LIMIT ?
         """,
         (match_expr, *cfg.RECALL_WEIGHTS, coarse_limit),
-    ).fetchall()
+    ).fetchall())
+    seen_cands = {r['turn_uid'] for r in cand_rows}
+    recent_seeds = []
+    if cfg.TIME_DECAY_ENABLED and cfg.RECENT_MATCH_LIMIT > 0:
+        for r in conn.execute(
+            """
+            SELECT t.*
+            FROM turns_fts
+            JOIN turns t ON t.turn_uid = turns_fts.turn_uid
+            WHERE turns_fts MATCH ?
+              AND t.category = 'normal'
+            ORDER BY t.ts DESC, t.turn_seq DESC
+            LIMIT ?
+            """,
+            (match_expr, cfg.RECENT_MATCH_LIMIT),
+        ):
+            recent_seeds.append(r)
+            if r['turn_uid'] not in seen_cands:
+                seen_cands.add(r['turn_uid'])
+                cand_rows.append(r)
 
     top_pids = []
     seen_p = set()
-    for r in cand_rows[:cfg.SIBLING_SEEDS]:
+    for r in list(cand_rows[:cfg.SIBLING_SEEDS]) + recent_seeds:
         pid = r['period_id']
         if pid not in seen_p:
             seen_p.add(pid)
@@ -1118,11 +1206,15 @@ def _query_memory_fts5(
         )
     }
 
+    anchor_row = conn.execute("SELECT COALESCE(MAX(ts), 0.0) FROM turns WHERE category = 'normal'").fetchone()
+    anchor_ts = float(anchor_row[0] or 0.0) if anchor_row else 0.0
+
     return _score_and_stratify(
         valid_rows, map(_document, valid_rows),
         q_stripped=q_stripped, current_window=current_window, keys=keys,
         specific_keys=specific_keys, avg_len=avg_len, idf=idf,
         period_sizes=period_sizes, picks=picks, try_add=try_add, defer=max_chars is None, trace=trace,
+        anchor_ts=anchor_ts, task_intent=task_intent, manual_task_override=manual_task_override,
     )
 
 
@@ -1137,12 +1229,41 @@ class RecallTrace:
     recent_uid: str = ''
     keys: list = field(default_factory=list)
     specific_keys: list = field(default_factory=list)
+    dynamic: bool = False
+    task_intent: str = '通用'
+    detected_task_intent: str = '通用'
+    skipped_seen_count: int = 0
+    entry_meta: dict = field(default_factory=dict)
+    time_alpha: float = 0.0
+    time_half_life_hours: float = 0.0
+    time_weights: dict = field(default_factory=dict)
 
 
-def explain_recall(q, raw_dir, current_session_id='', *, max_chars=cfg.CONTEXT_LIMIT, dynamic=None):
+def explain_recall(
+    q,
+    raw_dir,
+    current_session_id='',
+    *,
+    max_chars=cfg.CONTEXT_LIMIT,
+    dynamic=None,
+    task_override=None,
+    view_overrides=None,
+    seen_turn_levels=None,
+):
     trace = RecallTrace()
     # A desktop project may contain only an index. Never sync against missing raw files.
-    _query_memory(q, raw_dir, current_session_id, False, max_chars, dynamic, trace)
+    _query_memory(
+        q,
+        raw_dir,
+        current_session_id,
+        False,
+        max_chars,
+        dynamic,
+        trace,
+        task_override=task_override,
+        view_overrides=view_overrides,
+        seen_turn_levels=seen_turn_levels,
+    )
     return trace
 
 
@@ -1152,13 +1273,39 @@ def query_memory(
     current_session_id: str = '',
     include_non_normal: bool = False,
     max_chars: int = cfg.CONTEXT_LIMIT,
-    *, dynamic=None,
+    *,
+    dynamic=None,
+    task_override=None,
+    view_overrides=None,
+    seen_turn_levels=None,
 ) -> list:
     """Query SQLite turns with top-pinned decisions, FTS5 two-stage funnel, and Hot/Warm/Cold stratification."""
-    return _query_memory(q, raw_dir, current_session_id, include_non_normal, max_chars, dynamic)
+    return _query_memory(
+        q,
+        raw_dir,
+        current_session_id,
+        include_non_normal,
+        max_chars,
+        dynamic,
+        task_override=task_override,
+        view_overrides=view_overrides,
+        seen_turn_levels=seen_turn_levels,
+    )
 
 
-def _query_memory(q, raw_dir, current_session_id, include_non_normal, max_chars, dynamic, trace=None):
+def _query_memory(
+    q,
+    raw_dir,
+    current_session_id,
+    include_non_normal,
+    max_chars,
+    dynamic,
+    trace=None,
+    *,
+    task_override=None,
+    view_overrides=None,
+    seen_turn_levels=None,
+):
     q_stripped = (q or '').strip()
     if not q_stripped or is_opt_out(q_stripped) or is_internal_payload(q_stripped) or MARK in q_stripped:
         return []
@@ -1171,15 +1318,28 @@ def _query_memory(q, raw_dir, current_session_id, include_non_normal, max_chars,
 
     import decisions
     pinned = decisions.relevant_decisions(raw_dir, q_stripped)
-    if associations.GENERIC.fullmatch(q_stripped):
-        return pinned
     if dynamic is None:
         dynamic = cfg.DYNAMIC_CONTEXT_ENABLED
+    else:
+        dynamic = bool(dynamic)
+    detected = detect_task_intent(q_stripped)
+    override_task = str(task_override or '').strip()
+    manual_override = bool(override_task and override_task in cfg.TASK_VIEWS)
+    effective_task = override_task if manual_override else detected
+    if trace is not None:
+        trace.dynamic = dynamic
+        trace.detected_task_intent = detected
+        trace.task_intent = effective_task
+    if associations.GENERIC.fullmatch(q_stripped):
+        return pinned
     defer = dynamic and not include_non_normal
     if defer and max_chars <= 0:
         return pinned
-    hits = _lexical(q_stripped, raw_dir, current_session_id, include_non_normal,
-                    None if defer else max_chars, trace)
+    hits = _lexical(
+        q_stripped, raw_dir, current_session_id, include_non_normal,
+        None if defer else max_chars, trace,
+        task_intent=effective_task, manual_task_override=manual_override,
+    )
     if include_non_normal:
         return pinned + [entry for _, _, entry in hits]
     hits = [hit for hit in hits if not is_opt_out(hit[0]['prompt_raw'])]
@@ -1190,9 +1350,21 @@ def _query_memory(q, raw_dir, current_session_id, include_non_normal, max_chars,
         candidates = _collect_candidates(conn, query, hits)
         if defer:
             import scheduler
-            plan = scheduler.plan_context(conn, candidates, query, max_chars)
+            plan = scheduler.plan_context(
+                conn,
+                candidates,
+                query,
+                max_chars,
+                task_override=task_override,
+                view_overrides=view_overrides,
+                seen_turn_levels=seen_turn_levels,
+            )
             if trace is not None:
                 trace.used_chars = plan.used_chars
+                trace.task_intent = plan.task
+                trace.detected_task_intent = plan.detected_task or plan.task
+                trace.skipped_seen_count = plan.skipped_seen_count
+                trace.entry_meta = dict(plan.entry_meta)
                 by_uid = {row['turn_uid']: (row, level) for row, level, _ in candidates}
                 trace.rejected.update(plan.reasons)
                 for entry in plan.entries:
@@ -1277,7 +1449,17 @@ def _expand(conn, query, hits, budget, candidates, trace=None):
     return result
 
 
-def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_chars, trace=None):
+def _lexical(
+    q_stripped,
+    raw_dir,
+    current_session_id,
+    include_non_normal,
+    max_chars,
+    trace=None,
+    *,
+    task_intent='',
+    manual_task_override=False,
+):
     picks = []
     conn = connect(raw_dir)
     try:
@@ -1288,7 +1470,10 @@ def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_ch
                 raw_dir,
                 current_session_id=current_session_id,
                 max_chars=max_chars,
-                picks=picks, trace=trace,
+                picks=picks,
+                trace=trace,
+                task_intent=task_intent,
+                manual_task_override=manual_task_override,
             )
 
         where = '' if include_non_normal else "WHERE category = 'normal'"
@@ -1352,11 +1537,14 @@ def _lexical(q_stripped, raw_dir, current_session_id, include_non_normal, max_ch
     idf_floor = cfg.IDF_FLOOR if n_docs < cfg.SMALL_CORPUS else 0.0
     idf = {t: max(idf_floor, _idf(n_docs, c)) for t, c in df.items()}
 
+    anchor_ts = max((float(r['ts'] or 0.0) for r in rows if r['category'] == 'normal'), default=0.0)
+
     return _score_and_stratify(
         valid_rows, documents,
         q_stripped=q_stripped, current_window=current_window, keys=keys,
         specific_keys=specific_keys, avg_len=avg_len, idf=idf,
         period_sizes={}, picks=picks, try_add=try_add, defer=max_chars is None, trace=trace,
+        anchor_ts=anchor_ts, task_intent=task_intent, manual_task_override=manual_task_override,
     )
 
 

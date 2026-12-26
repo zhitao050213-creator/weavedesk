@@ -99,6 +99,11 @@ def make_handler(ws: AppWorkspace):
                         session_id=(qs.get('session_id') or [''])[0],
                         turn_uid=(qs.get('turn_uid') or [''])[0],
                         query=(qs.get('query') or [''])[0],
+                        memory_mode=(qs.get('memory_mode') or [''])[0],
+                        budget_preset=(qs.get('budget_preset') or [''])[0],
+                        task_intent=(qs.get('task_intent') or [''])[0],
+                        view_overrides=(qs.get('view_overrides') or [''])[0],
+                        project_history=qs.get('history') == ['project'],
                     )
                     self._send_json(data)
                     return
@@ -184,8 +189,16 @@ def make_handler(ws: AppWorkspace):
                     query = body.get('query') or ''
                     session_id = body.get('session_id') or ''
                     use_memory = bool(body.get('use_memory', True))
-                    result = ws.explain_recall(project_id, query, current_session_id=session_id, use_memory=use_memory,
-                                               memory_readback=body.get('memory_readback') is True)
+                    result = ws.explain_recall(
+                        project_id,
+                        query,
+                        current_session_id=session_id,
+                        use_memory=use_memory,
+                        memory_mode=body.get('memory_mode') or '',
+                        budget_preset=body.get('budget_preset') or '',
+                        task_intent=body.get('task_intent') or '',
+                        view_overrides=body.get('view_overrides'),
+                    )
                     self._send_json(result)
                     return
 

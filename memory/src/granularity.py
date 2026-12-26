@@ -24,6 +24,10 @@ _VALUE_PATTERNS = (
     (re.compile(r'版本|发布版|\bv\d+\.\d+', re.I),
      re.compile(r'\bv\d+(?:\.\d+){1,3}(?:[-+][a-z0-9.-]+)?\b', re.I)),
 )
+_EXTRA_VALUE_RE = re.compile(
+    _NUMBER + r'\s*(?:Hz\b|kHz\b|MHz\b|GHz\b|KB\b|MB\b|GB\b|TB\b|pt\b|px\b|%|％)',
+    re.I,
+)
 
 
 @dataclass
@@ -32,6 +36,7 @@ class View:
     entry: tuple
     cost: int
     coverage: set
+    complete: bool = False
 
 
 def _focus(answer, prompt, keys):
@@ -208,6 +213,16 @@ def _with_values(parts, answer, focus, limit, keys, summary, values):
     return [detail, *parts[1:], ['数值与版本摘录', evidence]]
 
 
+def focused_read(answer, prompt, query, limit):
+    """Use the recall engine's lexical anchor and typed verbatim evidence for a deep read."""
+    keys = list(store.extract_terms(query, drop_stop=True))
+    focus = _focus(answer, prompt, keys)
+    if focus is None:
+        focus = _fallback_focus(answer, query)
+    parts = _answer_parts(answer, focus, limit, keys, '', _file_evidence(answer, query))
+    return _with_values(parts, answer, focus, limit, keys, '', _value_evidence(answer, query))
+
+
 def add_passage_evidence(entry, row, keys, query, remaining):
     """Spend spare budget on model evidence while retaining the rule view verbatim."""
     title, parts = entry
@@ -232,6 +247,160 @@ def add_passage_evidence(entry, row, keys, query, remaining):
     if cost > remaining:
         return entry, 0
     return (title, [*parts[:-1], field, parts[-1]]), cost
+
+
+def supplement_path_value_evidence(entry, row, query, remaining):
+    """Spend spare budget on path/value evidence for top selected candidates."""
+    if remaining <= 0 or row is None:
+        return entry, 0
+    title, parts = entry
+    answer = row['answer_clean'] or ''
+    if (len(answer) <= cfg.VIEW_LIMITS[0]
+            or not parts
+            or parts[-1][0] != '原件定位（已截取核心段）'):
+        return entry, 0
+
+    updated = list(parts[:-1])
+    tail = parts[-1]
+    added_cost = 0
+
+    existing_labels = {label for label, _ in updated}
+    existing_texts = [text for _, text in updated]
+
+    if '文件路径摘录' not in existing_labels:
+        paths = [p for p in _file_evidence(answer, query) if not any(p in t for t in existing_texts)]
+        if paths:
+            picked = []
+            for path in paths:
+                candidate_text = '\n'.join(picked + [path])
+                field = ['文件路径摘录', candidate_text]
+                cost = len(json.dumps(field, ensure_ascii=False)) + 2
+                if cost <= remaining:
+                    picked.append(path)
+                else:
+                    break
+            if picked:
+                field = ['文件路径摘录', '\n'.join(picked)]
+                cost = len(json.dumps(field, ensure_ascii=False)) + 2
+                updated.append(field)
+                existing_texts.append(field[1])
+                remaining -= cost
+                added_cost += cost
+
+    if '数值与版本摘录' not in existing_labels and remaining > 0:
+        values = _value_evidence(answer, query)
+        if values:
+            spans = []
+            counts = {}
+            for kind, value, span in values:
+                if counts.get(kind, 0) >= cfg.VALUE_EVIDENCE_PER_TYPE:
+                    continue
+                if any(value in t for t in existing_texts) or any(value in s for s in spans):
+                    continue
+                candidate_text = '\n'.join(spans + [span])
+                field = ['数值与版本摘录', candidate_text]
+                cost = len(json.dumps(field, ensure_ascii=False)) + 2
+                if cost <= remaining:
+                    spans.append(span)
+                    counts[kind] = counts.get(kind, 0) + 1
+            if spans:
+                field = ['数值与版本摘录', '\n'.join(spans)]
+                cost = len(json.dumps(field, ensure_ascii=False)) + 2
+                updated.append(field)
+                remaining -= cost
+                added_cost += cost
+
+    if not added_cost:
+        return entry, 0
+    return (title, [*updated, tail]), added_cost
+
+
+def extract_evidence_badges(row, entry_parts, query, files=None, limit=cfg.EVIDENCE_BADGE_LIMIT):
+    """Extract deduplicated path/value badges for UI highlighting (at most `limit`)."""
+    if row is None or limit <= 0:
+        return []
+    answer = row['answer_clean'] or ''
+    query_terms = set(store.extract_terms(query or '', drop_stop=True))
+
+    path_items = []
+    seen_paths = set()
+
+    def add_path(raw_path):
+        p = str(raw_path or '').strip()
+        if p and len(p) <= cfg.VIEW_LIMITS[1] and p not in seen_paths:
+            seen_paths.add(p)
+            path_items.append(p)
+
+    for label, text in (entry_parts or ()):
+        if label == '文件路径摘录':
+            for line in str(text).splitlines():
+                add_path(line)
+        elif label == '改动文件':
+            add_path(text)
+    for p in _file_evidence(answer, query or ''):
+        add_path(p)
+    for p in (files or ()):
+        add_path(p)
+    if len(path_items) < limit:
+        scored_paths = []
+        for match in _FILE_PATH.finditer(answer):
+            p = match.group().strip()
+            if not p or len(p) > cfg.VIEW_LIMITS[1] or p in seen_paths:
+                continue
+            p_terms = set(store.extract_terms(p, drop_stop=True))
+            scored_paths.append((len(query_terms & p_terms), p))
+        scored_paths.sort(key=lambda item: item[0], reverse=True)
+        for _, p in scored_paths:
+            add_path(p)
+            if len(path_items) >= limit:
+                break
+
+    value_items = []
+    seen_values = set()
+
+    def add_value(raw_val):
+        v = re.sub(r'\s+', ' ', str(raw_val or '').strip())
+        if v and v not in seen_values:
+            seen_values.add(v)
+            value_items.append(v)
+
+    for _, val, _ in _value_evidence(answer, query or ''):
+        add_value(val)
+    if len(value_items) < limit:
+        for _, pattern in _VALUE_PATTERNS:
+            for match in pattern.finditer(answer):
+                add_value(match.group())
+                if len(value_items) >= limit:
+                    break
+            if len(value_items) >= limit:
+                break
+    if len(value_items) < limit:
+        for match in _EXTRA_VALUE_RE.finditer(answer):
+            add_value(match.group())
+            if len(value_items) >= limit:
+                break
+
+    # Balance path and value badges when both are present, up to `limit`.
+    badges = []
+    seen_text = set()
+    pi = 0
+    vi = 0
+    while len(badges) < limit and (pi < len(path_items) or vi < len(value_items)):
+        if pi < len(path_items):
+            txt = path_items[pi]
+            pi += 1
+            if txt not in seen_text:
+                seen_text.add(txt)
+                badges.append({'kind': 'path', 'text': txt})
+                if len(badges) >= limit:
+                    break
+        if vi < len(value_items):
+            txt = value_items[vi]
+            vi += 1
+            if txt not in seen_text:
+                seen_text.add(txt)
+                badges.append({'kind': 'value', 'text': txt})
+    return badges
 
 
 def build_views(row, origin, keys, target, files, previous, query, prefer_summary):
@@ -278,5 +447,5 @@ def build_views(row, origin, keys, target, files, previous, query, prefer_summar
         parts.append(['原件定位' if complete else '原件定位（已截取核心段）', uid])
         entry = (f'{title} · V{level}', parts)
         # Each item accounts for one comma and space, or the outer brackets.
-        views.append(View(level, entry, len(json.dumps(entry, ensure_ascii=False)) + 2, coverage))
+        views.append(View(level, entry, len(json.dumps(entry, ensure_ascii=False)) + 2, coverage, complete))
     return views
