@@ -1264,6 +1264,15 @@ function setIdeaInputVisible(visible) {
   }
 }
 
+function newClientSessionId() {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return `wd-${crypto.randomUUID()}`;
+  }
+  const ts = Date.now().toString(36);
+  const rand = Math.random().toString(36).slice(2, 10) + Math.random().toString(36).slice(2, 10);
+  return `wd-${ts}-${rand}`;
+}
+
 async function openProject(projectId, sessionId = '', turnUid = '') {
   closeSidebarReader('homeRight');
   closeSidebarReader('projLeft');
@@ -1452,16 +1461,14 @@ function renderProjectDetail(data) {
   // Session dropdown
   const sel = $('proj-session-select');
   const sessions = data.sessions || [];
-  if (!sessions.length) {
-    sel.innerHTML = `<option value="">尚无历史会话</option>`;
-  } else {
-    sel.innerHTML = sessions
-      .map(
-        (s) =>
-          `<option value="${escapeHtml(s.session_id)}" ${s.session_id === data.active_session_id ? 'selected' : ''}>${escapeHtml(s.source)} · ${escapeHtml(s.window_tag)} · ${escapeHtml(s.title)} (${s.turn_count}轮)</option>`
-      )
-      .join('');
+  sel.replaceChildren(new Option('＋ 新建对话', ''));
+  if (!sessions.some(s => s.session_id === data.active_session_id)) {
+    sel.add(new Option('当前对话', data.active_session_id || ''));
   }
+  for (const s of sessions) {
+    sel.add(new Option(`${s.source} · ${s.window_tag} · ${s.title} (${s.turn_count}轮)`, s.session_id));
+  }
+  sel.selectedIndex = Math.max(1, Array.from(sel.options).findIndex(option => option.value === data.active_session_id));
 
   // Chat stream + Debug turns
   renderChatStream(data.messages || []);
@@ -2992,7 +2999,7 @@ function wireEvents() {
     $('proj-input-box').value = '';
     $('proj-recall-error').textContent = '';
     clearChatErrorActions();
-    state.activeSessionId = ev.target.value;
+    state.activeSessionId = ev.target.value || newClientSessionId();
     state.focusTurnUid = '';
     state.debugMessages = [];
     loadComposerSession();
@@ -3425,7 +3432,8 @@ function renderChatErrorActions(agent, errCode, errMsg) {
     errCode === 'cli_not_found' ||
     errCode === 'auth_error' ||
     errCode === 'config_error' ||
-    /未找到.*CLI|未配置 API Key/.test(errMsg || '');
+    errCode === 'rate_limited' ||
+    /未找到.*CLI|未配置 API Key|quota|usage limit|RESOURCE_EXHAUSTED/i.test(errMsg || '');
   if (!needsSetup) {
     box.classList.add('hidden');
     return;

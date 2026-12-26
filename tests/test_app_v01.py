@@ -518,6 +518,197 @@ class AppV01Test(unittest.TestCase):
         self.assertTrue((self.root / '.agents' / 'hooks.json').exists())
         self.assertTrue((self.root / '.codex' / 'hooks.json').exists())
 
+    def test_cli_session_reuse_and_invalidation_boundaries(self):
+        from harness.protocol import RunResult, UsageStats
+        from workspace import AppWorkspace
+
+        seen_requests = []
+        seq = {'n': 0}
+
+        def fake_run(req):
+            seen_requests.append(req)
+            if req.native_session_id:
+                native_id = req.native_session_id
+            else:
+                seq['n'] += 1
+                native_id = f'native-thread-{seq["n"]}'
+            resumed = bool(req.native_session_id)
+            return RunResult(
+                answer=f'答复-{len(seen_requests)}',
+                agent=req.agent,
+                model=req.model or 'gpt-6.2-sol',
+                provider='codex_cli',
+                usage=UsageStats(
+                    input_tokens=420 if resumed else 16200,
+                    output_tokens=30,
+                    total_tokens=450 if resumed else 16230,
+                    exact=True,
+                ),
+                raw_meta={
+                    'native_session_id': native_id,
+                    'resumed': resumed,
+                    'cache_read_tokens': 15800 if resumed else 0,
+                },
+            )
+
+        with patch('harness.registry.HarnessManager.run', side_effect=fake_run):
+            # 1. Starting from an external non-wd session creates a new wd-* session & stores binding
+            _, r1 = _http_json(
+                f'{self.base}/api/chat/run',
+                method='POST',
+                payload={
+                    'project_id': 'weavedesk',
+                    'session_id': 'agy-demo',
+                    'agent': 'Codex',
+                    'model': 'gpt-6.2-sol',
+                    'reasoning_effort': 'medium',
+                    'prompt': '第一句：初始化架构说明',
+                },
+            )
+            sid = r1['session_id']
+            self.assertTrue(sid.startswith('wd-'))
+            self.assertEqual(seen_requests[-1].native_session_id, '')
+            self.assertFalse(r1['token_counter']['resumed'])
+
+            # 2. Same session + same model/effort/rules reuses native-thread-1
+            _, r2 = _http_json(
+                f'{self.base}/api/chat/run',
+                method='POST',
+                payload={
+                    'project_id': 'weavedesk',
+                    'session_id': sid,
+                    'agent': 'Codex',
+                    'model': 'gpt-6.2-sol',
+                    'reasoning_effort': 'medium',
+                    'prompt': '第二句：继续细化接口',
+                },
+            )
+            self.assertEqual(r2['session_id'], sid)
+            self.assertEqual(seen_requests[-1].native_session_id, 'native-thread-1')
+            self.assertTrue(r2['token_counter']['resumed'])
+            self.assertEqual(r2['token_counter']['cache_read_tokens'], 15800)
+
+            # 3. Changing reasoning_effort invalidates scope and starts native-thread-2
+            _, r3 = _http_json(
+                f'{self.base}/api/chat/run',
+                method='POST',
+                payload={
+                    'project_id': 'weavedesk',
+                    'session_id': sid,
+                    'agent': 'Codex',
+                    'model': 'gpt-6.2-sol',
+                    'reasoning_effort': 'high',
+                    'prompt': '第三句：切换高推理强度复核',
+                },
+            )
+            self.assertEqual(seen_requests[-1].native_session_id, '')
+            self.assertFalse(r3['token_counter']['resumed'])
+
+            # Next turn with high effort reuses native-thread-2
+            _, r4 = _http_json(
+                f'{self.base}/api/chat/run',
+                method='POST',
+                payload={
+                    'project_id': 'weavedesk',
+                    'session_id': sid,
+                    'agent': 'Codex',
+                    'model': 'gpt-6.2-sol',
+                    'reasoning_effort': 'high',
+                    'prompt': '第四句：保持高推理继续',
+                },
+            )
+            self.assertEqual(seen_requests[-1].native_session_id, 'native-thread-2')
+            self.assertTrue(r4['token_counter']['resumed'])
+
+            # 4. External transcript modification (e.g. synced turn from another device) invalidates mtime
+            transcript = self.raw_dir / f'{sid}.json'
+            os.utime(transcript, ns=(transcript.stat().st_atime_ns, transcript.stat().st_mtime_ns + 1_000_000))
+            _, r5 = _http_json(
+                f'{self.base}/api/chat/run',
+                method='POST',
+                payload={
+                    'project_id': 'weavedesk',
+                    'session_id': sid,
+                    'agent': 'Codex',
+                    'model': 'gpt-6.2-sol',
+                    'reasoning_effort': 'high',
+                    'prompt': '第五句：跨端同步后自动重开上下文',
+                },
+            )
+            self.assertEqual(seen_requests[-1].native_session_id, '')
+            self.assertFalse(r5['token_counter']['resumed'])
+
+            # 5. Explicitly starting a new wd-* conversation isolates from the old native thread
+            _, r6 = _http_json(
+                f'{self.base}/api/chat/run',
+                method='POST',
+                payload={
+                    'project_id': 'weavedesk',
+                    'session_id': 'wd-explicit-new-chat',
+                    'agent': 'Codex',
+                    'model': 'gpt-6.2-sol',
+                    'reasoning_effort': 'high',
+                    'prompt': '新对话首句',
+                },
+            )
+            self.assertEqual(r6['session_id'], 'wd-explicit-new-chat')
+            self.assertEqual(seen_requests[-1].native_session_id, '')
+
+        # 6. Streaming path (run_stream) also claims and republishes native session bindings
+        stream_seen = []
+
+        def fake_run_stream(req, cancel_event=None):
+            stream_seen.append(req)
+            resumed = bool(req.native_session_id)
+            nid = req.native_session_id or 'native-stream-99'
+            yield {'type': 'delta', 'text': '流式续聊OK'}
+            yield {
+                'type': 'done',
+                'result': RunResult(
+                    answer='流式续聊OK',
+                    agent=req.agent,
+                    model=req.model or 'deepseek-flash',
+                    provider='dsh_cli',
+                    usage=UsageStats(input_tokens=300, output_tokens=10, total_tokens=310, exact=True),
+                    raw_meta={'native_session_id': nid, 'resumed': resumed, 'cache_read_tokens': 5000 if resumed else 0},
+                ),
+            }
+
+        ws = AppWorkspace(repo_root=self.root, data_dir=self.data_dir, state_file=self.data_dir / 'app_state.json')
+        with patch.object(ws.harness, 'run_stream', side_effect=fake_run_stream):
+            ev1 = list(
+                ws.run_chat_turn_stream(
+                    {
+                        'project_id': 'weavedesk',
+                        'session_id': 'wd-stream-chat',
+                        'agent': 'DSH',
+                        'model': 'deepseek-flash',
+                        'reasoning_effort': 'low',
+                        'prompt': '流式第一轮',
+                    }
+                )
+            )
+            self.assertEqual(ev1[-1]['type'], 'done')
+            self.assertEqual(stream_seen[-1].native_session_id, '')
+            self.assertFalse(ev1[-1]['token_counter']['resumed'])
+
+            ev2 = list(
+                ws.run_chat_turn_stream(
+                    {
+                        'project_id': 'weavedesk',
+                        'session_id': 'wd-stream-chat',
+                        'agent': 'DSH',
+                        'model': 'deepseek-flash',
+                        'reasoning_effort': 'low',
+                        'prompt': '流式第二轮',
+                    }
+                )
+            )
+            self.assertEqual(ev2[-1]['type'], 'done')
+            self.assertEqual(stream_seen[-1].native_session_id, 'native-stream-99')
+            self.assertTrue(ev2[-1]['token_counter']['resumed'])
+            self.assertEqual(ev2[-1]['token_counter']['cache_read_tokens'], 5000)
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

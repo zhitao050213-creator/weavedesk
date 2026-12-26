@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import collections
 import datetime as dt
+import hashlib
 import io
 import json
 import os
@@ -14,6 +15,7 @@ import sqlite3
 import sys
 import threading
 import urllib.request
+import uuid
 from contextlib import closing, redirect_stdout
 from pathlib import Path
 
@@ -2142,6 +2144,40 @@ class AppWorkspace:
                 history.append({'role': 'assistant', 'content': a[:1800]})
         return history
 
+    def _claim_cli_session(self, project, req, persist, use_memory):
+        """Consume a binding once. Only a completed archive can publish it again."""
+        if not persist or not use_memory or req.agent not in ('Codex', 'DSH', 'Antigravity'):
+            return None
+        raw = _raw_dir_for_project(project)
+        scope = [
+            req.project_id,
+            req.workspace_root,
+            req.agent,
+            req.model,
+            req.reasoning_effort,
+            req.system_prompt,
+            req.global_rules,
+            req.pinned_decisions,
+            req.resources,
+        ]
+        key = hashlib.sha256(json.dumps(scope, sort_keys=True).encode()).hexdigest()
+        if not re.fullmatch(r'wd-[a-zA-Z0-9._-]{3,80}', req.session_id):
+            return key
+        transcript = raw / f'{req.session_id}.json'
+        binding = raw.parent / 'cli_sessions' / transcript.name
+        if not binding.is_file() or not transcript.is_file():
+            return key
+        with paths.file_lock(raw.parent / '.bridge.lock'):
+            saved = _safe_read_json(binding, {})
+            binding.unlink(missing_ok=True)
+            if isinstance(saved, dict) and saved.get('scope') == key and (
+                saved.get('mtime') == transcript.stat().st_mtime_ns
+            ):
+                native_id = saved.get('id')
+                if isinstance(native_id, str) and re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]{1,127}', native_id):
+                    req.native_session_id = native_id
+        return key
+
     def _archive_chat_turn(
         self,
         project: dict,
@@ -2152,6 +2188,8 @@ class AppWorkspace:
         agent: str,
         model: str,
         changed_files: list[str] | None = None,
+        cli_scope: str | None = None,
+        native_id: str = '',
         cancel_event: threading.Event | None = None,
     ) -> tuple[str, str] | None:
         """Safely archive a real Harness chat turn (and verified changed_files) into .local-memory."""
@@ -2162,7 +2200,7 @@ class AppWorkspace:
         clean_sid = (session_id or '').strip()
         if not re.fullmatch(r'wd-[a-zA-Z0-9._-]{3,80}', clean_sid):
             slug = re.sub(r'[^a-zA-Z0-9_-]+', '-', project.get('id') or 'project').strip('-')[:24] or 'project'
-            clean_sid = f"wd-{slug}-{dt.datetime.now().strftime('%Y%m%d-%H%M%S')}"
+            clean_sid = f'wd-{slug}-{uuid.uuid4().hex}'
 
         raw_file = raw_dir / f'{clean_sid}.json'
         lock_file = raw_dir.parent / '.bridge.lock'
@@ -2218,6 +2256,14 @@ class AppWorkspace:
             finally:
                 conn.close()
 
+            binding = raw_dir.parent / 'cli_sessions' / raw_file.name
+            if cli_scope and native_id:
+                _write_json_atomic(binding, {
+                    'scope': cli_scope, 'id': native_id, 'mtime': raw_file.stat().st_mtime_ns,
+                })
+            else:
+                binding.unlink(missing_ok=True)
+
         return clean_sid, actual_turn_uid or f'{clean_sid}#{u_key}'
 
     def run_chat_turn(self, payload: dict) -> dict:
@@ -2263,6 +2309,7 @@ class AppWorkspace:
             max_tokens=payload.get('max_tokens'),
             timeout=payload.get('timeout'),
         )
+        cli_scope = self._claim_cli_session(project, req, persist, use_memory)
         result = self.harness.run(req)
 
         saved_session_id = session_id
@@ -2277,6 +2324,8 @@ class AppWorkspace:
                 agent=result.agent,
                 model=result.model,
                 changed_files=result.changed_files,
+                cli_scope=cli_scope,
+                native_id=result.raw_meta.get('native_session_id'),
             )
             if usage_dict.get('exact'):
                 self._record_measured_usage(turn_uid, usage_dict, result.agent, result.model)
@@ -2355,6 +2404,8 @@ class AppWorkspace:
                 'output_tokens': usage_dict['output_tokens'],
                 'exact': usage_dict['exact'],
                 'injected_memory_tokens': recall.get('budget', {}).get('used_tokens', 0),
+                'cache_read_tokens': int(result.raw_meta.get('cache_read_tokens') or 0),
+                'resumed': bool(result.raw_meta.get('resumed')),
             },
         }
 
@@ -2417,6 +2468,7 @@ class AppWorkspace:
         if cancel_event is not None and cancel_event.is_set():
             yield {'type': 'cancelled', 'partial': ''}
             return
+        cli_scope = self._claim_cli_session(project, req, persist, use_memory)
         for ev in self.harness.run_stream(req, cancel_event=cancel_event):
             ev_type = ev.get('type')
             if ev_type == 'cancelled':
@@ -2441,6 +2493,8 @@ class AppWorkspace:
                         agent=result.agent,
                         model=result.model,
                         changed_files=result.changed_files,
+                        cli_scope=cli_scope,
+                        native_id=result.raw_meta.get('native_session_id'),
                         cancel_event=cancel_event,
                     )
                     if archived is None:

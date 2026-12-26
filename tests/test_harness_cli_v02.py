@@ -21,7 +21,7 @@ sys.path.insert(0, str(REPO_ROOT))
 
 from harness.adapters import cli  # noqa: E402
 from harness.config import HarnessConfigStore  # noqa: E402
-from harness.protocol import HarnessError, RunRequest  # noqa: E402
+from harness.protocol import HarnessError, RunRequest, build_cli_prompt, estimate_tokens  # noqa: E402
 
 AG_MODELS = [
     {'id': 'gemini-4-neon-high', 'name': 'Gemini Neon (High)'},
@@ -530,6 +530,171 @@ class HarnessCliV02Test(unittest.TestCase):
         res = adapter.self_check(model='mock-model', reasoning_effort='low')
         self.assertFalse(res['ok'])
         self.assertIn('真实执行自检失败', res['detail'])
+
+    def test_native_session_resume_flags_metadata_and_slim_prompt(self):
+        base_req = RunRequest(
+            prompt='请总结第二节的改动。',
+            agent='Codex',
+            model='gpt-6.2-sol',
+            reasoning_effort='medium',
+            workspace_root=str(self.root),
+            global_rules=[{'title': '语言规范', 'content': '统一使用简体中文回复。'}],
+            pinned_decisions=[{'event_id': 'D-1', 'topic': '采样率', 'status': '现行', 'summary': '固定 200Hz'}],
+            resources=[{'path': 'docs/spec.md', 'content': '超长参考说明书正文' * 40}],
+            history=[
+                {'role': 'user', 'content': '第一轮问题'},
+                {'role': 'assistant', 'content': '第一轮回答'},
+            ],
+        )
+        first_prompt = build_cli_prompt(base_req)
+        self.assertIn('统一使用简体中文回复', first_prompt)
+        self.assertIn('固定 200Hz', first_prompt)
+        self.assertIn('超长参考说明书正文', first_prompt)
+        self.assertIn('第一轮回答', first_prompt)
+
+        resumed_req = RunRequest(
+            **{
+                **base_req.__dict__,
+                'native_session_id': 'thread-prev-01',
+                'recalled_memories': [],
+            }
+        )
+        slim_prompt = build_cli_prompt(resumed_req)
+        self.assertEqual(slim_prompt, '请总结第二节的改动。')
+        self.assertLess(estimate_tokens(slim_prompt), estimate_tokens(first_prompt) // 5)
+
+        resumed_with_mem = RunRequest(
+            **{
+                **resumed_req.__dict__,
+                'recalled_memories': [
+                    {
+                        'tier': '热记忆',
+                        'source': 'DSH',
+                        'created_at': '2026-12-26T10:00:00',
+                        'prompt_preview': '跨会话问题',
+                        'answer_excerpt': '跨会话核验结论 42',
+                    }
+                ],
+            }
+        )
+        mem_prompt = build_cli_prompt(resumed_with_mem)
+        self.assertIn('跨会话核验结论 42', mem_prompt)
+        self.assertIn('请总结第二节的改动。', mem_prompt)
+        self.assertNotIn('超长参考说明书正文', mem_prompt)
+        self.assertNotIn('第一轮回答', mem_prompt)
+
+        # Codex resume argv + thread.started / cached_input_tokens parsing
+        codex_adapter = cli.CodexCLIAdapter(timeout=5)
+        with patch('harness.adapters.cli.discover_codex_models', return_value=CODEX_MODELS):
+            codex_plan = codex_adapter._build_default_invocation(
+                r'C:\fake\codex.cmd', resumed_req, slim_prompt, self.root / 'out.txt'
+            )
+        self.assertEqual(codex_plan.argv[-3:], ['resume', 'thread-prev-01', '-'])
+        codex_plan.meta['stream_mode'] = 'codex'
+        codex_stdout = '\n'.join(
+            [
+                json.dumps({'type': 'thread.started', 'thread_id': 'thread-prev-01'}),
+                json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': '续聊完成'}}),
+                json.dumps(
+                    {
+                        'type': 'turn.completed',
+                        'usage': {
+                            'input_tokens': 15200,
+                            'cached_input_tokens': 14800,
+                            'output_tokens': 45,
+                            'total_tokens': 15245,
+                        },
+                    }
+                ),
+            ]
+        )
+        ans, usage, meta = codex_adapter._parse_output(codex_stdout, '', self.root / 'none', codex_plan)
+        self.assertEqual(ans, '续聊完成')
+        self.assertEqual(meta['thread_id'], 'thread-prev-01')
+        self.assertEqual(meta['cache_read_tokens'], 14800)
+        self.assertEqual(usage.total_tokens, 15245)
+
+        # Antigravity --conversation + stream-json upgrade
+        agy_adapter = cli.AntigravityCLIAdapter(timeout=5)
+        agy_req = RunRequest(
+            prompt='继续',
+            agent='Antigravity',
+            model='claude-sonnet-5-5',
+            reasoning_effort='low',
+            workspace_root=str(self.root),
+            native_session_id='conv-prev-02',
+        )
+        with patch('harness.adapters.cli.discover_antigravity_models', return_value=AG_MODELS):
+            agy_plan = agy_adapter._build_default_invocation(r'C:\fake\agy.exe', agy_req, '继续', self.root / 'out.txt')
+        self.assertEqual(agy_plan.argv[agy_plan.argv.index('--conversation') + 1], 'conv-prev-02')
+        with patch.object(cli, '_supports_option', return_value=True):
+            self.assertEqual(agy_adapter._stream_mode(agy_plan), 'agy')
+        self.assertEqual(agy_plan.argv[agy_plan.argv.index('--output-format') + 1], 'stream-json')
+
+        # DSH --session-id + cacheReadTokens aggregation
+        dsh_adapter = cli.DSHCLIAdapter(timeout=5)
+        dsh_req = RunRequest(
+            prompt='继续',
+            agent='DSH',
+            model='deepseek-flash',
+            reasoning_effort='low',
+            workspace_root=str(self.root),
+            native_session_id='session-prev-03',
+        )
+        dsh_plan = dsh_adapter._build_default_invocation('dsh', dsh_req, '继续', self.root / 'out.txt')
+        self.assertEqual(dsh_plan.argv[-3:], ['--session-id', 'session-prev-03', '-'])
+        dsh_stdout = '\n'.join(
+            [
+                json.dumps({'type': 'session', 'sessionId': 'session-prev-03'}),
+                json.dumps(
+                    {
+                        'type': 'status',
+                        'phase': 'step_end',
+                        'usage': {'inputTokens': 6100, 'outputTokens': 30, 'cacheReadTokens': 5800},
+                    }
+                ),
+                json.dumps({'type': 'final', 'sessionId': 'session-prev-03', 'reason': {'kind': 'completed'}, 'text': 'OK'}),
+            ]
+        )
+        _, _, dsh_meta = dsh_adapter._parse_output(dsh_stdout, '', self.root / 'none', dsh_plan)
+        self.assertEqual(dsh_meta['session_id'], 'session-prev-03')
+        self.assertEqual(dsh_meta['cache_read_tokens'], 5800)
+
+        # Custom args template disables native_session_id assumption and keeps full context
+        echo_script = self._script('sys.stdout.write(sys.stdin.read())\n')
+        custom_adapter = cli.CodexCLIAdapter(command=sys.executable, args=[echo_script])
+        custom_res = custom_adapter.run(resumed_req)
+        self.assertFalse(custom_res.raw_meta['resumed'])
+        self.assertIn('超长参考说明书正文', custom_res.answer)
+
+    def test_cleanup_temp_dir_retries_permission_error_without_raising(self):
+        flaky_dir = self.root / 'flaky-temp'
+        flaky_dir.mkdir()
+        (flaky_dir / 'last_message.txt').write_text('x', encoding='utf-8')
+        real_rmtree = cli.shutil.rmtree
+        calls = {'count': 0}
+
+        def flaky_rmtree(target, ignore_errors=False):
+            calls['count'] += 1
+            if calls['count'] <= 2 and not ignore_errors:
+                raise PermissionError(32, '另一个程序正在使用此文件')
+            return real_rmtree(target, ignore_errors=ignore_errors)
+
+        with patch('harness.adapters.cli.shutil.rmtree', side_effect=flaky_rmtree):
+            cli._cleanup_temp_dir(flaky_dir, retries=4, delay=0.001)
+        self.assertEqual(calls['count'], 3)
+        self.assertFalse(flaky_dir.exists())
+
+        locked_dir = self.root / 'locked-temp'
+        locked_dir.mkdir()
+
+        def always_locked(target, ignore_errors=False):
+            if not ignore_errors:
+                raise PermissionError(32, '句柄仍未释放')
+
+        with patch('harness.adapters.cli.shutil.rmtree', side_effect=always_locked):
+            cli._cleanup_temp_dir(locked_dir, retries=2, delay=0.001)
+        real_rmtree(locked_dir, ignore_errors=True)
 
 
 if __name__ == '__main__':

@@ -95,3 +95,19 @@ Windows、Python 3.14.6 下运行 `python3 -B tests/test_harness_cli_v02.py`，1
 设置 `cancel_event` 后继续消费事件，直到收到 `cancelled.partial`。执行阶段即使没有输出也会检查取消和超时。关闭迭代器也触发清理。Windows 优先用 Job Object，受限时回退到 `taskkill /T /F`，POSIX 使用独立进程组。启动前的目录和能力探测有独立超时。非零退出、协议失败和超时抛出 `HarnessError`。
 
 Windows、Python 3.14.6，仓库根目录离线验收使用 `python3 -B tests/test_harness_cli_v02.py`、`python3 -B tests/test_harness_v01.py`、`python3 -B tests/test_memory.py`。临时 Python 进程模拟三端，覆盖首段与退出时序、静默和大输入取消、后代进程、失败、超时、降级与实测用量字段。本轮未调用付费模型。
+
+## 原生会话续聊与 Token 缓存优化
+
+为避免在同一对话中每发一句都重新冷启动 CLI、重复预填充系统说明书与静态项目资料，Harness 与工作台协同支持受控的原生会话续聊：
+
+- **续聊参数与元数据**：`RunRequest.native_session_id` 非空（且未启用自定义 `args` 模板）时，Codex 追加 `resume <thread_id> -`（从 `thread.started` 与 `turn.completed.usage.cached_input_tokens` 提取会话 ID 和缓存命中量），Antigravity 追加 `--conversation <conversation_id>`，DSH 追加 `--session-id <session_id> -`（汇总 `step_end.usage` 缓存读取量）。`RunResult.raw_meta` 统一回传 `resumed`、`native_session_id` 与 `cache_read_tokens`。
+- **精简续聊提示词**：`build_cli_prompt()` 在首轮发送完整上下文（角色说明、全局规定、现行决定、历史记忆摘录、勾选资料全文、近期历史与当前任务）；命中同一配置作用域的原生续聊轮次时，仅发送本轮新召回的跨会话历史记忆（若有）与当前提问，不再重复拼接静态规定、决定、资料全文和本会话历史。
+- **Windows 稳定性与错误提取**：临时运行目录清理采用短退避重试与兜底忽略（`_cleanup_temp_dir`），消除 Windows 下取消任务或进程退出瞬间句柄未释放导致的 `WinError 32`；Codex 失败详情优先解析 stdout JSONL 中的 `turn.failed` / `error` 消息，不被 stderr 的弃用警告掩盖。
+
+### 续聊实测与回归记录（2026-12-26，Windows / Python 3.14.6）
+
+1. **离线全量回归**：运行 `node --check app/web/app.js`、`python -B tests/test_memory.py` 及 `python -B -X utf8 -m unittest discover -s tests`（45 项全部通过），覆盖三端续聊参数、精简提示词、推理强度/外部原件变更自动失效、同步与 SSE 流式续聊绑定及 Windows `PermissionError(32)` 临时目录退避清理。
+2. **隔离临时项目真机两轮续聊对比**（挂载约 1,200 字虚构参考说明书，第 1 轮记随机口令、第 2 轮同会话续聊回读口令）：
+   - **DSH (`deepseek-flash` / `low`)**：第 2 轮 `resumed=True` 且准确返回口令；未缓存新输入 `input_tokens` 从第 1 轮的 **2,180** 降至 **139**（降低 **93.6%**），`cache_read_tokens` 从 **6,272** 升至 **8,448**。
+   - **Antigravity (`claude-sonnet-5-5-low`)**：第 2 轮 `resumed=True` 且准确返回口令；`cache_read_tokens` 从第 1 轮的 **0**（首轮加载 `input_tokens=19,941`）升至第 2 轮的 **17,984**，系统说明书与首轮资料上下文绝大部分直接命中缓存读取。
+   - **Codex (`gpt-6.2-sol`)**：实测时本机 ChatGPT 账号处于额度冷却期，适配器已准确解析并透传官方 JSON 错误（`You’ve hit your usage limit... try again at 11:20 PM`），离线单元测试已覆盖 `exec ... resume <thread_id> -` 参数构造与 `cached_input_tokens` 解析。

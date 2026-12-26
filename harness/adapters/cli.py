@@ -13,6 +13,7 @@ Security & portability guarantees:
 from __future__ import annotations
 
 import codecs
+import contextlib
 import json
 import queue
 import signal
@@ -610,6 +611,34 @@ def _supports_option(exe: str, args: tuple[str, ...], option: str) -> bool:
     return _cached_probe(('help', exe, *args, option), probe)
 
 
+def _cleanup_temp_dir(path: str | Path, *, retries: int = 6, delay: float = 0.05) -> None:
+    """Remove a temporary directory without raising WinError 32 on delayed Windows handle release."""
+    target = Path(path)
+    for attempt in range(retries):
+        if not target.exists():
+            return
+        try:
+            shutil.rmtree(target)
+            return
+        except PermissionError:
+            if attempt + 1 < retries:
+                time.sleep(delay)
+        except FileNotFoundError:
+            return
+        except OSError:
+            break
+    shutil.rmtree(target, ignore_errors=True)
+
+
+@contextlib.contextmanager
+def _safe_temp_dir(prefix: str) -> Iterator[str]:
+    tmp_dir = tempfile.mkdtemp(prefix=prefix)
+    try:
+        yield tmp_dir
+    finally:
+        _cleanup_temp_dir(tmp_dir)
+
+
 def _windows_job():
     """Track descendants even when the CLI launcher exits before cancellation."""
     import ctypes
@@ -883,13 +912,15 @@ class CLIAdapter(BaseAdapter):
                 code='cli_not_found',
             )
 
+        if self.custom_args:
+            req = replace(req, native_session_id='')
         prompt_text = build_cli_prompt(req)
         before_snap = _snapshot_workspace(cwd)
 
         timeout = float(req.timeout or self.timeout)
         t0 = time.perf_counter()
 
-        with tempfile.TemporaryDirectory(prefix='wd-cli-') as tmp_dir:
+        with _safe_temp_dir(prefix='wd-cli-') as tmp_dir:
             output_file = Path(tmp_dir) / 'last_message.txt'
             if self.custom_args:
                 rendered_args, embedded = self._render_custom_args(req, prompt_text)
@@ -976,6 +1007,12 @@ class CLIAdapter(BaseAdapter):
         }
         raw_meta.update(plan.meta)
         raw_meta.update(extra_meta)
+        raw_meta['resumed'] = bool(req.native_session_id)
+        if not self.custom_args:
+            raw_meta['native_session_id'] = (
+                extra_meta.get('thread_id') or extra_meta.get('conversation_id')
+                or extra_meta.get('session_id') or req.native_session_id
+            )
         if measured_usage is None:
             raw_meta['usage_source'] = 'estimate'
         result = RunResult(
@@ -1049,13 +1086,13 @@ class CLIAdapter(BaseAdapter):
         """
         t0 = time.perf_counter()
         token = f'WD_SELFCHECK_{secrets.token_hex(8).upper()}'
-        tmp_ctx: tempfile.TemporaryDirectory[str] | None = None
+        tmp_dir_path: str | None = None
         try:
             if workspace_root:
                 root = _require_workspace(workspace_root)
             else:
-                tmp_ctx = tempfile.TemporaryDirectory(prefix='wd-cli-selfcheck-')
-                root = Path(tmp_ctx.name)
+                tmp_dir_path = tempfile.mkdtemp(prefix='wd-cli-selfcheck-')
+                root = Path(tmp_dir_path)
             probe_name = f'weavedesk-selfcheck-{secrets.token_hex(4)}.txt'
             probe_file = root / probe_name
             probe_file.write_text(token, encoding='utf-8')
@@ -1112,8 +1149,8 @@ class CLIAdapter(BaseAdapter):
                 'detail': f'{self.agent_label} 真实执行自检异常：{type(exc).__name__}: {exc}',
             }
         finally:
-            if tmp_ctx is not None:
-                tmp_ctx.cleanup()
+            if tmp_dir_path is not None:
+                _cleanup_temp_dir(tmp_dir_path)
 
 
 class CodexCLIAdapter(CLIAdapter):
@@ -1163,6 +1200,8 @@ class CodexCLIAdapter(CLIAdapter):
             args.extend(['-m', resolved_model])
         if effort:
             args.extend(['-c', f'model_reasoning_effort="{effort}"'])
+        if req.native_session_id:
+            args.extend(['resume', req.native_session_id])
         args.append('-')
         return CLIInvocation(
             argv=[exe, *args],
@@ -1189,9 +1228,12 @@ class CodexCLIAdapter(CLIAdapter):
             return super()._parse_output(stdout, stderr, output_file, plan)
         last_message = ''
         usage = None
+        metadata = {}
         for line in stdout.splitlines():
             event = _json_event(line)
             kind = event.get('type')
+            if kind == 'thread.started':
+                metadata['thread_id'] = event.get('thread_id')
             if kind == 'turn.failed':
                 error = event.get('error') or {}
                 raise HarnessError(_one_line(error.get('message') or 'Codex 执行失败'), code='cli_exec_error')
@@ -1201,14 +1243,30 @@ class CodexCLIAdapter(CLIAdapter):
                     last_message = item.get('text', '')
             if kind == 'turn.completed' and event.get('usage'):
                 stats = event['usage']
+                metadata['cache_read_tokens'] = int(stats.get('cached_input_tokens') or 0)
                 inputs = int(stats.get('input_tokens') or 0)
                 outputs = int(stats.get('output_tokens') or 0)
                 usage = UsageStats(inputs, outputs, int(stats.get('total_tokens') or inputs + outputs), True)
         answer = self._extract_answer(last_message, '', output_file)
-        return answer, usage, {'usage_source': 'codex-json' if usage else 'estimate'}
+        metadata['usage_source'] = 'codex-json' if usage else 'estimate'
+        return answer, usage, metadata
 
     def _failure_detail(self, stdout: str, stderr: str) -> str:
-        text = _one_line(stderr or stdout, 1200)
+        for line in reversed((stdout or '').splitlines()):
+            ev = _json_event(line)
+            if ev.get('type') == 'turn.failed':
+                err = ev.get('error') if isinstance(ev.get('error'), dict) else {}
+                if err.get('message'):
+                    return _one_line(err['message'], 420)
+            if ev.get('type') == 'error' and ev.get('message'):
+                return _one_line(ev['message'], 420)
+        err_lines = [
+            ln.strip()
+            for ln in (stderr or '').splitlines()
+            if ln.strip() and not ln.lstrip().lower().startswith('warning:')
+        ]
+        cleaned_err = ' '.join(err_lines)
+        text = _one_line(cleaned_err or stdout or stderr, 1200)
         return text[-420:] if len(text) > 420 else text
 
 
@@ -1279,6 +1337,8 @@ class AntigravityCLIAdapter(CLIAdapter):
             selection['applied_effort'] = eff
 
         args = ['-p', prompt_text, '--output-format', 'json']
+        if req.native_session_id:
+            args.extend(['--conversation', req.native_session_id])
         if selection['model_arg']:
             args.extend(['--model', selection['model_arg']])
         if selection['effort_arg']:
@@ -1316,7 +1376,7 @@ class AntigravityCLIAdapter(CLIAdapter):
             return 'final' if '--output-format' in plan.argv and 'json' in plan.argv else 'plain'
         if not _supports_option(plan.argv[0], (), 'stream-json'):
             return 'final'
-        plan.argv[plan.argv.index('--output-format', 3) + 1] = 'stream-json'
+        plan.argv[plan.argv.index('--output-format') + 1] = 'stream-json'
         return 'agy'
 
     def _failure_detail(self, stdout: str, stderr: str) -> str:
@@ -1430,6 +1490,8 @@ class DSHCLIAdapter(CLIAdapter):
             '--json',
             '-',
         ]
+        if req.native_session_id:
+            args[-1:] = ['--session-id', req.native_session_id, '-']
         return CLIInvocation(
             argv=[exe, *args],
             stdin=prompt_text,
@@ -1497,12 +1559,19 @@ class DSHCLIAdapter(CLIAdapter):
         input_tokens = 0
         output_tokens = 0
         total_tokens = 0
+        cache_read_tokens = 0
         for event in events:
             if event.get('type') != 'status' or event.get('phase') != 'step_end':
                 continue
             usage = event.get('usage') if isinstance(event.get('usage'), dict) else {}
             input_tokens += int(usage.get('inputTokens') or 0)
             output_tokens += int(usage.get('outputTokens') or 0)
+            cache_read_tokens += int(
+                usage.get('cacheReadTokens')
+                or usage.get('cachedInputTokens')
+                or usage.get('cache_read_tokens')
+                or 0
+            )
             total_tokens += int(usage.get('totalTokens') or (
                 int(usage.get('inputTokens') or 0) + int(usage.get('outputTokens') or 0)
             ))
@@ -1515,5 +1584,6 @@ class DSHCLIAdapter(CLIAdapter):
         return answer, measured if measured.exact else None, {
             'session_id': str(final.get('sessionId') or session_id or ''),
             'turn_reason': kind,
+            'cache_read_tokens': cache_read_tokens,
             'usage_source': 'dsh-headless-json',
         }

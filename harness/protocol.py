@@ -68,6 +68,7 @@ class RunRequest:
     temperature: float | None = None
     max_tokens: int | None = None
     timeout: float | None = None
+    native_session_id: str = ''
 
 
 @dataclass
@@ -96,6 +97,32 @@ class RunResult:
             'changed_files': list(self.changed_files),
             'raw_meta': self.raw_meta,
         }
+
+
+def _format_recalled_memories(recalled_memories: list[dict[str, Any]]) -> str:
+    mem_lines = []
+    for m in recalled_memories or []:
+        tier = str(m.get('tier') or '记忆').strip()
+        source = str(m.get('source') or '').strip()
+        created = str(m.get('created_at') or '')[:16]
+        q_prev = str(m.get('prompt_preview') or m.get('prompt') or '').strip()
+        a_prev = str(
+            m.get('answer_excerpt')
+            or m.get('answer_preview')
+            or m.get('context_preview')
+            or m.get('summary_preview')
+            or m.get('answer')
+            or m.get('summary')
+            or ''
+        ).strip()
+        head = f'[{tier} · {created} · {source}]'.strip()
+        mem_lines.append(f'{head}\n问：{q_prev}\n答：{a_prev}')
+    if not mem_lines:
+        return ''
+    return (
+        '## 历史记忆摘录（仅供参考，可能已过期，以当前用户要求为准）\n'
+        + '\n\n'.join(mem_lines)
+    )
 
 
 def build_messages(req: RunRequest) -> list[dict[str, str]]:
@@ -133,30 +160,9 @@ def build_messages(req: RunRequest) -> list[dict[str, str]]:
         if dec_lines:
             sections.append('## 项目正式决定（已核验原文）\n' + '\n'.join(dec_lines))
 
-    if req.recalled_memories:
-        mem_lines = []
-        for m in req.recalled_memories:
-            tier = str(m.get('tier') or '记忆').strip()
-            source = str(m.get('source') or '').strip()
-            created = str(m.get('created_at') or '')[:16]
-            q_prev = str(m.get('prompt_preview') or m.get('prompt') or '').strip()
-            a_prev = str(
-                m.get('answer_excerpt')
-                or m.get('answer_preview')
-                or m.get('context_preview')
-                or m.get('summary_preview')
-                or m.get('answer')
-                or m.get('summary')
-                or ''
-            ).strip()
-            head = f'[{tier} · {created} · {source}]'.strip()
-            block = f'{head}\n问：{q_prev}\n答：{a_prev}'
-            mem_lines.append(block)
-        if mem_lines:
-            sections.append(
-                '## 历史记忆摘录（仅供参考，可能已过期，以当前用户要求为准）\n'
-                + '\n\n'.join(mem_lines)
-            )
+    mem_section = _format_recalled_memories(req.recalled_memories)
+    if mem_section:
+        sections.append(mem_section)
 
     if req.resources:
         res_lines = []
@@ -181,7 +187,21 @@ def build_messages(req: RunRequest) -> list[dict[str, str]]:
 
 
 def build_cli_prompt(req: RunRequest) -> str:
-    """Render a unified plain-text task brief suitable for local CLI Agents."""
+    """Render a unified plain-text task brief suitable for local CLI Agents.
+
+    When resuming an existing native CLI session whose scope (project, model,
+    effort, global rules, pinned decisions, and checked resources) is unchanged,
+    omit the already-loaded static preamble and session history so follow-up
+    turns only transmit newly recalled cross-session memories (if any) and the
+    current user prompt.
+    """
+    if (req.native_session_id or '').strip():
+        mem_section = _format_recalled_memories(req.recalled_memories)
+        clean_prompt = req.prompt.strip()
+        if mem_section:
+            return f'{mem_section}\n\n---\n\n## 当前任务\n{clean_prompt}'
+        return clean_prompt
+
     msgs = build_messages(req)
     parts: list[str] = []
     if msgs and msgs[0]['role'] == 'system':
