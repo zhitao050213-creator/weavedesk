@@ -4,7 +4,9 @@
 
 ## Alpha 0.2 首次试用
 
-拿到 Windows 试用压缩包后，先完整解压，再打开文件夹中的 `WeaveDesk.exe`。请保留旁边的 `_internal` 目录。程序使用系统 WebView2，日常对话无需另装 Python。
+拿到 Windows 试用压缩包（`WeaveDesk-Alpha-0.2-Windows-x64.zip`）后，先完整解压，再打开文件夹中的 `WeaveDesk.exe`。请保留旁边的 `_internal` 目录。程序使用系统 WebView2，日常对话无需另装 Python。
+
+拿到 macOS 本地试用压缩包（`WeaveDesk-Alpha-0.2-macOS-Local.zip`，适用于 M1/Apple Silicon 与 Intel Mac，零第三方依赖）后，先完整解压，双击文件夹中的 `启动织台-Mac.command` 即可自动在默认浏览器打开本地工作台（需本机已装 Python 3.10+，未安装时会给出中文指引）。若 macOS 提示“无法验证开发者”，请右键点击 `启动织台-Mac.command` 选择「打开」，或在终端进入解压目录执行 `xattr -dr com.apple.quarantine .` 后重试。如需生成新的 macOS 试用包，可在仓库根目录运行 `python -B scripts/build_mac_package.py`。
 
 1. 在首页点「新手接入向导」，选择自己已有账号的引擎，完成登录和连接测试。模型调用使用自己的额度。首次体验可跳过跨端钩子。
 2. 从想法创建项目，例如「给周末读书会拟一份议程，代号青松」。确认草稿后，在项目里发送「把议程缩短到 30 分钟」，再追问「活动代号是什么」。
@@ -32,6 +34,8 @@
 
 ## 目录结构
 
+开发前可查阅[模块地图与接口约定](ARCHITECTURE.md)和[本轮验收记录](tests/REFACTOR.md)。
+
 | 目录 | 职责说明 |
 |---|---|
 | `app/` | 三栏工作台，提供主子项目、全局规定、可编辑立项草稿、资料原地阅读、召回预览和真实执行。见 [工作台说明](app/README.md) |
@@ -45,7 +49,7 @@ Alpha 0.2 支持在工作台切换 Codex、DSH 和 Antigravity，按各端能力
 
 工作台提供可选的「自主回读」实验。本机 Ollama 模型可以在紧凑记忆目录上自主搜索、查看时间线和回读脱敏原文。详见 [工作台说明](app/README.md)。
 
-从仓库根目录运行 `python app/desktop.py` 直接以系统原生窗口启动独立桌面软件，或运行 `python scripts/build_desktop.py` 打包为可双击运行的 `dist/WeaveDesk/WeaveDesk.exe`（macOS 为 `.app`）；也保留零依赖网页入口 `python3 app/server.py`（打开 [本地工作台](http://127.0.0.1:8787)）。用 `python3 -B -X utf8 -m unittest discover -s tests` 验证工作台 API、桌面启动器与 Harness，用 `python3 -B tests/test_memory.py` 验证记忆引擎。
+从仓库根目录运行 `python app/desktop.py` 直接以系统原生窗口启动独立桌面软件，或运行 `python scripts/build_desktop.py` 打包为可双击运行的 `dist/WeaveDesk/WeaveDesk.exe`（macOS 为 `.app`）；跨平台生成零第三方依赖的 macOS 双击即用包可运行 `python -B scripts/build_mac_package.py`（产出 `dist/WeaveDesk-Alpha-0.2-macOS-Local.zip`，内含可直接双击启动的 `WeaveDesk.app` 应用包、自动单实例唤醒与首次隔离解除脚本）；也保留零依赖网页入口 `python3 app/server.py`（打开 [本地工作台](http://127.0.0.1:8787)）。用 `python3 -B -X utf8 -m unittest discover -s tests` 验证工作台 API、桌面启动器与 Harness，用 `python3 -B tests/test_memory.py` 验证记忆引擎。
 
 ## 分支约定
 

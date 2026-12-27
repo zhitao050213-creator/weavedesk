@@ -35,8 +35,6 @@ for _p in (str(BUNDLE_ROOT), str(APP_DIR), str(MEMORY_SRC)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-import server as app_server  # noqa: E402
-
 WINDOW_TITLE = 'WeaveDesk · 织台'
 DEFAULT_WIDTH = 1360
 DEFAULT_HEIGHT = 860
@@ -70,7 +68,7 @@ def _augment_macos_path() -> None:
 
     def add_dir(entry: str) -> None:
         d = (entry or '').strip()
-        if d and d not in seen and Path(d).is_dir():
+        if d.startswith('/') and d not in seen and Path(d).is_dir():
             seen.add(d)
             current.append(d)
 
@@ -78,20 +76,23 @@ def _augment_macos_path() -> None:
     shell = os.environ.get('SHELL') or '/bin/zsh'
     try:
         res = subprocess.run(
-            [shell, '-lc', 'printf %s "$PATH"'],
+            [shell, '-lc', 'printf "\\n%s\\n" "$PATH"'],
             capture_output=True,
             text=True,
             timeout=1.5,
             check=False,
         )
-        if res.returncode == 0 and res.stdout:
-            for item in res.stdout.strip().split(':'):
+        if res.returncode == 0 and res.stdout.strip():
+            # Login profiles can print a greeting before the actual PATH.
+            for item in res.stdout.strip().splitlines()[-1].split(':'):
                 add_dir(item)
     except Exception:
         pass
 
     home = Path.home()
     for candidate in (
+        '/usr/bin',
+        '/bin',
         '/opt/homebrew/bin',
         '/opt/homebrew/sbin',
         '/usr/local/bin',
@@ -99,6 +100,9 @@ def _augment_macos_path() -> None:
         str(home / '.local' / 'bin'),
         str(home / '.npm-global' / 'bin'),
         str(home / '.cargo' / 'bin'),
+        str(home / '.volta' / 'bin'),
+        str(home / '.nvm' / 'current' / 'bin'),
+        str(home / 'Applications' / 'Ollama.app' / 'Contents' / 'Resources'),
         '/Applications/Ollama.app/Contents/Resources',
         '/Library/Frameworks/Python.framework/Versions/Current/bin',
     ):
@@ -123,7 +127,7 @@ def _discover_repo_root() -> Path | None:
         cur = base
         # Depth 7 covers repo/dist/WeaveDesk.app/Contents/MacOS/WeaveDesk on macOS.
         for _ in range(7):
-            key = str(cur).lower()
+            key = os.path.normcase(str(cur))
             if key not in seen:
                 seen.add(key)
                 if _looks_like_repo(cur):
@@ -169,8 +173,8 @@ def resolve_runtime_paths(
             saved_root = ''
             saved_data = ''
 
-    if saved_root and Path(saved_root).is_dir():
-        repo_root = Path(saved_root).resolve()
+    if saved_root and Path(saved_root).expanduser().is_dir():
+        repo_root = Path(saved_root).expanduser().resolve()
     else:
         repo_root = user_base / 'workspace'
         repo_root.mkdir(parents=True, exist_ok=True)
@@ -277,6 +281,9 @@ def start_embedded_server(
     repo_root: Path,
     data_dir: Path,
 ) -> tuple[object, str, threading.Thread]:
+    # Import after Finder PATH setup, inside the launcher's error handler.
+    import server as app_server
+
     httpd = app_server.create_server(host, port, repo_root=repo_root, data_dir=data_dir)
     actual_port = httpd.server_address[1]
     url = f'http://{host}:{actual_port}'
@@ -460,6 +467,38 @@ def _install_windows_webview_permissions(url: str) -> None:
     _WINDOWS_MIC_PERM_PATCHED = True
 
 
+def _load_webview():
+    _prepare_windows_webview_runtime()
+    try:
+        import webview
+        if sys.platform == 'darwin':
+            import webview.platforms.cocoa
+        return webview
+    except ImportError as exc:
+        if getattr(sys, 'frozen', False):
+            raise RuntimeError(f'桌面组件加载失败，请重新安装完整的织台应用。{exc}') from exc
+        packages = 'pywebview'
+        if sys.platform == 'darwin':
+            packages += ' pyobjc-framework-Cocoa pyobjc-framework-WebKit'
+        raise RuntimeError(f'桌面组件加载失败，请在当前 Python 环境安装 {packages}。{exc}') from exc
+
+
+def _show_macos_error(error: BaseException, log_path: Path | None) -> None:
+    message = str(error)[:500] or type(error).__name__
+    if log_path:
+        message += f'\n\n错误日志：{log_path}'
+    # Pass error text as data, including paths containing quotes or line breaks.
+    script = (
+        'on run argv\n'
+        'display alert "织台启动失败" message (item 1 of argv) as critical\n'
+        'end run'
+    )
+    try:
+        subprocess.run(['/usr/bin/osascript', '-e', script, message], check=False)
+    except OSError:
+        pass
+
+
 def run_desktop(
     *,
     host: str = '127.0.0.1',
@@ -476,14 +515,13 @@ def run_desktop(
     repo_root, resolved_data = resolve_runtime_paths(root, data_dir)
     httpd, url, thread = start_embedded_server(host, port, repo_root, resolved_data)
 
-    if (check_startup or check_file or check_webview) and not check_gui:
-        try:
+    try:
+        if (check_startup or check_file or check_webview) and not check_gui:
             with urllib.request.urlopen(url + '/api/home', timeout=5.0) as resp:
                 home = json.loads(resp.read().decode('utf-8'))
             wv_ok = None
             if check_webview:
-                _prepare_windows_webview_runtime()
-                import webview
+                _load_webview()
 
                 if sys.platform == 'win32':
                     from webview.platforms import edgechromium  # noqa: F401
@@ -505,22 +543,16 @@ def run_desktop(
             else:
                 print(report, flush=True)
             return 0
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
-            thread.join(timeout=2.0)
-
-    try:
-        _prepare_windows_webview_runtime()
-        import webview
+        webview = _load_webview()
         _install_windows_webview_permissions(url)
-    except ImportError as exc:
+        return _run_window(webview, url, repo_root, resolved_data, debug, check_gui, check_file)
+    finally:
         httpd.shutdown()
         httpd.server_close()
-        raise SystemExit(
-            '缺少桌面窗口组件 pywebview，请先运行：python -m pip install pywebview'
-        ) from exc
+        thread.join(timeout=2.0)
 
+
+def _run_window(webview, url, repo_root, resolved_data, debug, check_gui, check_file):
     window_ref: list = []
     bridge = DesktopBridge(window_ref)
     window = webview.create_window(
@@ -535,21 +567,11 @@ def run_desktop(
     )
     window_ref.append(window)
 
-    stopped = threading.Event()
     gui_result: dict = {}
-
-    def _cleanup():
-        if stopped.is_set():
-            return
-        stopped.set()
-        try:
-            httpd.shutdown()
-            httpd.server_close()
-        except Exception:
-            pass
-
-    window.events.closed += _cleanup
     storage_path = _resolve_webview_storage_path()
+    options = {'private_mode': False, 'storage_path': storage_path}
+    if sys.platform == 'darwin':
+        options['gui'] = 'cocoa'
 
     if check_gui:
         loaded = threading.Event()
@@ -558,7 +580,7 @@ def run_desktop(
         def _gui_probe():
             ok_loaded = loaded.wait(timeout=12.0)
             title = ''
-            err = ''
+            err = '' if ok_loaded else '桌面窗口未在 12 秒内完成页面加载'
             if ok_loaded:
                 try:
                     title = str(window.evaluate_js('document.title') or '')
@@ -588,11 +610,7 @@ def run_desktop(
             except Exception:
                 pass
 
-        try:
-            webview.start(func=_gui_probe, debug=False, private_mode=False, storage_path=storage_path)
-        finally:
-            _cleanup()
-            thread.join(timeout=2.0)
+        webview.start(func=_gui_probe, debug=False, **options)
         report = json.dumps(gui_result, ensure_ascii=False)
         if check_file:
             Path(check_file).write_text(report, encoding='utf-8')
@@ -600,11 +618,7 @@ def run_desktop(
             print(report, flush=True)
         return 0 if gui_result.get('ok') else 1
 
-    try:
-        webview.start(debug=debug, private_mode=False, storage_path=storage_path)
-    finally:
-        _cleanup()
-        thread.join(timeout=2.0)
+    webview.start(debug=debug, **options)
     return 0
 
 
@@ -616,10 +630,13 @@ def main():
     parser.add_argument('--data-dir', default='', help='Local memory directory')
     parser.add_argument('--debug', action='store_true', help='Enable WebView developer tools')
     parser.add_argument('--check-startup', action='store_true', help='Start server, verify /api/home, and exit')
-    parser.add_argument('--check-webview', action='store_true', help='Also verify pywebview/.NET runtime load')
+    parser.add_argument('--check-webview', action='store_true', help='Verify pywebview and the native desktop backend')
     parser.add_argument('--check-gui', action='store_true', help='Open real WebView window, verify page load, and exit')
     parser.add_argument('--check-file', default='', help='Write startup check JSON to a file and exit')
-    args = parser.parse_args()
+    argv = sys.argv[1:]
+    if sys.platform == 'darwin' and argv and argv[0].startswith('-psn_'):
+        argv = argv[1:]
+    args = parser.parse_args(argv)
     try:
         code = run_desktop(
             host=args.host,
@@ -632,9 +649,13 @@ def main():
             check_webview=args.check_webview,
             check_gui=args.check_gui,
         )
-    except BaseException:
+    except BaseException as exc:
         tb = traceback.format_exc()
-        _write_crash_log(tb)
+        log_path = _write_crash_log(tb)
+        if (sys.platform == 'darwin' and getattr(sys, 'frozen', False)
+                and not (args.check_file or args.check_gui or args.check_webview or args.check_startup)
+                and not isinstance(exc, KeyboardInterrupt)):
+            _show_macos_error(exc, log_path)
         if args.check_file:
             try:
                 Path(args.check_file).write_text(

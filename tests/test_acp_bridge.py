@@ -7,6 +7,7 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -28,7 +29,7 @@ from harness.adapters.cli import (  # noqa: E402
     codex_catalog_details,
 )
 from harness.config import HarnessConfigStore  # noqa: E402
-from harness.protocol import RunRequest  # noqa: E402
+from harness.protocol import HarnessError, RunRequest  # noqa: E402
 
 
 MOCK_ACP_SERVER = r"""
@@ -216,7 +217,8 @@ class ACPAndCatalogTest(unittest.TestCase):
             acp_mod._wrap_command_for_os = lambda exe, args: [sys.executable, '-u', str(mock_script)]
             try:
                 worker.start()
-                sid = worker.ensure_session('')
+                sid, resumed = worker.ensure_session('')
+                self.assertFalse(resumed)
                 self.assertEqual(sid, 'acp-test-sess-1')
                 events = []
 
@@ -251,6 +253,71 @@ class ACPAndCatalogTest(unittest.TestCase):
             finally:
                 acp_mod._wrap_command_for_os = orig_wrap
                 worker.close()
+
+    def test_acp_requires_workspace_before_probe_and_start(self):
+        client = AntigravityACPClient(ACPPermissionBroker())
+        with tempfile.TemporaryDirectory() as td, patch(
+            'harness.adapters.acp.discover_antigravity_models'
+        ) as catalog, patch('harness.adapters.acp.subprocess.Popen') as launch:
+            req = RunRequest(agent='Antigravity', prompt='虚构任务', model='fiction')
+            for root in ('', '   ', str(Path(td) / 'missing'), __file__):
+                with self.subTest(root=root):
+                    req.workspace_root = root
+                    with self.assertRaises(HarnessError) as error:
+                        list(client.run_stream(sys.executable, req))
+                    self.assertEqual(error.exception.code, 'invalid_config')
+            catalog.assert_not_called()
+            project = Path(td) / '临时 项目'
+            project.mkdir()
+            req.model = ''
+            req.workspace_root = str(project)
+            stream = client.run_stream(sys.executable, req)
+            self.assertEqual(next(stream)['type'], 'status')
+            project.rmdir()
+            with self.assertRaisesRegex(HarnessError, '工作目录'):
+                list(stream)
+            launch.assert_not_called()
+
+    def test_acp_rebuilds_context_on_resume_failure_and_reports_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            client = AntigravityACPClient(ACPPermissionBroker())
+            worker = client._get_worker(sys.executable, td)
+            req = RunRequest(
+                agent='Antigravity', workspace_root=td, native_session_id='expired',
+                prompt='当前问题', system_prompt='角色说明',
+                global_rules=[{'content': '虚构规定'}],
+                pinned_decisions=[{'summary': '虚构决定'}],
+                resources=[{'path': 'notes.md', 'content': '资料全文'}],
+                history=[{'role': 'user', 'content': '上一轮提问'}],
+                recalled_memories=[{'answer': '跨会话记忆'}],
+            )
+            responses = [HarnessError('会话过期'), {'sessionId': 'fresh'}, {}]
+            completed = [{'type': '_acp_complete', 'answer': '虚构回复'}]
+            with patch.object(worker, 'start'), patch.object(
+                worker, '_call_sync', side_effect=responses
+            ) as rpc, patch.object(worker, 'stream_turn', return_value=completed) as turn:
+                result = list(client.run_stream(sys.executable, req))[-1]['result']
+                self.assertEqual(req.native_session_id, 'expired')
+                self.assertEqual(result.raw_meta['native_session_id'], 'fresh')
+                self.assertFalse(result.raw_meta['resumed'])
+                self.assertEqual(turn.call_args.kwargs['sid'], 'fresh')
+                brief = turn.call_args.kwargs['prompt_text']
+                static = ('角色说明', '虚构规定', '虚构决定', '资料全文', '上一轮提问')
+                for text in (*static, '跨会话记忆', '当前问题'):
+                    self.assertIn(text, brief)
+
+                for sid in ('fresh', 'restored'):
+                    req.native_session_id = sid
+                    result = list(client.run_stream(sys.executable, req))[-1]['result']
+                    self.assertTrue(result.raw_meta['resumed'])
+                    self.assertEqual(result.raw_meta['native_session_id'], sid)
+                    brief = turn.call_args.kwargs['prompt_text']
+                    self.assertIn('跨会话记忆', brief)
+                    self.assertIn('当前问题', brief)
+                    for text in static:
+                        self.assertNotIn(text, brief)
+                self.assertEqual([call.args[0] for call in rpc.call_args_list],
+                                 ['session/resume', 'session/new', 'session/resume'])
 
     def test_evaluate_permission_policy_auto_read_boundaries(self):
         with tempfile.TemporaryDirectory() as td:

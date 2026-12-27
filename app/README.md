@@ -1,5 +1,7 @@
 # app/ — WeaveDesk 图形界面层（Alpha 0.2）
 
+前端由 `web/app.js` 以原生 ES 模块启动，需通过本地服务加载。工作台由 `workspace.AppWorkspace` 组合 `services/` 下的业务模块。见[模块地图](../ARCHITECTURE.md)。
+
 零第三方依赖（纯 Python 3.9+ 标准库本地服务 + 轻量现代 Web 前端），直接对接 `memory/` 引擎的真实本地记忆库、正式决定账本与热/温/冷分级规则。
 
 ## 快速启动
@@ -68,7 +70,7 @@ python3 app/server.py
 
 - 打开项目时优先使用项目保存的模型和有效推理强度，并按真实 CLI 目录一一对应每个模型支持的推理档位（例如 Antigravity `gemini-4-neon` 含 `低 / 中 / 高 / 超高`，固定预算模型自动隐藏推理档位）。切换 Agent 或在错误提示（含 CLI 未安装、未配置 Key 及单平台配额耗尽）中选择「一键改用」时，工作台从服务端 `agent_catalog` 读取默认值、检测值和每模型可选列表。保存失败会恢复原选择。
 - 选择 Antigravity 发起流式对话时，优先通过双向 `agy acp` 协议直连，默认启用「智能审核（`auto_read`）」策略：工作区只读/检索工具及严格白名单内的只读命令自动审核放行并在状态栏透明提示，仅当涉及写入/编辑/删除本地文件、越界路径访问、绕过沙箱或可能改动环境的命令时，才在对话流原地弹出「需要审核」卡片（附触发原因）；点击「允许 / 拒绝」后通过 `POST /api/chat/permission` 回传并立即继续执行，无需切回 Antigravity 窗口。也可在「设置 → 本地 CLI Agent 接入」切换为「全部手动审核」或「全自动放行」。
-- 主项目与子项目共用同一 `memory.sqlite`（跨窗口共享记忆召回与正式决定），对话流按 `window_tag` 严格隔离：`memory/src/store.py` 优先识别织台归档写入的显式 `[<window_tag>]` 前缀（兼容内置 `01~07` 及自定义子项目），主项目工作台与首页最新对话自动排除子项目标签，同时 Harness 子进程通过 `WEAVEDESK_HARNESS_CHILD=1` 跳过外部钩子重复归档。
+- 主项目与子项目共用同一 `memory.sqlite`（跨窗口共享记忆召回与正式决定），界面对话列表按 `window_tag` 过滤（同会话编号的历史注入仍有[隔离风险](../tests/REFACTOR.md)）：`memory/src/memory_text.py` 优先识别织台归档写入的显式 `[<window_tag>]` 前缀（兼容内置 `01~07` 及自定义子项目），主项目工作台与首页最新对话自动排除子项目标签，同时 Harness 子进程通过 `WEAVEDESK_HARNESS_CHILD=1` 跳过外部钩子重复归档。
 - 聊天区顶部提供「＋ 新建对话」入口，开启新的发送上下文，历史仍可向上滚动查看（兼容本机与非 HTTPS 局域网/Tailscale 访问）。在同一 `wd-*` 会话中连续使用同一 CLI、模型、推理强度、全局规定、正式决定和勾选资料时，工作台通过 `.local-memory/cli_sessions/` 单次消费绑定复用原生 CLI 会话，避免每轮重复注入整套静态上下文；任一配置变化、对话中途取消或跨设备同步改写会话原件后，下一轮自动开启新 CLI 会话并通过本地记忆接续。
 - 输入问题后按回车或点击「发送」立即清空输入框并发起模型流式执行（点击任意历史提问或切换右侧预算/意图/单卡放大缩小时仍实时刷新右侧白盒记忆召回）。工作台依次显示发送、等待响应和流式正文。收到推理事件时显示推理状态。若发送失败且未收到任何输出、输入框仍为空，会自动恢复刚才的输入内容。
 - 「停止」断开当前 SSE 连接。只有服务端返回 `cancelled` 才显示已确认取消。连接中断或提前结束时，后台可能仍在执行，重发前请核对项目记录。失败时保留输入和已收到的部分正文。收到 `done` 后如果刷新失败，重新打开项目查看结果即可。
@@ -84,7 +86,7 @@ python3 app/server.py
 ```bash
 python3 -B -X utf8 -m unittest discover -s tests
 python3 -B tests/test_memory.py
-node --check app/web/app.js
+node --experimental-vm-modules tests/test_web_modules.mjs
 ```
 
 Windows 上一轮运行上述三条命令，应用和 Harness 通过 46 项测试，记忆回归通过。另用 Node.js 模拟 DOM 和虚构召回数据检查动态与经典列表、四格刻度、时间权重、预算分段、候补和已读入口、手动覆盖参数与复位。

@@ -16,6 +16,7 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from .cli import (
     _cached_probe,
     _cli_utf8_env,
     _one_line,
+    _require_workspace,
     _run_probe,
     _win_creationflags,
     _wrap_command_for_os,
@@ -707,16 +709,17 @@ class _ACPWorker:
                 return msg.get('result') if isinstance(msg.get('result'), dict) else {}
         raise HarnessError(f'Antigravity ACP {method} 超时', code='timeout')
 
-    def ensure_session(self, native_session_id: str) -> str:
+    def ensure_session(self, native_session_id: str) -> tuple[str, bool]:
+        """Return the effective session ID and whether its context was restored."""
         sid = (native_session_id or '').strip()
         if sid and sid in self._known_sessions:
-            return sid
+            return sid, True
         if sid:
             try:
                 res = self._call_sync('session/resume', {'sessionId': sid, 'cwd': self.cwd, 'mcpServers': []}, timeout=20.0)
-                resolved = str(res.get('sessionId') or sid)
+                resolved = str(res.get('sessionId') or '').strip() or sid
                 self._known_sessions.add(resolved)
-                return resolved
+                return resolved, resolved == sid
             except HarnessError:
                 pass
         res = self._call_sync('session/new', {'cwd': self.cwd, 'mcpServers': []}, timeout=20.0)
@@ -727,7 +730,7 @@ class _ACPWorker:
         cur_model = str(((res.get('models') or {}).get('currentModelId')) or '').strip()
         if cur_model:
             self._session_models[resolved] = cur_model
-        return resolved
+        return resolved, False
 
     def set_model_if_needed(self, sid: str, model_id: str) -> None:
         target = (model_id or '').strip()
@@ -996,9 +999,7 @@ class AntigravityACPClient:
         cancel_event: threading.Event | None = None,
         approval_policy: str = DEFAULT_APPROVAL_POLICY,
     ) -> Iterator[dict[str, Any]]:
-        cwd = str(Path(req.workspace_root).expanduser().resolve()) if (req.workspace_root or '').strip() else str(Path.cwd())
-        if not Path(cwd).is_dir():
-            raise HarnessError(f'项目工作目录不存在，无法启动 Antigravity ACP：{cwd}', code='invalid_workspace')
+        cwd = str(_require_workspace(req.workspace_root))
 
         requested_model = (req.model or '').strip()
         selection: dict[str, str] = {'actual_model': requested_model, 'applied_effort': (req.reasoning_effort or '').strip().lower()}
@@ -1006,14 +1007,16 @@ class AntigravityACPClient:
             catalog = discover_antigravity_models(exe)
             selection = resolve_antigravity_selection(requested_model, req.reasoning_effort or '', catalog)
 
-        prompt_text = build_cli_prompt(req)
         worker = self._get_worker(exe, cwd)
         started = time.monotonic()
 
         with worker.lock:
             yield {'type': 'status', 'message': '正在连接 Antigravity ACP 会话…'}
+            _require_workspace(cwd)
             worker.start()
-            sid = worker.ensure_session(req.native_session_id)
+            sid, resumed = worker.ensure_session(req.native_session_id)
+            # A failed resume opens a fresh session that needs the full brief.
+            prompt_text = build_cli_prompt(replace(req, native_session_id=sid if resumed else ''))
             actual_model = selection.get('actual_model') or requested_model
             if actual_model:
                 worker.set_model_if_needed(sid, actual_model)
@@ -1026,6 +1029,7 @@ class AntigravityACPClient:
                 connect_msg = '已连接 Antigravity ACP，等待回复（所有工具调用将在此弹出授权）…'
             yield {'type': 'status', 'message': connect_msg}
 
+            _require_workspace(cwd)
             final_data: dict[str, Any] | None = None
             for ev in worker.stream_turn(
                 sid=sid,
@@ -1065,6 +1069,7 @@ class AntigravityACPClient:
         raw_meta: dict[str, Any] = {
             'transport': 'acp',
             'native_session_id': sid,
+            'resumed': resumed,
             'usage_source': 'antigravity-acp' if exact else 'estimated',
             'stop_reason': final_data.get('stop_reason') or 'end_turn',
         }

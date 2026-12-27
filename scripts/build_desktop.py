@@ -7,6 +7,7 @@ Usage (from repository root):
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import shutil
@@ -112,11 +113,31 @@ def generate_macos_icns(target: Path) -> Path:
     return target
 
 
-def build(onefile: bool = False, distpath: Path | None = None) -> Path:
-    ico = generate_app_icon(ICO_PATH)
-    icns = generate_macos_icns(ICNS_PATH)
-    icon = icns if sys.platform == 'darwin' else ico
-    sep = ';' if os.name == 'nt' else ':'
+def _check_macos_dependencies() -> None:
+    required = {
+        'PyInstaller': 'pyinstaller',
+        'webview': 'pywebview',
+        'objc': 'pyobjc-core',
+        'AppKit': 'pyobjc-framework-Cocoa',
+        'Foundation': 'pyobjc-framework-Cocoa',
+        'WebKit': 'pyobjc-framework-WebKit',
+    }
+    missing = sorted({pkg for mod, pkg in required.items() if importlib.util.find_spec(mod) is None})
+    if missing:
+        raise SystemExit(f'缺少 macOS 打包依赖，请在当前环境运行 "{sys.executable}" -m pip install {" ".join(missing)}')
+
+
+def build(onefile: bool = False, distpath: Path | None = None, *, target_arch: str = '') -> Path:
+    if sys.platform == 'darwin':
+        if onefile:
+            raise SystemExit('macOS 使用 .app 目录包，请移除 --onefile')
+        _check_macos_dependencies()
+        icon = generate_macos_icns(ICNS_PATH)
+    else:
+        if target_arch:
+            raise SystemExit('--target-arch 仅支持在 macOS 上打包')
+        icon = generate_app_icon(ICO_PATH)
+    sep = ';' if sys.platform == 'win32' else ':'
     dist_dir = (distpath or (ROOT / 'dist')).resolve()
     cmd = [
         sys.executable,
@@ -175,8 +196,6 @@ def build(onefile: bool = False, distpath: Path | None = None) -> Path:
         'store',
         '--collect-submodules',
         'harness',
-        '--collect-submodules',
-        'webview',
         '--collect-data',
         'webview',
         '--exclude-module',
@@ -185,13 +204,17 @@ def build(onefile: bool = False, distpath: Path | None = None) -> Path:
         'tkinter',
     ]
     if sys.platform == 'darwin':
-        cmd.extend(['--osx-bundle-identifier', 'com.weavedesk.desktop'])
-        # macOS .app bundles must use --onedir for fast startup & valid bundle layout.
-        cmd.append('--onedir')
-    elif onefile:
-        cmd.append('--onefile')
+        cmd.extend([
+            '--osx-bundle-identifier', 'com.weavedesk.desktop',
+            '--hidden-import', 'webview.platforms.cocoa',
+            '--hidden-import', 'WebKit',
+            '--hidden-import', 'PyObjCTools.AppHelper',
+        ])
+        if target_arch:
+            cmd.extend(['--target-arch', target_arch])
     else:
-        cmd.append('--onedir')
+        cmd.extend(['--collect-submodules', 'webview'])
+    cmd.append('--onefile' if onefile else '--onedir')
     cmd.append(str(ROOT / 'app' / 'desktop.py'))
 
     print('Running:', ' '.join(cmd), flush=True)
@@ -200,6 +223,9 @@ def build(onefile: bool = False, distpath: Path | None = None) -> Path:
         out = dist_dir / ('WeaveDesk.exe' if onefile else 'WeaveDesk/WeaveDesk.exe')
     elif sys.platform == 'darwin':
         out = dist_dir / 'WeaveDesk.app'
+        for file in ('Contents/MacOS/WeaveDesk', 'Contents/Info.plist', 'Contents/Resources/app/web/index.html'):
+            if not (out / file).is_file():
+                raise RuntimeError(f'macOS 应用包缺少文件：{out / file}')
     else:
         out = dist_dir / ('WeaveDesk' if onefile else 'WeaveDesk/WeaveDesk')
     return out
@@ -269,13 +295,18 @@ def main():
     parser = argparse.ArgumentParser(description='Build WeaveDesk desktop application')
     parser.add_argument('--onefile', action='store_true', help='Bundle into a single executable (slower startup)')
     parser.add_argument('--distpath', default='', help='Output directory (default: dist)')
+    parser.add_argument('--target-arch', choices=('arm64', 'x86_64', 'universal2'),
+                        help='macOS architecture (default: current Python architecture)')
     parser.add_argument(
         '--install-local',
         action='store_true',
         help='(Windows) Also install cleanly to %%LOCALAPPDATA%%\\WeaveDesk\\App and register Start Menu shortcut',
     )
     args = parser.parse_args()
-    out = build(onefile=args.onefile, distpath=Path(args.distpath) if args.distpath else None)
+    if args.install_local and sys.platform != 'win32':
+        parser.error('--install-local 仅支持 Windows')
+    out = build(onefile=args.onefile, distpath=Path(args.distpath) if args.distpath else None,
+                target_arch=args.target_arch or '')
     print(f'Build complete: {out}', flush=True)
     if args.install_local and sys.platform == 'win32':
         installed = install_local_windows(out, ROOT)

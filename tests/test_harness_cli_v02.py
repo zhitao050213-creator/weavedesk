@@ -124,7 +124,7 @@ class HarnessCliV02Test(unittest.TestCase):
             reasoning_effort='medium',
             workspace_root=str(self.root),
         )
-        with patch('harness.adapters.cli.discover_antigravity_models', return_value=AG_MODELS):
+        with patch('harness.adapters.cli_providers.antigravity.discover_antigravity_models', return_value=AG_MODELS):
             plan = adapter._build_default_invocation(r'C:\fake\agy.exe', req, 'PROMPT', output_file)
 
         self.assertEqual(plan.model, 'claude-sonnet-5-5-medium')
@@ -200,7 +200,7 @@ class HarnessCliV02Test(unittest.TestCase):
             reasoning_effort='medium',
             workspace_root=str(self.root),
         )
-        with patch('harness.adapters.cli.discover_codex_models', return_value=CODEX_MODELS):
+        with patch('harness.adapters.cli_providers.codex.discover_codex_models', return_value=CODEX_MODELS):
             plan = adapter._build_default_invocation(r'C:\fake\codex.cmd', req, 'PROMPT', self.root / 'out.txt')
         self.assertEqual(plan.model, 'gpt-6.2-sol')
         self.assertEqual(plan.effort, 'medium')
@@ -413,7 +413,7 @@ class HarnessCliV02Test(unittest.TestCase):
 
     def test_default_stream_capabilities(self):
         for adapter, expected in [(cli.CodexCLIAdapter(), 'codex'), (cli.AntigravityCLIAdapter(), 'agy')]:
-            with self.subTest(provider=expected), patch.object(cli, '_supports_option', return_value=False) as probe:
+            with self.subTest(provider=expected), patch(f'{type(adapter).__module__}._supports_option', return_value=False) as probe:
                 plan = adapter._build_default_invocation('mock', self._request(), 'prompt', self.root / 'out')
                 original = plan.argv.copy()
                 self.assertEqual(adapter._stream_mode(plan), 'final')
@@ -585,7 +585,7 @@ class HarnessCliV02Test(unittest.TestCase):
 
         # Codex resume argv + thread.started / cached_input_tokens parsing
         codex_adapter = cli.CodexCLIAdapter(timeout=5)
-        with patch('harness.adapters.cli.discover_codex_models', return_value=CODEX_MODELS):
+        with patch('harness.adapters.cli_providers.codex.discover_codex_models', return_value=CODEX_MODELS):
             codex_plan = codex_adapter._build_default_invocation(
                 r'C:\fake\codex.cmd', resumed_req, slim_prompt, self.root / 'out.txt'
             )
@@ -624,10 +624,10 @@ class HarnessCliV02Test(unittest.TestCase):
             workspace_root=str(self.root),
             native_session_id='conv-prev-02',
         )
-        with patch('harness.adapters.cli.discover_antigravity_models', return_value=AG_MODELS):
+        with patch('harness.adapters.cli_providers.antigravity.discover_antigravity_models', return_value=AG_MODELS):
             agy_plan = agy_adapter._build_default_invocation(r'C:\fake\agy.exe', agy_req, '继续', self.root / 'out.txt')
         self.assertEqual(agy_plan.argv[agy_plan.argv.index('--conversation') + 1], 'conv-prev-02')
-        with patch.object(cli, '_supports_option', return_value=True):
+        with patch('harness.adapters.cli_providers.antigravity._supports_option', return_value=True):
             self.assertEqual(agy_adapter._stream_mode(agy_plan), 'agy')
         self.assertEqual(agy_plan.argv[agy_plan.argv.index('--output-format') + 1], 'stream-json')
 

@@ -9,8 +9,8 @@ python3 -B -X utf8 -m unittest discover -s tests
 # 2. 记忆引擎全量回归（覆盖基线、V0.5 决定/钩子/检索、V0.6 动态调度与多端同步）
 python3 -B tests/test_memory.py
 
-# 3. 前端脚本语法检查
-node --check app/web/app.js
+# 3. 前端模块链接、循环引用与过期响应检查（Node 24）
+node --experimental-vm-modules tests/test_web_modules.mjs
 ```
 
 ## 流式完成与中断

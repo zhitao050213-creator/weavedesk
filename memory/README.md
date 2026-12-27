@@ -64,7 +64,13 @@ memory/
 │   ├── config.py      # 检索阈值、字符预算、重试间隔及 Tk 主题
 │   ├── paths.py       # 跨平台路径与文件锁（支持 macOS / Linux / Windows）
 │   ├── links.py       # 提问 ↔ 回复 ↔ 后续反馈双向关联链
-│   ├── store.py       # SQLite 增量索引、脱敏、去噪、语音纠偏、时期热温冷召回
+│   ├── store.py       # 兼容导出与 search / timeline / get 命令行入口
+│   ├── memory_text.py  # 脱敏、归一化与窗口标签
+│   ├── memory_index.py # SQLite 连接、FTS 与增量同步
+│   ├── memory_time.py  # 任务意图与时间衰减
+│   ├── memory_ranking.py # 打分与分层
+│   ├── memory_retrieval.py # 整轮召回与解释
+│   ├── memory_chunks.py # 消息分块、定位与高亮
 │   ├── associations.py # 实体与证据轮次的直接关联
 │   ├── semantic.py    # 可选本地 BGE 和 RRF 融合
 │   ├── decisions.py   # 主模型决定账本、原文核验、状态机与冲突拦截

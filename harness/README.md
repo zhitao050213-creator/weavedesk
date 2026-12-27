@@ -10,6 +10,7 @@
 - `adapters/ollama.py`：本地 Ollama `/api/chat`（含 `stream: true` NDJSON 实时流式与中断取消）与 `/api/tags` 适配器（零 API 费用、支持精确 Token 统计）。
 - `adapters/openai_compat.py`：OpenAI 兼容 `/chat/completions`（含 `stream: true` + `stream_options.include_usage` 实时 SSE 流式与中断取消）与 `/models` 适配器（一套覆盖 DeepSeek、OpenAI、Gemini 兼容端点、OpenRouter 与自定义端点）。
 - `adapters/acp.py`：`agy acp` 双向 stdio JSON-RPC 桥接与本地权限审核策略（`evaluate_permission_policy`），默认采用 `cli.antigravity.approval_policy = "auto_read"`（工作区只读工具与白名单只读命令自动放行并发送 `permission_auto` 状态事件；写入/编辑/删除本地文件、工作区外路径、绕过沙箱及非只读命令必须挂起弹窗由用户确认，支持配置为 `manual` 或 `auto_all`）。
+- `adapters/cli_runtime.py` 负责进程和探测，`cli_catalog.py` 负责模型目录，`cli_base.py` 统一执行流程，`cli_providers/` 负责各引擎协议。见[模块地图](../ARCHITECTURE.md)。
 - `adapters/cli.py`：本地 CLI Harness 适配器，覆盖 **Antigravity / DeepSeek Harness (DSH) / Codex / Claude Code / Gemini CLI / OpenCode / Aider / 通用自定义 CLI (`Custom-CLI`)**，禁用 `shell=True`、支持超时强杀、支持自定义命令路径与 `{prompt}/{model}/{workspace}` 参数模板，为子进程注入 `WEAVEDESK_HARNESS_CHILD=1` 避免项目记忆钩子重复注入或重复归档，并在执行前后自动快照对比工作区，将真实改动的项目文件回传至 `RunResult.changed_files` 并同步写入 `memory.sqlite` 的 `turn_files`（供右侧「已交付文件」展示）。**`config.py` 同时内置 9 套主流 OpenAI 兼容 API 预设（DeepSeek / OpenAI / Gemini / OpenRouter / Kimi Moonshot / 智谱 GLM / 通义千问百炼 / 硅基流动 SiliconFlow / 自定义端点）。**
 - `registry.py`：`HarnessManager` 统一路由（含 `run()` 与 `run_stream()`）、状态探测、连通性检测与真实执行自检 `self_check()`。
 
@@ -26,7 +27,7 @@
 ### 配置与界面模型目录
 
 - `harness/config.py`：`cli.dsh.profile` 默认改为 `headless`；旧的本地配置值 `desktop` 或空值在读取与更新时统一归一到 `headless`（其余自定义 profile 名保留）。Codex 沿用 PATH + `%APPDATA%\npm` 探测；本机已通过官方 npm 包安装 `@openai/codex@0.180.0`，并在被忽略的 `.local-memory/harness_config.json` 中写入探测到的 `codex.cmd` 路径。
-- `app/workspace.py`：`DEFAULT_AGENT_MODELS` 与各 CLI 的已验证目录对齐，并给每个 Agent 增加 `efforts`（依据 CLI 实际接受的值）：Antigravity `low/medium/high`；Codex `low/medium/high`；DSH `off/low/high/max`。`app/web/app.js` 的推理下拉按 `agent_catalog.efforts` 渲染，不再对 DSH 提供不存在的「中」档。
+- `app/services/agent_defaults.py`：`DEFAULT_AGENT_MODELS` 与各 CLI 的已验证目录对齐，并给每个 Agent 增加 `efforts`（依据 CLI 实际接受的值）：Antigravity `low/medium/high`；Codex `low/medium/high`；DSH `off/low/high/max`。`app/web/agents.js` 的推理下拉按 `agent_catalog.efforts` 渲染，不再对 DSH 提供不存在的「中」档。
 - 旧的 Antigravity 显示值（如 `Gemini 3 Pro (High)`）不再被当前 `agy` 接受，适配器会明确报 `unsupported_model` 而不是凑一个默认模型；本机 `.local-memory/app_state.json` 里受影响的 Antigravity 选择已迁到工作正常的 `claude-sonnet-5-5`。
 - DSH 示例模型 `deepseek-flash` 是 stock headless 的默认模型；旧界面上的 `deepseek-chat` / `deepseek-reasoner` 在真实 `dsh --profile headless` 下验证可用，故保留为兼容项，但默认目录优先显示当前官方目录的 `deepseek-flash` / `deepseek-v4-pro`。
 
@@ -107,7 +108,7 @@ Windows、Python 3.14.6，仓库根目录离线验收使用 `python3 -B tests/te
 
 ### 续聊实测与回归记录（2026-12-26，Windows / Python 3.14.6）
 
-1. **离线全量回归**：运行 `node --check app/web/app.js`、`python -B tests/test_memory.py` 及 `python -B -X utf8 -m unittest discover -s tests`（45 项全部通过），覆盖三端续聊参数、精简提示词、推理强度/外部原件变更自动失效、同步与 SSE 流式续聊绑定及 Windows `PermissionError(32)` 临时目录退避清理。
+1. **离线全量回归**：运行 `node --experimental-vm-modules tests/test_web_modules.mjs`、`python -B tests/test_memory.py` 及 `python -B -X utf8 -m unittest discover -s tests`（45 项全部通过），覆盖三端续聊参数、精简提示词、推理强度/外部原件变更自动失效、同步与 SSE 流式续聊绑定及 Windows `PermissionError(32)` 临时目录退避清理。
 2. **隔离临时项目真机两轮续聊对比**（挂载约 1,200 字虚构参考说明书，第 1 轮记随机口令、第 2 轮同会话续聊回读口令）：
    - **DSH (`deepseek-flash` / `low`)**：第 2 轮 `resumed=True` 且准确返回口令；未缓存新输入 `input_tokens` 从第 1 轮的 **2,180** 降至 **139**（降低 **93.6%**），`cache_read_tokens` 从 **6,272** 升至 **8,448**。
    - **Antigravity (`claude-sonnet-5-5-low`)**：第 2 轮 `resumed=True` 且准确返回口令；`cache_read_tokens` 从第 1 轮的 **0**（首轮加载 `input_tokens=19,941`）升至第 2 轮的 **17,984**，系统说明书与首轮资料上下文绝大部分直接命中缓存读取。
