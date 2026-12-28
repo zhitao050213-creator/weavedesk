@@ -51,6 +51,15 @@ Alpha 0.2 支持在工作台切换 Codex、DSH 和 Antigravity，按各端能力
 
 从仓库根目录运行 `python app/desktop.py` 直接以系统原生窗口启动独立桌面软件，或运行 `python scripts/build_desktop.py` 打包为可双击运行的 `dist/WeaveDesk/WeaveDesk.exe`（macOS 为 `.app`）；跨平台生成零第三方依赖的 macOS 双击即用包可运行 `python -B scripts/build_mac_package.py`（产出 `dist/WeaveDesk-Alpha-0.2-macOS-Local.zip`，内含可直接双击启动的 `WeaveDesk.app` 应用包、自动单实例唤醒与首次隔离解除脚本）；也保留零依赖网页入口 `python3 app/server.py`（打开 [本地工作台](http://127.0.0.1:8787)）。用 `python3 -B -X utf8 -m unittest discover -s tests` 验证工作台 API、桌面启动器与 Harness，用 `python3 -B tests/test_memory.py` 验证记忆引擎。
 
+## 安装社区仓推送保护
+
+开发者在每份完整克隆中安装一次。需要 Git 2.36+、Python 3.10+，Windows 使用 Git for Windows。确认 `origin` 的唯一推送地址指向 `zhitao050213-creator/weavedesk`。使用便携包时，将整个 `push-guard` 文件夹放到克隆的 `scripts/` 下。
+
+- macOS 双击 [install-mac.command](scripts/push-guard/install-mac.command)。若解压后执行位丢失，可在仓库根目录运行 `sh scripts/push-guard/install-mac.command`。
+- Windows 完整解压后双击 [install-windows.cmd](scripts/push-guard/install-windows.cmd)，入口优先使用 `py -3`，也支持 `python`。
+
+看到“安装验证通过”后即可关闭窗口。自检仅调用本地 Git。相同版本可重复运行，安装器可升级已识别的原始本机钩子，其他冲突需人工核对。钩子绑定安装时的 Python，变更解释器后需复核。安装只保护当前克隆及共用钩子目录的工作树。推送前按[审核规则](AGENTS.md#本地-git-推送检查)确认完整历史与目标。
+
 ## 分支约定
 
 - `main`：稳定主线，始终保持完整可运行的 WeaveDesk 结构。
