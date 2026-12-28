@@ -144,7 +144,11 @@ _DANGEROUS_SHELL_RE = re.compile(
     r'pip|pip3|npm|pnpm|yarn|npx|pnpx|winget|choco|scoop|apt|apt-get|brew'
     r')\b)'
 )
-_ABS_PATH_TOKEN_RE = re.compile(r'^(?:[A-Za-z]:[\\/]|\\\\|/(?:etc|usr|var|home|root|opt|tmp|Users|Windows)\b)')
+_ABS_PATH_TOKEN_RE = re.compile(
+    r'^(?:[A-Za-z]:[\\/]|\\\\|~(?:$|[\\/])|'
+    r'/(?:etc|usr|var|home|root|opt|tmp|Users|Windows|'
+    r'private|System|Library|Applications|Volumes|bin|sbin|dev|proc|sys|mnt|media|srv|run)\b)'
+)
 _PATH_ARG_KEYS = (
     'Path', 'path', 'TargetFile', 'file_path', 'filePath', 'AbsolutePath',
     'DirectoryPath', 'SearchPath', 'target_file', 'dir', 'directory', 'cwd', 'Cwd',
@@ -157,12 +161,12 @@ def _path_is_within_workspace(raw_path: str, cwd: str) -> bool:
     if not p or not cwd:
         return True
     if p.lower().startswith('file:///'):
-        p = p[8:]
+        p = p[8:] if (len(p) >= 10 and p[9] == ':') else p[7:]
     elif p.lower().startswith('file://'):
         p = p[7:]
     try:
-        root = Path(cwd).resolve()
-        candidate = Path(p)
+        root = Path(cwd).expanduser().resolve()
+        candidate = Path(p).expanduser()
         resolved = candidate.resolve() if candidate.is_absolute() else (root / candidate).resolve()
         return resolved == root or root in resolved.parents
     except Exception:

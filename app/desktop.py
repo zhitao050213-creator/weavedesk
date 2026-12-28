@@ -159,7 +159,7 @@ def resolve_runtime_paths(
         return discovered, data_dir
 
     # Standalone installed binary outside any repo: persist under OS user data directory.
-    user_base = default_user_data_dir()
+    user_base = default_user_data_dir().expanduser().resolve()
     user_base.mkdir(parents=True, exist_ok=True)
     launcher_cfg = user_base / 'launcher.json'
     saved_root = ''

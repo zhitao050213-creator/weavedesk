@@ -116,6 +116,7 @@ class MacPackageTests(unittest.TestCase):
                 readme_text = readme_bytes.decode('utf-8')
                 self.assertIn('WeaveDesk.app', readme_text)
                 self.assertIn('xattr -dr com.apple.quarantine', readme_text)
+                self.assertIn('仍要打开', readme_text)
 
                 extract_dir = tmp_path / 'unpacked'
                 zf.extractall(extract_dir)

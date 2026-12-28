@@ -197,7 +197,7 @@ class DesktopLauncherTest(unittest.TestCase):
         ), patch.object(build_desktop.subprocess, 'run') as run, patch.object(
             importlib.util, 'find_spec', return_value=None
         ) as find:
-            dist = Path(tmp) / '织台 测试'
+            dist = (Path(tmp) / '织台 测试').resolve()
             bundle = dist / 'WeaveDesk.app'
             with self.assertRaisesRegex(SystemExit, 'onefile'):
                 build_desktop.build(onefile=True, distpath=dist)

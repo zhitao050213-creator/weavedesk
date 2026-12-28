@@ -135,6 +135,9 @@ cd "$SCRIPT_DIR"
 
 if [ -d "$SCRIPT_DIR/{APP_BUNDLE_NAME}" ]; then
   xattr -dr com.apple.quarantine "$SCRIPT_DIR/{APP_BUNDLE_NAME}" >/dev/null 2>&1 || true
+  if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$SCRIPT_DIR/{APP_BUNDLE_NAME}" >/dev/null 2>&1 || true
+  fi
 fi
 
 PAYLOAD_DIR="$SCRIPT_DIR/{APP_PAYLOAD_REL}"
@@ -173,10 +176,14 @@ MAC_README_CONTENT = """WeaveDesk（织台）Alpha 0.2 · macOS 双击即用版
 1. 双击解压本压缩包，打开解压出来的文件夹。
 2. 直接双击「WeaveDesk」（WeaveDesk.app）图标，工作台会自动在默认浏览器中打开（不会弹出黑框终端；重复双击会自动唤醒已有页面，不会重复后台多开）。
 
-【首次打开若遇到 macOS 提示“无法打开 / 无法验证开发者”】：
-- 方法 A（最简单，只需一次）：右键点击旁边的「启动织台-Mac.command」-> 点「打开」-> 在弹窗点「打开」。它会自动帮你解除安全拦截并立刻打开 WeaveDesk，以后每次直接双击「WeaveDesk」图标即可！
-- 方法 B：右键点击「WeaveDesk」图标 -> 选择「打开」；或在终端运行：
-  xattr -dr com.apple.quarantine .
+【首次打开若遇到 macOS 提示“无法打开 / Apple 无法验证”】：
+- 方法 A（macOS 15 及更新版本图形界面放行，只需一次）：
+  先点击弹窗里的「完成」-> 打开「系统设置」->「隐私与安全性」-> 滑到页面底部 -> 找到被拦截的 WeaveDesk（或「启动织台-Mac.command」），点击「仍要打开」并验证本机密码，后续直接双击「WeaveDesk」图标即可。
+- 方法 B（终端一行彻底解除隔离并添加本机临时签名）：
+  在当前解压目录打开终端运行：
+  xattr -dr com.apple.quarantine . && codesign --force --deep --sign - WeaveDesk.app
+- 方法 C（macOS 12–14 快捷方式）：
+  右键点击旁边的「启动织台-Mac.command」-> 点「打开」，脚本会自动解除安全隔离、补签并启动 WeaveDesk.app。
 
 二、环境说明与数据位置
 ----------------------

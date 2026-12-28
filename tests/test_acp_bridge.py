@@ -370,6 +370,8 @@ class ACPAndCatalogTest(unittest.TestCase):
                 {'name': 'run_command', 'kind': 'execute', 'args': {'CommandLine': 'python -c "open(\'x\',\'w\').write(\'1\')"'}},
                 {'name': 'run_command', 'kind': 'execute', 'args': {'CommandLine': 'git status', 'BypassSandbox': True}},
                 {'name': 'run_command', 'kind': 'execute', 'args': {'CommandLine': f'cat "{outside}"'}},
+                {'name': 'run_command', 'kind': 'execute', 'args': {'CommandLine': 'cat "/private/var/tmp/outside_secret.txt"'}},
+                {'name': 'run_command', 'kind': 'execute', 'args': {'CommandLine': 'cat ~/.ssh/id_rsa'}},
                 {'name': 'unknown_custom_tool', 'kind': 'other', 'args': {}},
             ):
                 ok, _ = evaluate_permission_policy(tc, cwd=ws)
