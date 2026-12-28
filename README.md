@@ -4,7 +4,7 @@
 
 把分散在不同客户端里的 AI 助手（Antigravity、Codex、DeepSeek Harness、Claude Code、Ollama、云端 API 等）收进同一个项目空间：**随时换 AI 不丢进度、上下文透明可控、所有对话与记忆默认留在你本地。**
 
-> 当前版本：**Alpha 0.2（社区版）** · 本地优先、零云端账号绑定、使用你自己的模型额度或本地 Ollama。
+> 当前版本：**Alpha 0.2（社区版）** · [MIT 许可证](LICENSE) · 本地优先、零云端账号绑定、使用你自己的模型额度或本地 Ollama。
 
 ---
 
@@ -123,3 +123,11 @@ python3 -B scripts/build_mac_package.py
 - `main`：稳定主线，始终保持完整可运行的社区版结构。
 - `feat/memory`：记忆模块开发分支。
 - `feat/ui-*` / `feat/harness-*`：界面与多 Harness 调度独立开发分支，测试通过后合回 `main`。
+
+## 许可证
+
+织台社区版采用 [MIT 许可证](LICENSE)。个人和企业均可使用、修改、分发和销售社区版代码，也可以将其用于闭源商业产品。请在软件的所有副本或包含其实质性部分的副本中保留版权声明和 MIT 许可声明。
+
+WeaveDesk Pro 的专有代码保持闭源，不在本仓库的 MIT 授权范围内。第三方组件遵循各自的许可条款。
+
+联系作者 [zengzhitao](mailto:hikariyyy213@gmail.com)
