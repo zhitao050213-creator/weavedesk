@@ -241,10 +241,66 @@ export function openNewProjectModal(preset = {}) {
   if (preset.template) form.elements.template.value = preset.template;
   if (preset.blocker) form.elements.blocker.value = preset.blocker;
   if (preset.todo) form.elements.next_todo.value = preset.todo;
+  const pickMsg = $('new-proj-root-msg');
+  if (pickMsg) {
+    pickMsg.textContent = '';
+    pickMsg.className = 'harness-test-msg';
+  }
   openModal('modal-new-project', form.elements.name);
 }
 
 export function wireProjectsEvents() {
+  // Native OS folder picker for mounting local project directory (works in desktop shell & browser)
+  const pickDirBtn = $('btn-pick-project-dir');
+  if (pickDirBtn) {
+    pickDirBtn.addEventListener('click', async () => {
+      const form = $('form-new-project');
+      const rootInput = $('new-proj-root-input') || form?.elements?.root;
+      const msgEl = $('new-proj-root-msg');
+      pickDirBtn.disabled = true;
+      if (msgEl) {
+        msgEl.textContent = '正在打开系统文件夹选择器…';
+        msgEl.className = 'harness-test-msg';
+      }
+      try {
+        let picked = '';
+        let cancelled = false;
+        if (window.pywebview?.api?.pick_directory) {
+          picked = String((await window.pywebview.api.pick_directory()) || '').trim();
+          cancelled = !picked;
+        } else {
+          const res = await apiSend('POST', '/api/fs/pick-directory', {
+            initial_dir: (rootInput?.value || '').trim(),
+          });
+          picked = String(res?.path || '').trim();
+          cancelled = Boolean(res?.cancelled) || !picked;
+        }
+        if (picked && rootInput) {
+          rootInput.value = picked;
+          const nameInput = form?.elements?.name;
+          if (nameInput && !nameInput.value.trim()) {
+            const parts = picked.replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+            if (parts.length) nameInput.value = parts[parts.length - 1];
+          }
+          if (msgEl) {
+            msgEl.textContent = `已选择目录：${picked}`;
+            msgEl.className = 'harness-test-msg is-ok';
+          }
+        } else if (cancelled && msgEl) {
+          msgEl.textContent = '';
+          msgEl.className = 'harness-test-msg';
+        }
+      } catch (err) {
+        if (msgEl) {
+          msgEl.textContent = `无法打开文件夹选择器（可直接粘贴路径）：${err.message}`;
+          msgEl.className = 'harness-test-msg is-err';
+        }
+      } finally {
+        pickDirBtn.disabled = false;
+      }
+    });
+  }
+
   // Create new main project or sub-project
   $('form-new-project').addEventListener('submit', async (ev) => {
     ev.preventDefault();

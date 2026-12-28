@@ -778,8 +778,12 @@
           </label>
         </div>
         <label class="field" id="new-proj-root-field">
-          <span>本地目录路径（子项目默认共享主项目目录与记忆库）</span>
-          <input name="root" type="text" placeholder="例如：D:/projects/my-thesis" />
+          <span>本地目录路径（留空自动建独立目录；子项目默认共享主项目目录与记忆库）</span>
+          <div class="harness-key-row">
+            <input id="new-proj-root-input" name="root" type="text" placeholder="点击右侧「选择文件夹」，或粘贴路径如 /Users/…/project" />
+            <button type="button" id="btn-pick-project-dir" class="chip-btn">选择文件夹</button>
+          </div>
+          <div id="new-proj-root-msg" class="harness-test-msg"></div>
         </label>
         <label class="field">
           <span>当前卡在哪（选填）</span>
@@ -1014,6 +1018,6 @@
   <!-- Split-screen Sidebar Drawer Scrim -->
   <div id="split-scrim" class="split-scrim hidden" aria-hidden="true"></div>
 
-  <script type="module" src="/app.js?v=40"></script>
+  <script type="module" src="/app.js?v=41"></script>
 </body>
 </html>

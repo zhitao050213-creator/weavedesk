@@ -1032,6 +1032,36 @@ class AppV01Test(unittest.TestCase):
         self.assertEqual(upd['harness']['cli']['custom']['command'], 'qwen')
         self.assertEqual(upd['harness']['cli']['custom']['args'], ['-p', '{prompt}'])
 
+    def test_pick_local_directory_endpoint(self):
+        from unittest import mock
+
+        picked_dir = (self.root / 'picked-folder').resolve()
+        picked_dir.mkdir(exist_ok=True)
+
+        fake_ok = mock.Mock(returncode=0, stdout=f'{picked_dir}\n', stderr='')
+        with mock.patch('app.services.resources.subprocess.run', return_value=fake_ok):
+            code, res = _http_json(
+                f'{self.base}/api/fs/pick-directory',
+                method='POST',
+                payload={'initial_dir': str(self.root)},
+            )
+            self.assertEqual(code, 200)
+            self.assertFalse(res['cancelled'])
+            self.assertEqual(Path(res['path']).resolve(), picked_dir)
+
+        fake_cancel = mock.Mock(returncode=1, stdout='', stderr='execution error: User canceled. (-128)')
+        with mock.patch('app.services.resources.subprocess.run', return_value=fake_cancel), mock.patch(
+            'app.services.resources.sys.platform', 'darwin'
+        ):
+            code, res = _http_json(
+                f'{self.base}/api/fs/pick-directory',
+                method='POST',
+                payload={},
+            )
+            self.assertEqual(code, 200)
+            self.assertTrue(res['cancelled'])
+            self.assertEqual(res['path'], '')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

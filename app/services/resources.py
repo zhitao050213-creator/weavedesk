@@ -3,8 +3,32 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 import store
+
+PICK_DIR_TIMEOUT_SECONDS = 120
+MAC_PICK_FOLDER_SCRIPT = (
+    'on run argv\n'
+    '  set startPath to item 1 of argv\n'
+    '  if startPath is not "" then\n'
+    '    set chosen to choose folder with prompt "选择项目本地文件夹" default location (POSIX file startPath)\n'
+    '  else\n'
+    '    set chosen to choose folder with prompt "选择项目本地文件夹"\n'
+    '  end if\n'
+    '  return POSIX path of chosen\n'
+    'end run'
+)
+WIN_PICK_FOLDER_SCRIPT = (
+    'Add-Type -AssemblyName System.Windows.Forms; '
+    '$dlg = New-Object System.Windows.Forms.FolderBrowserDialog; '
+    '$dlg.Description = "选择项目本地文件夹"; '
+    '$init = $env:WEAVEDESK_PICK_INIT_DIR; '
+    'if ($init -and (Test-Path -LiteralPath $init -PathType Container)) { $dlg.SelectedPath = $init }; '
+    'if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }'
+)
 
 
 class ResourcesMixin:
@@ -174,3 +198,100 @@ class ResourcesMixin:
             'size': len(encoded),
             'resources': resources,
         }
+
+    def pick_local_directory(self, initial_dir: str = '') -> dict:
+        """Open the OS native folder picker dialog (works in both browser and desktop modes)."""
+        start_dir = ''
+        raw_init = (initial_dir or '').strip()
+        if raw_init:
+            try:
+                cand = Path(raw_init).expanduser().resolve()
+                if cand.is_dir():
+                    start_dir = str(cand)
+            except OSError:
+                start_dir = ''
+        if not start_dir:
+            for fallback in (self.repo_root, Path.home()):
+                try:
+                    if fallback.is_dir():
+                        start_dir = str(fallback.resolve())
+                        break
+                except OSError:
+                    continue
+
+        if sys.platform == 'darwin':
+            try:
+                proc = subprocess.run(
+                    ['/usr/bin/osascript', '-e', MAC_PICK_FOLDER_SCRIPT, '--', start_dir],
+                    capture_output=True,
+                    text=True,
+                    timeout=PICK_DIR_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError('等待选择文件夹超时，请重试或手动粘贴路径') from exc
+            except OSError as exc:
+                raise ValueError(f'无法打开系统文件夹选择器：{exc}') from exc
+            if proc.returncode != 0:
+                stderr = (proc.stderr or '').strip()
+                if '-128' in stderr or 'User canceled' in stderr or '用户已取消' in stderr:
+                    return {'path': '', 'cancelled': True}
+                raise ValueError(stderr or '打开系统文件夹选择器失败，请改用手动粘贴路径')
+            chosen = (proc.stdout or '').strip()
+        elif sys.platform == 'win32':
+            env = dict(os.environ)
+            if start_dir:
+                env['WEAVEDESK_PICK_INIT_DIR'] = start_dir
+            else:
+                env.pop('WEAVEDESK_PICK_INIT_DIR', None)
+            try:
+                proc = subprocess.run(
+                    ['powershell', '-NoProfile', '-STA', '-Command', WIN_PICK_FOLDER_SCRIPT],
+                    capture_output=True,
+                    text=True,
+                    timeout=PICK_DIR_TIMEOUT_SECONDS,
+                    env=env,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError('等待选择文件夹超时，请重试或手动粘贴路径') from exc
+            except OSError as exc:
+                raise ValueError(f'无法打开系统文件夹选择器：{exc}') from exc
+            if proc.returncode != 0:
+                raise ValueError((proc.stderr or '').strip() or '打开系统文件夹选择器失败')
+            chosen = (proc.stdout or '').strip()
+            if not chosen:
+                return {'path': '', 'cancelled': True}
+        else:
+            zenity = shutil.which('zenity')
+            kdialog = shutil.which('kdialog')
+            if zenity:
+                cmd = [zenity, '--file-selection', '--directory', '--title=选择项目本地文件夹']
+                if start_dir:
+                    cmd.append(f'--filename={start_dir.rstrip("/")}/')
+            elif kdialog:
+                cmd = [kdialog, '--getexistingdirectory', start_dir or str(Path.home())]
+            else:
+                raise ValueError('当前系统未安装图形目录选择器，请直接粘贴目录路径')
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=PICK_DIR_TIMEOUT_SECONDS,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise ValueError('等待选择文件夹超时，请重试或手动粘贴路径') from exc
+            except OSError as exc:
+                raise ValueError(f'无法打开系统文件夹选择器：{exc}') from exc
+            if proc.returncode != 0:
+                return {'path': '', 'cancelled': True}
+            chosen = (proc.stdout or '').strip()
+
+        if not chosen:
+            return {'path': '', 'cancelled': True}
+        resolved = Path(chosen).expanduser().resolve()
+        if not resolved.is_dir():
+            raise ValueError(f'所选路径不是有效目录：{chosen}')
+        return {'path': str(resolved), 'cancelled': False}

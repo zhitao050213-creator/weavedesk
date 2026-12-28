@@ -260,6 +260,10 @@ def make_handler(ws: AppWorkspace):
                     self._send_json(ws.import_project_file(body), HTTPStatus.CREATED)
                     return
 
+                if path == '/api/fs/pick-directory':
+                    self._send_json(ws.pick_local_directory(str(body.get('initial_dir') or '')))
+                    return
+
                 if path.startswith('/api/projects/') and path.endswith('/install-hooks') and path.count('/') == 4:
                     project_id = urllib.parse.unquote(path.split('/')[3])
                     dry_run = bool(body.get('dry_run', False))
